@@ -1893,3 +1893,295 @@ async fn auto_residency_defers_colocated_ivf_rq_with_constant_layout_singleton_p
         ref_singleton
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn eviction_miss_wait_never_deadlocks_against_read_budget_overdraft() {
+    use datafusion::execution::memory_pool::{FairSpillPool, MemoryPool};
+
+    use crate::index::vector::ivf::search_memory::{
+        ADMITTED_WHOLE, PartitionLoadPlan, PartitionSearchMemory, with_partition_memory,
+    };
+
+    const MIB: usize = 1024 * 1024;
+
+    let dir = TempStrDir::default();
+    let (dataset, batch) = native_fixture(dir.as_str()).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let capture = CaptureContext::default();
+    // 1-byte ReadMemoryBudget forces every read through the single global
+    // overdraft slot so holding it while parked on PartitionSearchMemory would
+    // immediately deadlock against a second query holding IVF capacity.
+    let (dataset, index) = open(
+        dir.as_str(),
+        uuid,
+        session()
+            .with_rabit_scan_factory(Arc::new(capture.clone()))
+            .with_read_memory_limit(1),
+    )
+    .await;
+    dataset.session.set_index_cache_capacity(0).unwrap();
+    assert!(rabit_index(&index).uses_rabit_plane_cache());
+
+    let mut fast_query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 1);
+    fast_query.approx_mode = ApproxMode::Fast;
+    let (partitions, distances) = index.find_partitions(&fast_query).unwrap();
+    let partition_id = partitions.value(0) as usize;
+    let distance = distances.value(0);
+    let probes = Probes {
+        partitions: Arc::new(partitions.slice(0, 1)),
+        distances: Arc::new(distances.slice(0, 1)),
+    };
+    let budget = dataset.session.read_budget().unwrap().clone();
+    let metrics_a = Arc::new(BudgetedMetrics(budget.reader(QueryId::unique())));
+
+    // Capture a real RabitScanContext wired to `metrics_a` (with ReadMemoryBudget).
+    let mut stream = probes
+        .search(
+            &index,
+            &fast_query,
+            Arc::new(NoFilter),
+            None,
+            metrics_a.clone(),
+        )
+        .await;
+    assert!(stream.try_next().await.unwrap().is_some());
+    drop(stream);
+    let context = capture.0.lock().unwrap().take().unwrap();
+    assert_eq!(budget.reserved_bytes(), 0);
+
+    // Shared 64 MiB FairSpillPool (ivf_ceiling = 48 MiB, safe_limit = 56 MiB).
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(64 * MIB));
+    let q_a = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let q_b = PartitionSearchMemory::for_pool(&pool).unwrap();
+
+    // Case 1 (`v2.rs::load_query_partition`): Query B holds an oversized IVF
+    // admission (`56 MiB`), forcing Query A's warm-evicted partition load to
+    // park in `charge_eviction_miss_or_wait`. Query A must NOT hold the
+    // ReadMemoryBudget overdraft while parked, so Query B can acquire the
+    // overdraft, release both, and unblock Query A.
+    let holder_b = q_b
+        .reserve_plan(PartitionLoadPlan::cold(56 * MIB, ADMITTED_WHOLE))
+        .await
+        .unwrap();
+    let warm_a = q_a
+        .reserve_plan(PartitionLoadPlan::resident())
+        .await
+        .unwrap();
+    let task_a = {
+        let index = Arc::clone(&index);
+        let metrics_a = Arc::clone(&metrics_a);
+        let warm_a = Arc::clone(&warm_a);
+        tokio::spawn(async move {
+            with_partition_memory(
+                Some(warm_a),
+                rabit_index(&index).load_query_partition(partition_id, metrics_a.as_ref()),
+            )
+            .await
+        })
+    };
+    timeout(DEADLINE, async {
+        while q_a.eviction_waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Query A must park in charge_eviction_miss_or_wait behind Query B");
+    assert_eq!(
+        budget.reserved_bytes(),
+        0,
+        "load_query_partition must not hold ReadMemoryBudget while parked on IVF eviction admission"
+    );
+    let overdraft_b = timeout(
+        DEADLINE,
+        budget.reader(QueryId::unique()).admission().reserve(64),
+    )
+    .await
+    .expect("Query B must acquire ReadMemoryBudget overdraft without deadlocking on Query A");
+    drop(overdraft_b);
+    drop(holder_b);
+    timeout(DEADLINE, task_a)
+        .await
+        .expect("Query A load_query_partition must complete once Query B releases")
+        .unwrap()
+        .unwrap();
+    drop(warm_a);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(pool.reserved(), 0);
+
+    // Case 2 (`rabit_scan.rs::load_fast_sign_entry` via `prepare_declined_fast`):
+    // Same two-query interleaving on the fast-sign path.
+    let holder_b = q_b
+        .reserve_plan(PartitionLoadPlan::cold(56 * MIB, ADMITTED_WHOLE))
+        .await
+        .unwrap();
+    let warm_a = q_a
+        .reserve_plan(PartitionLoadPlan::resident())
+        .await
+        .unwrap();
+    let task_a = {
+        let context = Arc::clone(&context);
+        let warm_a = Arc::clone(&warm_a);
+        let query = Arc::new(fast_query);
+        tokio::spawn(async move {
+            with_partition_memory(
+                Some(warm_a),
+                context.prepare_declined_fast(partition_id, query, distance, false),
+            )
+            .await
+        })
+    };
+    timeout(DEADLINE, async {
+        while q_a.eviction_waiters() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Query A fast-sign path must park in charge_eviction_miss_or_wait behind Query B");
+    assert_eq!(
+        budget.reserved_bytes(),
+        0,
+        "load_fast_sign_entry must not hold ReadMemoryBudget while parked on IVF eviction admission"
+    );
+    let overdraft_b = timeout(
+        DEADLINE,
+        budget.reader(QueryId::unique()).admission().reserve(64),
+    )
+    .await
+    .expect(
+        "Query B must acquire ReadMemoryBudget overdraft without deadlocking on fast-sign Query A",
+    );
+    drop(overdraft_b);
+    drop(holder_b);
+    timeout(DEADLINE, task_a)
+        .await
+        .expect("Query A fast-sign load must complete once Query B releases")
+        .unwrap()
+        .unwrap();
+    drop(warm_a);
+    assert_eq!(budget.reserved_bytes(), 0);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quantized_batch_partial_plane_hit_does_not_double_charge_under_finite_pool() {
+    use datafusion::execution::memory_pool::{FairSpillPool, MemoryConsumer, MemoryPool};
+    use lance_index::vector::storage::RABIT_PARTITION_PLANES;
+
+    use crate::index::vector::ivf::search_memory::{
+        ADMITTED_PLANE_0, ADMITTED_PLANE_1, ADMITTED_WHOLE, PartitionInputs, PartitionLoadMode,
+        PartitionSearchMemory, SegmentSearchMemory, with_partition_memory,
+    };
+    use crate::index::vector::ivf::v2::quantized_partition_inputs;
+
+    const MIB: usize = 1024 * 1024;
+
+    let dir = TempStrDir::default();
+    let (dataset, batch) = native_fixture(dir.as_str()).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+    let strategy = Arc::new(DeclineScan::new(RabitCacheLayout::Planes));
+    let (_dataset, index) = open(
+        dir.as_str(),
+        uuid,
+        session().with_rabit_scan_factory(strategy),
+    )
+    .await;
+    let rabit = rabit_index(&index);
+    assert!(rabit.uses_rabit_plane_cache());
+
+    let query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 8, 1);
+    let (partitions, _) = index.find_partitions(&query).unwrap();
+    let partition_id = partitions.value(0) as usize;
+
+    // Warm only plane 0 (sign stage), leaving plane 1 cold to create a partial cache hit.
+    rabit
+        .storage
+        .load_sign_stage(partition_id, &rabit.raw_cache, None)
+        .await
+        .unwrap();
+    let plane_0_key = rabit
+        .storage
+        .plane_key(partition_id, RABIT_PARTITION_PLANES[0]);
+    let plane_1_key = rabit
+        .storage
+        .plane_key(partition_id, RABIT_PARTITION_PLANES[1]);
+    assert!(rabit.raw_cache.peek_resident_with_key(&plane_0_key).await);
+    assert!(!rabit.raw_cache.peek_resident_with_key(&plane_1_key).await);
+
+    let inputs = quantized_partition_inputs(index.as_ref(), partition_id, false)
+        .await
+        .unwrap()
+        .expect("quantized batch inputs for partial plane hit");
+    let PartitionInputs::Load {
+        bytes,
+        admitted_mask,
+    } = inputs
+    else {
+        panic!("partial plane cache hit must return PartitionInputs::Load, not Resident");
+    };
+    assert!(bytes > 0);
+    assert_eq!(admitted_mask, ADMITTED_PLANE_0 | ADMITTED_PLANE_1);
+
+    // Finite 64 MiB FairSpillPool (>= 1 MiB) activates pooled headroom and
+    // eviction-miss upgrades. Saturate up to safe_limit (56 MiB) with a non-IVF
+    // consumer so any duplicate plane charge during `load_quantized_batch_partition`
+    // would exceed the guard or park instead of completing immediately.
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(64 * MIB));
+    let q_batch = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let seg_mem = SegmentSearchMemory::for_quantized_batch(Arc::clone(&q_batch), &index, false);
+    let reservation = seg_mem.reserve(partition_id).await.unwrap();
+    assert!(reservation.is_charged(ADMITTED_PLANE_0));
+    assert!(reservation.is_charged(ADMITTED_PLANE_1));
+
+    let other = MemoryConsumer::new("TopK[0]").register(&pool);
+    other.try_grow(56 * MIB - pool.reserved()).unwrap();
+    let reserved_before_load = pool.reserved();
+
+    timeout(
+        DEADLINE,
+        with_partition_memory(
+            Some(Arc::clone(&reservation)),
+            rabit.load_quantized_batch_partition(
+                partition_id,
+                Arc::new(NoFilter),
+                &NoOpMetricsCollector,
+                None,
+            ),
+        ),
+    )
+    .await
+    .expect("non-reranking partial-hit quantized batch load must not double-charge or park")
+    .unwrap();
+    assert_eq!(
+        pool.reserved(),
+        reserved_before_load,
+        "load_quantized_batch_partition must not re-charge planes already admitted at partition admission"
+    );
+
+    drop(other);
+    drop(reservation);
+    assert_eq!(pool.reserved(), 0);
+
+    // Even when BOTH planes are RAM-resident, `PartitionLoadMode::Strategy`
+    // must preserve whole-partition upfront coverage so lazy strategy gathers
+    // directly through storage cannot reload an uncharged ex-code plane after
+    // eviction.
+    assert!(rabit.raw_cache.peek_resident_with_key(&plane_0_key).await);
+    assert!(rabit.raw_cache.peek_resident_with_key(&plane_1_key).await);
+    let strategy_plan = rabit
+        .ivf_partition_load_plan(partition_id, PartitionLoadMode::Strategy)
+        .await
+        .unwrap()
+        .expect("strategy load plan for resident plane-cached partition");
+    let (full_bytes, _) = rabit
+        .full_partition_charge_bytes(partition_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        strategy_plan.bytes,
+        Some(usize::try_from(full_bytes).unwrap())
+    );
+    assert_eq!(
+        strategy_plan.mask,
+        ADMITTED_WHOLE | ADMITTED_PLANE_0 | ADMITTED_PLANE_1
+    );
+}

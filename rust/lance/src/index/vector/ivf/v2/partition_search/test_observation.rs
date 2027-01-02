@@ -18,6 +18,7 @@ pub(in crate::index::vector::ivf::v2) struct SearchTrace {
     pub force_whole: bool,
     pub use_pinned_bytes_for_scheduling: bool,
     pub chunk_bytes: Option<usize>,
+    pub streaming_batch_cap: Option<usize>,
     pub task_bytes: Option<usize>,
     pub prepare_gate: Option<(usize, Arc<Semaphore>)>,
     pub chunks: Mutex<Vec<ChunkTrace>>,

@@ -285,22 +285,34 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
             )
         };
         let estimate = || self.estimate_partition_load(partition_id);
-        let result = if write_cache {
-            get_or_load(&self.index_cache, key.clone(), metrics, estimate, load)
-                .await
-                .map(|(held, hit)| {
-                    let (data, charge) = held.into_parts();
-                    (data, hit, charge)
-                })
-        } else if let Some(data) = get_cached(&self.index_cache, &key, metrics).await {
+        let check_eviction = Self::needs_eviction_check(ADMITTED_WHOLE);
+        let result = if check_eviction
+            && let Some(data) = self.index_cache.get_resident_with_key(&key).await
+        {
+            // RAM-only hit: skip NVMe/S3 lookup, but still validate via
+            // `attach_pq_partition` below.
             Ok((data, true, None))
         } else {
-            let charge = reserve_index_load(metrics, estimate).await;
-            if let Some(data) = get_reserved(&self.index_cache, &key, metrics).await {
-                let charge = unless_resident(&self.index_cache, &key, charge).await;
-                Ok((data, true, charge))
+            if check_eviction {
+                self.ensure_partition_charged(partition_id).await?;
+            }
+            if write_cache {
+                get_or_load(&self.index_cache, key.clone(), metrics, estimate, load)
+                    .await
+                    .map(|(held, hit)| {
+                        let (data, charge) = held.into_parts();
+                        (data, hit, charge)
+                    })
+            } else if let Some(data) = get_cached(&self.index_cache, &key, metrics).await {
+                Ok((data, true, None))
             } else {
-                load().await.map(|data| (Arc::new(data), false, charge))
+                let charge = reserve_index_load(metrics, estimate).await;
+                if let Some(data) = get_reserved(&self.index_cache, &key, metrics).await {
+                    let charge = unless_resident(&self.index_cache, &key, charge).await;
+                    Ok((data, true, charge))
+                } else {
+                    load().await.map(|data| (Arc::new(data), false, charge))
+                }
             }
         };
         let (data, hit, charge) = match result {
@@ -321,13 +333,14 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> IVFIndex<S, Q> {
                 Ok(entry)
             }
             Err(_) if hit => {
-                // Live-index validation may reject an otherwise valid cache body.
-                // Rebuild once from the source and replace the bad entry.
+                // Live-index validation may reject an otherwise valid cache body
+                // (including a RAM-resident entry that bypassed the miss charge).
+                // Drop any held `read_budget` reservation BEFORE waiting on IVF
+                // eviction admission so we preserve strict resource ordering.
                 metrics.record_index_cache_miss();
-                let charge = match charge {
-                    Some(charge) => Some(charge),
-                    None => reserve_index_load(metrics, estimate).await,
-                };
+                drop(charge);
+                self.ensure_partition_charged(partition_id).await?;
+                let charge = reserve_index_load(metrics, estimate).await;
                 let data = Arc::new(load().await?);
                 let entry = self.attach_pq_partition(&data)?;
                 let charge = if write_cache {

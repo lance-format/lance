@@ -1828,7 +1828,7 @@ async fn test_quantized_batch_charges_planes_evicted_after_admission() {
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(0));
     let search = PartitionSearchMemory::for_pool(&pool).unwrap();
     let memory = SegmentSearchMemory::for_quantized_batch(search, &index, false);
-    let admitted = memory.try_reserve(0).await.unwrap();
+    let admitted = memory.try_reserve(0).await.unwrap().unwrap();
     dataset.session.set_index_cache_capacity(0).unwrap();
     assert_eq!(storage.plane_tier(0, 0, &cache).await, CacheTier::Absent);
 
@@ -1890,16 +1890,16 @@ async fn test_quantized_batch_rabit_partition_reservations(
         )
     };
 
-    let cold = memory.try_reserve(0).await.unwrap();
+    let cold = memory.try_reserve(0).await.unwrap().unwrap();
     let charge = pool.reserved();
     assert!(charge > 0);
-    assert!(memory.try_reserve(0).await.is_none());
+    assert!(memory.try_reserve(0).await.unwrap().is_none());
     let loaded = load(cold).await.unwrap();
     assert_eq!(pool.reserved(), charge);
     drop(loaded);
 
-    let first = memory.try_reserve(0).await.unwrap();
-    let second = memory.try_reserve(0).await.unwrap();
+    let first = memory.try_reserve(0).await.unwrap().unwrap();
+    let second = memory.try_reserve(0).await.unwrap().unwrap();
     assert_eq!(pool.reserved(), 0);
     drop(second);
 
@@ -1934,7 +1934,9 @@ async fn test_quantized_batch_rabit_partition_reservations(
     assert_eq!(io.snapshot().bytes_read, bytes_read);
     drop(reloaded);
 
-    let fresh = load(memory.try_reserve(0).await.unwrap()).await.unwrap();
+    let fresh = load(memory.try_reserve(0).await.unwrap().unwrap())
+        .await
+        .unwrap();
     assert!(io.snapshot().bytes_read > bytes_read);
     assert_eq!(fresh.search(&query).await.unwrap(), actual);
     drop(fresh);
@@ -2002,14 +2004,14 @@ async fn test_quantized_batch_charges_plane_entry_columns(
     let search = PartitionSearchMemory::for_pool(&pool).unwrap();
     let memory = SegmentSearchMemory::for_quantized_batch(search, &index, false);
 
-    let first = memory.try_reserve(0).await.unwrap();
+    let first = memory.try_reserve(0).await.unwrap().unwrap();
     let expected = match entry_columns {
         EntryColumns::Codes => first_codes,
         EntryColumns::All => estimate(0, entry_columns).await,
     };
     assert_eq!(pool.reserved(), expected);
     // A pool that fits both partitions' codes cannot also fit their other columns.
-    let second = memory.try_reserve(1).await;
+    let second = memory.try_reserve(1).await.unwrap();
     assert_eq!(second.is_some(), entry_columns == EntryColumns::Codes);
     drop((first, second));
     assert_eq!(pool.reserved(), 0);

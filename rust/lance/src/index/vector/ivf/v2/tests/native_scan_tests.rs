@@ -1711,6 +1711,231 @@ async fn governed_rabit_search_runs_admitted_strategy(
     }
 }
 
+#[tokio::test]
+async fn governed_controlled_strategy_paused_merged_consumer_releases_oversized_slot() {
+    use crate::index::vector::ivf::search_memory::{ADMITTED_WHOLE, PartitionLoadPlan};
+    use std::time::Duration;
+
+    #[derive(Debug)]
+    struct GatedControlledStrategy {
+        probes_started: Arc<AtomicUsize>,
+        probe0_entered: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+        probe0_release: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+        probe1_entered: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+    }
+
+    impl super::super::rabit_scan::RabitScanFactory for GatedControlledStrategy {
+        fn create(
+            &self,
+            _: &IndexFileKey,
+            _: OriginLatencyClass,
+        ) -> Result<Arc<dyn super::super::rabit_scan::RabitScan>> {
+            Ok(Arc::new(Self {
+                probes_started: self.probes_started.clone(),
+                probe0_entered: self.probe0_entered.clone(),
+                probe0_release: self.probe0_release.clone(),
+                probe1_entered: self.probe1_entered.clone(),
+            }))
+        }
+    }
+
+    #[async_trait]
+    impl super::super::rabit_scan::RabitScan for GatedControlledStrategy {
+        fn cache_layout(&self) -> RabitCacheLayout {
+            RabitCacheLayout::Planes
+        }
+
+        fn prepares_admitted_probes(&self) -> bool {
+            true
+        }
+
+        async fn search(
+            &self,
+            _: Arc<super::super::rabit_scan::RabitScanContext>,
+        ) -> Result<Option<RecordBatch>> {
+            Ok(None)
+        }
+
+        fn search_partition_stream(
+            &self,
+            context: Arc<super::super::rabit_scan::RabitScanContext>,
+        ) -> Result<Option<SendableRecordBatchStream>> {
+            let probes_started = self.probes_started.clone();
+            let probe0_entered = self.probe0_entered.clone();
+            let probe0_release = self.probe0_release.clone();
+            let probe1_entered = self.probe1_entered.clone();
+            let admissions = context.admit_probes().filter_map(std::future::ready);
+            let stream = futures::stream::try_unfold(
+                (context, admissions),
+                move |(context, mut admissions)| {
+                    let probes_started = probes_started.clone();
+                    let probe0_entered = probe0_entered.clone();
+                    let probe0_release = probe0_release.clone();
+                    let probe1_entered = probe1_entered.clone();
+                    async move {
+                        let Some(admission) = admissions.next().await else {
+                            return Ok(None);
+                        };
+                        let probe_idx = probes_started.fetch_add(1, Ordering::SeqCst);
+                        let part_id = admission.partition_id;
+                        let dist = admission.centroid_distance;
+                        let probe_context = context.clone();
+                        let batch = admission
+                            .scope(async move {
+                                if probe_idx == 0 {
+                                    let tx = probe0_entered.lock().unwrap().take();
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(());
+                                    }
+                                    let rx = probe0_release.lock().unwrap().take();
+                                    if let Some(rx) = rx {
+                                        let _ = rx.await;
+                                    }
+                                } else if probe_idx == 1 {
+                                    let tx = probe1_entered.lock().unwrap().take();
+                                    if let Some(tx) = tx {
+                                        let _ = tx.send(());
+                                    }
+                                    std::future::pending::<()>().await;
+                                }
+                                probe_context.search_partition(part_id, dist).await
+                            })
+                            .await?;
+                        Ok::<_, Error>(Some((batch, (context, admissions))))
+                    }
+                },
+            )
+            .map_err(|err| DataFusionError::External(Box::new(err)));
+            Ok(Some(Box::pin(RecordBatchStreamAdapter::new(
+                VECTOR_RESULT_SCHEMA.clone(),
+                stream,
+            ))))
+        }
+    }
+
+    let dir = TempStrDir::default();
+    let (dataset, batch) = native_fixture(dir.as_str()).await;
+    let uuid = dataset.load_indices().await.unwrap()[0].uuid;
+
+    let probes_started = Arc::new(AtomicUsize::new(0));
+    let (probe0_entered_tx, probe0_entered_rx) = tokio::sync::oneshot::channel();
+    let (probe0_release_tx, probe0_release_rx) = tokio::sync::oneshot::channel();
+    let (probe1_entered_tx, probe1_entered_rx) = tokio::sync::oneshot::channel();
+    let strategy = Arc::new(GatedControlledStrategy {
+        probes_started: probes_started.clone(),
+        probe0_entered: Arc::new(std::sync::Mutex::new(Some(probe0_entered_tx))),
+        probe0_release: Arc::new(std::sync::Mutex::new(Some(probe0_release_rx))),
+        probe1_entered: Arc::new(std::sync::Mutex::new(Some(probe1_entered_tx))),
+    });
+    let session = Session::default().with_rabit_scan_factory(strategy);
+    let index = open_with_session(dir.as_str(), session)
+        .await
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+
+    // 1-byte pool forces every partition into the exclusive oversized slot.
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1));
+    let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let seg_mem = SegmentSearchMemory::new(search.clone(), &index);
+
+    let mut query = lazy_test_query(batch["vector"].as_fixed_size_list().value(0), 4, 2);
+    query.query_parallelism = 1;
+    query.refine_factor = Some(3);
+    let (partitions, distances) = index.find_partitions(&query).unwrap();
+    let control = Arc::new(RowBudget {
+        limit: usize::MAX,
+        ..Default::default()
+    }) as Arc<dyn PartitionSearchControl>;
+
+    let seg1 = with_search_memory(
+        Some(seg_mem),
+        index.search_partitions(
+            query,
+            Arc::new(partitions),
+            Arc::new(distances),
+            0,
+            2,
+            Arc::new(NoFilter),
+            Some(control),
+            Arc::new(NoOpMetricsCollector),
+        ),
+    )
+    .await
+    .unwrap();
+
+    // Sibling segment yields immediately while Segment 1's strategy probe 0 is
+    // still awaiting async I/O, simulating merged-stream downstream backpressure.
+    let seg2 = Box::pin(futures::stream::once(async move {
+        Ok::<_, DataFusionError>(RecordBatch::new_empty(VECTOR_RESULT_SCHEMA.clone()))
+    }));
+    let mut merged = futures::stream::select(seg1, seg2);
+
+    // One poll starts Segment 1's probe 0 and yields Segment 2's batch, then
+    // the merged consumer pauses without polling again.
+    let sibling_batch = merged.next().await.expect("sibling batch").unwrap();
+    assert_eq!(sibling_batch.num_rows(), 0);
+
+    tokio::time::timeout(Duration::from_secs(2), probe0_entered_rx)
+        .await
+        .expect("Segment 1 strategy probe 0 must acquire oversized slot on first poll")
+        .unwrap();
+    assert!(pool.reserved() > 0);
+
+    // Release Segment 1's pending strategy I/O while keeping the merged consumer paused.
+    probe0_release_tx.send(()).unwrap();
+
+    // An unrelated query (independent PartitionSearchMemory sharing the same
+    // pool) must acquire the exclusive oversized slot without resuming the
+    // paused merged consumer.
+    let q2_search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let q2_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        q2_search.reserve_plan(PartitionLoadPlan::cold(1024 * 1024, ADMITTED_WHOLE)),
+    )
+    .await
+    .expect("governed strategy probe must release oversized slot while merged consumer is paused")
+    .unwrap();
+    drop(q2_res);
+    drop(q2_search);
+    assert_eq!(pool.reserved(), 0);
+    assert_eq!(
+        probes_started.load(Ordering::SeqCst),
+        1,
+        "demand-driven producer must not eagerly start probe 1 while probe 0 batch is unread"
+    );
+
+    // Resuming the merged consumer yields probe 0's batch.
+    let probe0_batch = tokio::time::timeout(Duration::from_secs(2), merged.next())
+        .await
+        .expect("probe 0 batch ready")
+        .expect("some batch")
+        .unwrap();
+    assert!(probe0_batch.num_rows() <= 12);
+
+    // Trigger probe 1 (blocked indefinitely inside its admission), then drop
+    // the stream to verify cancellation aborts the producer and frees the slot.
+    assert!(merged.next().now_or_never().is_none());
+    tokio::time::timeout(Duration::from_secs(2), probe1_entered_rx)
+        .await
+        .expect("probe 1 entered")
+        .unwrap();
+    assert!(pool.reserved() > 0);
+    drop(merged);
+
+    let q3_search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let q3_res = tokio::time::timeout(
+        Duration::from_secs(2),
+        q3_search.reserve_plan(PartitionLoadPlan::cold(1024 * 1024, ADMITTED_WHOLE)),
+    )
+    .await
+    .expect("dropping stream must abort in-flight governed strategy probe and free oversized slot")
+    .unwrap();
+    drop(q3_res);
+    drop(q3_search);
+    assert_eq!(pool.reserved(), 0);
+}
+
 /// An admitting strategy cannot prepare or search a partition outside an
 /// admission of it.
 #[tokio::test]
@@ -2417,4 +2642,331 @@ async fn portable_state_survives_remapping(#[case] tagged: bool, #[case] seriali
             assert!(error.to_string().contains(message), "{error}");
         }
     }
+}
+
+#[tokio::test]
+async fn pinned_planes_backend_key_hash_and_size_bytes_parity() {
+    use super::super::pinned_plane_cache_from_entries;
+    use lance_index::vector::bq::planes::{EntryColumns, PlaneBatch, PlaneKey};
+    use lance_index::vector::bq::storage::RABIT_CODE_COLUMN;
+
+    let key0 = PlaneKey {
+        partition: 7,
+        plane: 0,
+        entry_columns: EntryColumns::Codes,
+    };
+    let key1 = PlaneKey {
+        partition: 7,
+        plane: 1,
+        entry_columns: EntryColumns::Codes,
+    };
+    let batch0 = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            RABIT_CODE_COLUMN,
+            arrow_schema::DataType::UInt8,
+            false,
+        )])),
+        vec![Arc::new(arrow_array::UInt8Array::from(vec![1u8, 2, 3, 4]))],
+    )
+    .unwrap();
+    let batch1 = RecordBatch::try_new(
+        Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            RABIT_CODE_COLUMN,
+            arrow_schema::DataType::UInt8,
+            false,
+        )])),
+        vec![Arc::new(arrow_array::UInt8Array::from(vec![
+            5u8, 6, 7, 8, 9, 10,
+        ]))],
+    )
+    .unwrap();
+    let entry0 = Arc::new(PlaneBatch(batch0));
+    let entry1 = Arc::new(PlaneBatch(batch1));
+
+    #[derive(Debug, Default)]
+    struct RecordingBackend {
+        total_size_bytes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[lance_derive::async_trait]
+    impl lance_core::cache::CacheBackend for RecordingBackend {
+        async fn get(
+            &self,
+            _key: &lance_core::cache::InternalCacheKey,
+            _codec: Option<lance_core::cache::CacheCodec>,
+        ) -> Option<lance_core::cache::CacheEntry> {
+            None
+        }
+
+        async fn insert(
+            &self,
+            _key: &lance_core::cache::InternalCacheKey,
+            _entry: lance_core::cache::CacheEntry,
+            size_bytes: usize,
+            _codec: Option<lance_core::cache::CacheCodec>,
+        ) {
+            self.total_size_bytes
+                .fetch_add(size_bytes, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn get_or_insert<'a>(
+            &self,
+            _key: &lance_core::cache::InternalCacheKey,
+            loader: lance_core::cache::CacheLoader<'a>,
+            _codec: Option<lance_core::cache::CacheCodec>,
+        ) -> Result<(lance_core::cache::CacheEntry, bool)> {
+            let (entry, _) = loader.await?;
+            Ok((entry, false))
+        }
+
+        async fn clear(&self) {}
+
+        async fn num_entries(&self) -> usize {
+            0
+        }
+
+        async fn size_bytes(&self) -> usize {
+            self.total_size_bytes
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    let recording_cache =
+        lance_core::cache::LanceCache::with_backend(Arc::new(RecordingBackend::default()));
+    recording_cache
+        .insert_with_key(&key0, Arc::clone(&entry0))
+        .await;
+    recording_cache
+        .insert_with_key(&key1, Arc::clone(&entry1))
+        .await;
+    let expected_size = recording_cache.size_bytes().await;
+    assert!(expected_size > 0);
+
+    // Verify exact key-hash and supplied entry-size accounting parity against canonical LanceCache insertion.
+    let cache = pinned_plane_cache_from_entries([
+        (
+            PlaneKey {
+                partition: 7,
+                plane: 0,
+                entry_columns: EntryColumns::Codes,
+            },
+            Arc::clone(&entry0),
+        ),
+        (
+            PlaneKey {
+                partition: 7,
+                plane: 1,
+                entry_columns: EntryColumns::Codes,
+            },
+            Arc::clone(&entry1),
+        ),
+    ])
+    .await;
+    assert_eq!(cache.size().await, 2);
+    assert_eq!(cache.size_bytes().await, expected_size);
+    let hit0 = cache.get_with_key(&key0).await.expect("plane 0 must hit");
+    let hit1 = cache.get_with_key(&key1).await.expect("plane 1 must hit");
+    assert!(Arc::ptr_eq(&hit0, &entry0));
+    assert!(Arc::ptr_eq(&hit1, &entry1));
+}
+
+#[tokio::test]
+async fn cache_partition_rows_spawn_cpu_ownership_and_coverage_invariance() {
+    use crate::dataset::builder::DatasetBuilder;
+    use crate::index::vector::ivf::search_memory::{
+        ADMITTED_WHOLE, PartitionLoadPlan, PartitionSearchMemory, with_partition_memory,
+    };
+    use crate::session::ResidentColumnsSetting;
+    use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+    use lance_select::RowSetOps;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let uri = tmp.path().to_str().unwrap();
+    let (dataset, data) = native_fixture(uri).await;
+    let meta = dataset.load_indices().await.unwrap()[0].clone();
+    let session =
+        Arc::new(Session::default().with_index_resident_columns(ResidentColumnsSetting::On));
+    let dataset = DatasetBuilder::from_uri(dataset.uri())
+        .with_session(session)
+        .load()
+        .await
+        .unwrap();
+    let raw = dataset
+        .open_vector_index("vector", &meta.uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let ivf = lazy_index(&raw);
+
+    // Verify:
+    // (a) Non-cacheable PartitionEntry (`cache_whole_partition = false`) exercises
+    //     the `cache_partition_rows` `spawn_cpu` ownership-transfer branch and
+    //     releases its reservation deterministically even when the outer caller
+    //     future is cancelled;
+    // (b) Concurrent `cache_partition_rows` on a cacheable PartitionEntry
+    //     populates `coverage_bytes` so `size_bytes()` grows while
+    //     `immutable_size_bytes()` stays 100% invariant throughout concurrency.
+    let mut uncached_entry = ivf.load_partition_entry(0, None).await.unwrap();
+    uncached_entry.set_uncached();
+    let uncached_entry = Arc::new(uncached_entry);
+
+    let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(64 * 1024 * 1024));
+    let mem = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let res = mem
+        .reserve_plan(PartitionLoadPlan::cold(4 * 1024 * 1024, ADMITTED_WHOLE))
+        .await
+        .unwrap();
+    assert_eq!(pool.reserved(), 4 * 1024 * 1024);
+
+    // Use a fresh empty cache and deterministic `spawn_cpu` entry/release barrier
+    // keyed by a sentinel partition_id so we synchronize strictly AFTER ownership
+    // transfer into `spawn_cpu`, verify the reservation SURVIVES outer cancellation
+    // until closure completion, and verify deterministic release once released.
+    const HOOK_PARTITION_ID: usize = 0xdead_beef;
+    let fresh_cache = lance_core::cache::LanceCache::with_capacity(64 * 1024 * 1024);
+    let fresh_weak = lance_core::cache::WeakLanceCache::from(&fresh_cache);
+    let uncached_for_cancel = Arc::clone(&uncached_entry);
+    let res_for_cancel = res.clone();
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    struct HookGuard;
+    impl Drop for HookGuard {
+        fn drop(&mut self) {
+            super::super::set_cache_partition_rows_cpu_hook(None);
+        }
+    }
+    super::super::set_cache_partition_rows_cpu_hook(Some((
+        HOOK_PARTITION_ID,
+        entered_tx,
+        release_rx,
+    )));
+    let _hook_guard = HookGuard;
+    let cancel_task = tokio::spawn(async move {
+        with_partition_memory(Some(res_for_cancel), async move {
+            IVFIndex::<FlatIndex, RabitQuantizer>::cache_partition_rows(
+                &fresh_weak,
+                HOOK_PARTITION_ID,
+                &uncached_for_cancel,
+            )
+            .await
+        })
+        .await
+    });
+    // Wait until the `spawn_cpu` closure has actually started executing with the
+    // transferred reservation.
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx)
+        .await
+        .expect("non-cacheable cache_partition_rows must enter spawn_cpu closure")
+        .expect("entered_tx must fire before dropping");
+    // Cancel the outer task AND drop the caller's clone of `res` while `spawn_cpu`
+    // is still executing: the reservation MUST remain held until the closure finishes.
+    cancel_task.abort();
+    let _ = cancel_task.await;
+    drop(res);
+    tokio::task::yield_now().await;
+    assert_eq!(
+        pool.reserved(),
+        4 * 1024 * 1024,
+        "transferred reservation must survive outer cancellation while spawn_cpu is executing"
+    );
+    // Unblock `spawn_cpu` and verify the reservation releases deterministically upon exit.
+    release_tx
+        .send(())
+        .expect("spawn_cpu closure should still be waiting on release barrier");
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while pool.reserved() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(
+        "non-cacheable cache_partition_rows spawn_cpu reservation must release upon closure exit",
+    );
+    drop(_hook_guard);
+
+    // Also verify a completed non-cacheable call populates rows and releases cleanly.
+    let res_ok = mem
+        .reserve_plan(PartitionLoadPlan::cold(4 * 1024 * 1024, ADMITTED_WHOLE))
+        .await
+        .unwrap();
+    let fresh_cache_ok = lance_core::cache::LanceCache::with_capacity(64 * 1024 * 1024);
+    let fresh_weak_ok = lance_core::cache::WeakLanceCache::from(&fresh_cache_ok);
+    let rows_uncached = with_partition_memory(Some(res_ok.clone()), async {
+        IVFIndex::<FlatIndex, RabitQuantizer>::cache_partition_rows(
+            &fresh_weak_ok,
+            0,
+            &uncached_entry,
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    assert!(!rows_uncached.is_empty());
+    drop(res_ok);
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while pool.reserved() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("completed non-cacheable cache_partition_rows reservation must release");
+
+    // Concurrent coverage growth on cacheable PartitionEntry: `immutable_size_bytes()`
+    // must remain identical before, during, and after concurrent `cache_partition_rows`.
+    let part_entry = Arc::new(ivf.load_partition_entry(0, None).await.unwrap());
+    let imm_before = part_entry.immutable_size_bytes();
+    let total_before = part_entry.size_bytes();
+    assert_eq!(imm_before, total_before);
+
+    let reader_entry = Arc::clone(&part_entry);
+    let writer_entry = Arc::clone(&part_entry);
+    let writer_cache = ivf.index_cache.clone();
+    let (rows_res, observed_imms) = tokio::join!(
+        async move {
+            IVFIndex::<FlatIndex, RabitQuantizer>::cache_partition_rows(
+                &writer_cache,
+                0,
+                &writer_entry,
+            )
+            .await
+        },
+        async move {
+            let mut imms = Vec::with_capacity(64);
+            for _ in 0..64 {
+                imms.push(reader_entry.immutable_size_bytes());
+                tokio::task::yield_now().await;
+            }
+            imms
+        }
+    );
+    assert!(!rows_res.unwrap().is_empty());
+    assert!(
+        observed_imms.iter().all(|&sz| sz == imm_before),
+        "immutable_size_bytes() must never change during concurrent cache_partition_rows"
+    );
+    let imm_after = part_entry.immutable_size_bytes();
+    let total_after = part_entry.size_bytes();
+    assert_eq!(
+        imm_after, imm_before,
+        "immutable_size_bytes() must remain 100% invariant after cache_partition_rows populates coverage_bytes"
+    );
+    assert!(
+        total_after > total_before,
+        "PartitionEntry::size_bytes() must still reflect coverage_bytes for DeepSizeOf/cache accounting"
+    );
+
+    // 4. Verify nearest search (direct/IVF + quantized rerank) executes cleanly
+    //    with query-wide priority binding.
+    let q_vec = data
+        .column_by_name("vector")
+        .unwrap()
+        .as_fixed_size_list()
+        .value(0);
+    let batch_q = dataset
+        .scan()
+        .nearest("vector", q_vec.as_ref(), 10)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    assert!(batch_q.num_rows() > 0);
 }

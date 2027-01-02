@@ -211,7 +211,10 @@ impl ANNIvfBatchExec {
                 .new_count("quantized_probe_cache_misses", partition),
         };
         // Share one progress exception across all segments and query chunks.
-        let memory = PartitionSearchMemory::for_pool(context.memory_pool());
+        let memory = PartitionSearchMemory::for_runtime_in_session(
+            context.runtime_env().as_ref(),
+            &self.dataset.session,
+        );
         Ok(stream::once(QuantizedBatchSearch::prepare(
             self.clone(),
             memory,
@@ -412,7 +415,10 @@ impl ExecutionPlan for ANNIvfBatchExec {
         };
 
         // All segments and late probe rounds share one admission budget.
-        let memory = PartitionSearchMemory::for_pool(context.memory_pool());
+        let memory = PartitionSearchMemory::for_runtime_in_session(
+            context.runtime_env().as_ref(),
+            &ds.session,
+        );
         let address_domain = vector_segments_are_address_domain(indices.iter())?;
         let pre_filter = build_prefilter(
             context,

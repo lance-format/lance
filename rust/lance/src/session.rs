@@ -128,6 +128,17 @@ pub struct Session {
     /// concurrent statistics calls share one dedicated `ReadMemoryBudget` and
     /// `BudgetReader` without ever waiting on a paused scan's session overdraft.
     pub(crate) zonemap_stats_limiter: Arc<crate::dataset::statistics::CachedZoneMapStatsLimiter>,
+
+    /// Budget-scoped IVF search admission coordinators shared across per-request
+    /// wrapper pools (e.g. `RequestPool`) executing under this session.
+    pub(crate) ivf_coordinators: Arc<
+        std::sync::Mutex<
+            HashMap<
+                usize,
+                std::sync::Weak<crate::index::vector::ivf::search_memory::IvfSearchCoordinator>,
+            >,
+        >,
+    >,
 }
 
 impl DeepSizeOf for Session {
@@ -615,6 +626,7 @@ impl Session {
             zonemap_stats_limiter: Arc::new(
                 crate::dataset::statistics::CachedZoneMapStatsLimiter::new(),
             ),
+            ivf_coordinators: Arc::default(),
         }
     }
 

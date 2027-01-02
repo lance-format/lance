@@ -48,6 +48,44 @@ async fn make_pq_index(
     (dir, dataset, uuid)
 }
 
+async fn seed_incompatible_pq_cache_entry<S: IvfSubIndex + 'static>(
+    ivf: &super::super::IVFIndex<S, ProductQuantizer>,
+    partition_id: usize,
+    fresh: &PartitionEntry<S, ProductQuantizer>,
+) {
+    let codes = FixedSizeListArray::try_new_from_values(
+        arrow_array::UInt8Array::from(vec![0; fresh.storage.len()]),
+        1,
+    )
+    .unwrap();
+    let batch = RecordBatch::try_from_iter(vec![
+        (ROW_ID, fresh.storage.batch()[ROW_ID].clone()),
+        (
+            lance_index::vector::PQ_CODE_COLUMN,
+            Arc::new(codes) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let wrong = lance_index::vector::pq::storage::ProductQuantizationStorage::new(
+        fresh.storage.codebook().clone(),
+        batch,
+        8,
+        1,
+        DIM,
+        ivf.distance_type,
+        true,
+        None,
+    )
+    .unwrap();
+    let wrong = PqPartitionData::from_entry(PartitionEntry::<S, ProductQuantizer>::new(
+        fresh.index.clone_for_query().unwrap(),
+        wrong,
+    ))
+    .unwrap();
+    let key = PqPartitionKey::<S>::new(partition_id);
+    ivf.index_cache.insert_with_key(&key, Arc::new(wrong)).await;
+}
+
 async fn assert_cache_contract<S: IvfSubIndex + 'static>(dataset: &Dataset, uuid: &Uuid) {
     let index = dataset
         .open_vector_index("vector", uuid, &NoOpMetricsCollector)
@@ -172,36 +210,7 @@ async fn assert_cache_contract<S: IvfSubIndex + 'static>(dataset: &Dataset, uuid
             .unwrap()
             .is_some()
     );
-    let codes = FixedSizeListArray::try_new_from_values(
-        arrow_array::UInt8Array::from(vec![0; fresh.storage.len()]),
-        1,
-    )
-    .unwrap();
-    let batch = RecordBatch::try_from_iter(vec![
-        (ROW_ID, fresh.storage.batch()[ROW_ID].clone()),
-        (
-            lance_index::vector::PQ_CODE_COLUMN,
-            Arc::new(codes) as ArrayRef,
-        ),
-    ])
-    .unwrap();
-    let wrong = lance_index::vector::pq::storage::ProductQuantizationStorage::new(
-        fresh.storage.codebook().clone(),
-        batch,
-        8,
-        1,
-        DIM,
-        ivf.distance_type,
-        true,
-        None,
-    )
-    .unwrap();
-    let wrong = PqPartitionData::from_entry(PartitionEntry::<S, ProductQuantizer>::new(
-        fresh.index.clone_for_query().unwrap(),
-        wrong,
-    ))
-    .unwrap();
-    ivf.index_cache.insert_with_key(&key, Arc::new(wrong)).await;
+    seed_incompatible_pq_cache_entry(ivf, 0, &fresh).await;
     let budget = Arc::new(lance_io::read_budget::ReadMemoryBudget::new(1 << 20));
     let metrics = BudgetedMetrics(budget.reader(lance_io::read_budget::QueryId::unique()));
     let repaired = ivf.load_partition(0, true, &metrics).await.unwrap();
@@ -441,7 +450,11 @@ async fn gate_pq_resident_partitions_admit_together(#[values(false, true)] hnsw:
     let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(2 * cold as usize));
     let search = PartitionSearchMemory::for_pool(&pool).unwrap();
     let segment = SegmentSearchMemory::new(search.clone(), &index);
-    let first = segment.try_reserve(0).await.expect("cold partition fits");
+    let first = segment
+        .try_reserve(0)
+        .await
+        .unwrap()
+        .expect("cold partition fits");
     assert_eq!(pool.reserved(), cold as usize);
 
     if hnsw {
@@ -467,11 +480,76 @@ async fn gate_pq_resident_partitions_admit_together(#[values(false, true)] hnsw:
     let first = segment
         .try_reserve(0)
         .await
+        .unwrap()
         .expect("warm partition admitted");
     let second = segment
         .try_reserve(0)
         .await
+        .unwrap()
         .expect("warm partition must not serialize probes behind the first");
     assert_eq!(pool.reserved(), 0);
     drop((first, second));
+}
+
+#[tokio::test]
+async fn pq_resident_incompatible_width_rebuild_charges_and_fails_closed() {
+    use std::sync::Arc;
+
+    use datafusion::execution::memory_pool::{FairSpillPool, MemoryConsumer, MemoryPool};
+
+    use crate::index::vector::ivf::search_memory::{
+        PartitionSearchMemory, SegmentSearchMemory, with_partition_memory,
+    };
+
+    let (_dir, dataset, uuid) = make_pq_index(8, DistanceType::L2, false).await;
+    let index = dataset
+        .open_vector_index("vector", &uuid, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    let ivf = index.as_any().downcast_ref::<IvfPq>().unwrap();
+    let fresh = ivf
+        .load_partition(0, false, &NoOpMetricsCollector)
+        .await
+        .unwrap();
+    seed_incompatible_pq_cache_entry(ivf, 0, &fresh).await;
+
+    // Resident incompatible entry looks warm (0-byte admission) with read_budget = None.
+    let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(64 * 1024 * 1024));
+    let search = PartitionSearchMemory::for_pool(&pool).unwrap();
+    let segment = SegmentSearchMemory::new(search.clone(), &index);
+    assert_eq!(index.ivf_partition_load_bytes(0).await.unwrap(), Some(0));
+
+    // When saturated up to safe_limit (56 MiB on 64 MiB pool), rebuild must fail closed.
+    let other = MemoryConsumer::new("TopK[0]").register(&pool);
+    other.try_grow(56 * 1024 * 1024).unwrap();
+    let warm_res = segment.reserve(0).await.unwrap();
+    let err = with_partition_memory(
+        Some(warm_res),
+        ivf.load_partition(0, true, &NoOpMetricsCollector),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("non-IVF operator guard")
+            || err.to_string().contains("ResourcesExhausted"),
+        "unexpected error: {err}"
+    );
+    drop(other);
+
+    // With room available, rebuild charges the backing pool and repairs the cache entry.
+    let warm_res = segment.reserve(0).await.unwrap();
+    assert_eq!(pool.reserved(), 0);
+    let repaired = with_partition_memory(
+        Some(warm_res.clone()),
+        ivf.load_partition(0, true, &NoOpMetricsCollector),
+    )
+    .await
+    .unwrap();
+    assert_eq!(repaired.storage, fresh.storage);
+    assert!(
+        pool.reserved() > 0,
+        "incompatible-width RAM hit rebuild must charge the backing pool through scoring"
+    );
+    drop(warm_res);
+    assert_eq!(pool.reserved(), 0);
 }
