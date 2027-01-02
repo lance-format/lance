@@ -146,6 +146,7 @@ datafusion = { version = "55.0.0", default-features = false, features = [
     "datetime_expressions",
     "encoding_expressions",
     "nested_expressions",
+    "recursive_protection",
     "regex_expressions",
     "sql",
     "string_expressions",
