@@ -13,12 +13,14 @@ use arrow_array::{Array, FixedSizeListArray, Float32Array};
 use half::{bf16, f16};
 use lance_core::deepsize::DeepSizeOf;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-use lance_core::utils::cpu::Kernel;
+use lance_core::utils::cpu::{Candidate, CpuFeatures, Kernel};
 use num_traits::{AsPrimitive, Num, real::Real};
 
 use crate::Result;
 use crate::distance::{BatchKernel, PairKernel, assert_batch_output_layout, assert_equal_lengths};
 
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+mod f16_fhm;
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod f16_neon;
 
@@ -266,18 +268,33 @@ impl Dot for f16 {
             }
         }
     }
+
+    #[inline]
+    fn dot_pair_batch_into(x: &[Self], batch: &[Self], dimension: usize, output: &mut [f32]) {
+        // The batch kernels round like the pair kernel selected with them.
+        Self::dot_batch_into(x, batch, dimension, output);
+    }
 }
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 static DOT_F16_RUST_BATCH: LazyLock<Option<Kernel<BatchKernel<f16>>>> = LazyLock::new(|| {
-    // The Rust batch fold matches the portable pair kernel. The FP16 C
-    // kernel can use a different reduction order and keeps its row-wise path.
-    if DOT_F16.selected().features().is_empty() {
-        f16_neon::DOT_F16_BATCH_NEON.kernel()
+    f16_rust_batch(DOT_F16.selected().features()).and_then(|candidate| candidate.kernel())
+});
+
+/// The batch kernel that gives the same results as the pair kernel needing
+/// `pair_features`, if there is one.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+fn f16_rust_batch(pair_features: CpuFeatures) -> Option<Candidate<BatchKernel<f16>>> {
+    if pair_features == f16_fhm::DOT_F16_FHM.features() {
+        Some(f16_fhm::DOT_F16_BATCH_FHM)
+    } else if pair_features.is_empty() {
+        Some(f16_neon::DOT_F16_BATCH_NEON)
     } else {
+        // The FP16 C kernel can use a different reduction order and keeps its
+        // row-wise path.
         None
     }
-});
+}
 
 lance_core::dispatch! {
     pub(super) static DOT_F16: Dispatch<PairKernel<f16>> = &[
@@ -285,6 +302,8 @@ lance_core::dispatch! {
         half_c::DOT_F16_AVX512,
         #[cfg(target_arch = "x86_64")]
         x86::DOT_F16_F16C,
+        #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+        f16_fhm::DOT_F16_FHM,
         #[cfg(all(kernel_support = "half", target_arch = "aarch64"))]
         half_c::DOT_F16_NEON,
         #[cfg(all(kernel_support = "half", target_arch = "loongarch64"))]
@@ -1796,8 +1815,6 @@ mod tests {
         arbitrary_bf16, arbitrary_f16, arbitrary_f32, arbitrary_f64, arbitrary_vector_pair,
         dimension_shard, run_vector_pair_proptest,
     };
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    use lance_core::utils::cpu::CpuFeatures;
     use lance_core::utils::cpu::Dispatch;
     use num_traits::{Float, FromPrimitive};
     use proptest::prelude::*;
@@ -2188,7 +2205,7 @@ mod tests {
                 candidate.name(),
                 x.len()
             );
-            // The C candidates' safe wrappers clamp the length to the shorter
+            // The SIMD candidates clamp the length to the shorter
             // slice, so extra elements on either side must not change the
             // result. The scalar candidate is the one without features.
             if candidate.features().is_empty() {
@@ -2288,9 +2305,12 @@ mod tests {
 
             let mut got = vec![f32::NAN; num_vectors];
             T::dot_batch_into(&x, &batch, dimension, &mut got);
+            let mut got_pair = vec![f32::NAN; num_vectors];
+            T::dot_pair_batch_into(&x, &batch, dimension, &mut got_pair);
 
-            for (g, y) in got.iter().zip(batch.chunks_exact(dimension)) {
+            for ((g, p), y) in got.iter().zip(&got_pair).zip(batch.chunks_exact(dimension)) {
                 let w = T::dot(&x, y);
+                assert_eq!(p.to_bits(), w.to_bits(), "dim {dimension}");
                 if bit_exact {
                     assert_eq!(
                         g.to_bits(),
@@ -2313,13 +2333,92 @@ mod tests {
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     #[test]
-    fn test_f16_neon_batch_follows_pair_selection() {
+    fn test_f16_batch_follows_pair_selection() {
+        let batches: Vec<_> = DOT_F16
+            .candidates()
+            .iter()
+            .map(|pair| {
+                let batch = f16_rust_batch(pair.features());
+                (pair.name(), batch.map(|batch| batch.name()))
+            })
+            .collect();
+        let mut expected = vec![("dot_f16_fhm", Some("dot_batch_f16_fhm"))];
+        if cfg!(kernel_support = "half") {
+            expected.push(("dot_f16_neon", None));
+        }
+        expected.push(("dot_f16_scalar", Some("dot_batch_f16_neon")));
+        assert_eq!(batches, expected);
+
+        // FHM needs FP16 too, so a host without either uses the older kernels.
         let host = CpuFeatures::host();
-        let c_pair = cfg!(kernel_support = "half") && host.contains(CpuFeatures::FP16);
-        assert_eq!(
-            DOT_F16_RUST_BATCH.is_some(),
-            !c_pair && host.contains(CpuFeatures::NEON)
-        );
+        let has_fhm = host.contains(CpuFeatures::from_target_features(&["fhm"]));
+        assert_eq!(DOT_F16.selected().name() == "dot_f16_fhm", has_fhm);
+        let has_c_pair = cfg!(kernel_support = "half") && host.contains(CpuFeatures::FP16);
+        assert_eq!(DOT_F16_RUST_BATCH.is_some(), has_fhm || !has_c_pair);
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[test]
+    fn test_f16_fhm_matches_rust_pair_kernel() {
+        let (Some(pair), Some(batch)) = (
+            f16_fhm::DOT_F16_FHM.kernel(),
+            f16_fhm::DOT_F16_BATCH_FHM.kernel(),
+        ) else {
+            return;
+        };
+        const ROWS: usize = 9;
+        for dim in 1..=200 {
+            let query: Vec<_> = (0..dim)
+                .map(|i| match i % 7 {
+                    0 => f16::from_f32(-0.0),
+                    1 => f16::from_bits(0x8003),
+                    _ => f16::from_f32((i as f32 * 0.37).sin() * 100.0),
+                })
+                .collect();
+            let mut values: Vec<_> = (0..ROWS * dim)
+                .map(|i| match (i / dim, i % dim) {
+                    (0, _) => f16::NEG_ZERO,
+                    (1, col) => f16::from_bits([0x0001, 0x03ff, 0x8001, 0x0000][col % 4]),
+                    (2, col) => f16::from_f32([60000.0, 1.0, -60000.0, 0.1][col % 4]),
+                    _ => f16::from_f32((i as f32 * 0.73).cos() * 2.0),
+                })
+                .collect();
+            // One special value in each of these rows, in the lanes or the tail
+            // depending on `dim`. Row 7 gets two infinities, which can cancel.
+            for (row, bits) in [
+                (3, 0x7c00),
+                (4, 0xfc00),
+                (5, 0x7e17),
+                (6, 0x7c01),
+                (7, 0x7c00),
+            ] {
+                values[row * dim + dim * 5 / 7] = f16::from_bits(bits);
+            }
+            values[7 * dim + dim / 3] = f16::NEG_INFINITY;
+
+            let want: Vec<_> = values
+                .chunks_exact(dim)
+                .map(|row| dot_f16_scalar(&query, row))
+                .collect();
+            let check = |got: f32, row: usize, kernel: &str| {
+                // Rust leaves the payload of a NaN unspecified.
+                assert!(
+                    got.to_bits() == want[row].to_bits() || (got.is_nan() && want[row].is_nan()),
+                    "{kernel}, dim {dim}, row {row}: {got} != {}",
+                    want[row]
+                );
+            };
+            for (i, row) in values.chunks_exact(dim).enumerate() {
+                check(pair.call(&query, row), i, "pair");
+            }
+            for rows in 1..=ROWS {
+                let mut got = vec![19.0; rows];
+                batch.call(&query, &values[..rows * dim], dim, &mut got);
+                for (i, got) in got.into_iter().enumerate() {
+                    check(got, i, "batch");
+                }
+            }
+        }
     }
 
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
