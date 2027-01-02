@@ -1662,7 +1662,28 @@ impl ExecutionPlan for CompoundQueryExec {
                             let completion_limit = limit
                                 .checked_add(WAND_TIE_COMPLETION_BUDGET)
                                 .and_then(|limit| limit.checked_add(1));
-                            if let (Some(score_floor), Some(completion_limit)) =
+                            // Without stable row IDs the stored address is the final tie key.
+                            // For one segment we can rank on it directly at k, without an
+                            // intervening merge that cuts ties by segment ordinal.
+                            if let [index] = indices.as_slice()
+                                && match_query.boost == 1.0
+                                && let Some(floor) = score_floor
+                                && documents.iter().all(|doc| doc.score.0.is_finite())
+                                && let Some(ranked) = index
+                                    .try_complete_wand_ties(
+                                        prepared.query.clone(),
+                                        &prepared.params,
+                                        prepared.operator,
+                                        prefilter.clone(),
+                                        metrics.clone(),
+                                        limit,
+                                        floor,
+                                        context.memory_pool().clone(),
+                                    )
+                                    .await?
+                            {
+                                finish_wand_documents(ranked, limit)
+                            } else if let (Some(score_floor), Some(completion_limit)) =
                                 (score_floor, completion_limit)
                             {
                                 let completion_prepared = Arc::new(PreparedMatch {

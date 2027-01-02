@@ -12,7 +12,7 @@ use crate::scalar::inverted::wand::{
     atomic_store_max_f32, unboosted_floor,
 };
 use crate::scalar::lance_format::index_payload_budget;
-use datafusion_execution::memory_pool::{MemoryPool, MemoryReservation};
+use datafusion_execution::memory_pool::{MemoryLimit, MemoryPool, MemoryReservation};
 use lance_core::utils::address::RowAddress;
 use smallvec::SmallVec;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -2348,6 +2348,7 @@ impl InvertedIndex {
             boost,
             row_id_to_addr,
             None,
+            None,
             memory_pool,
             memory,
             |doc, output_id| (output_id, doc.score.0),
@@ -2394,11 +2395,79 @@ impl InvertedIndex {
             boost,
             None,
             Some(stable_row_id),
+            None,
             memory_pool,
             memory,
             output,
         )
         .await
+    }
+
+    /// Resolve an unboosted Match tie in one segment by stored row address.
+    /// The caller must supply the same prepared query, ready prefilter and kth
+    /// score as the probe. Use the ordinary completion path on `None`.
+    ///
+    /// ```
+    /// # use std::sync::Arc;
+    /// # use datafusion_execution::memory_pool::MemoryPool;
+    /// # use lance_index::{metrics::MetricsCollector, prefilter::PreFilter};
+    /// # use lance_index::scalar::inverted::{InvertedIndex, PreparedBm25Query, query::{FtsSearchParams, Operator}};
+    /// # async fn example(index: &InvertedIndex, query: Arc<PreparedBm25Query>,
+    /// #     params: &FtsSearchParams, filter: Arc<dyn PreFilter>, metrics: Arc<dyn MetricsCollector>,
+    /// #     pool: Arc<dyn MemoryPool>, kth_score: f32) -> lance_core::Result<()> {
+    /// let rows = index.try_complete_wand_ties(
+    ///     query, params, Operator::Or, filter, metrics, 10, kth_score, pool,
+    /// ).await?;
+    /// if let Some(rows) = rows {
+    ///     assert!(rows.len() <= 10);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn try_complete_wand_ties(
+        &self,
+        prepared: Arc<PreparedBm25Query>,
+        params: &FtsSearchParams,
+        operator: Operator,
+        prefilter: Arc<dyn PreFilter>,
+        metrics: Arc<dyn MetricsCollector>,
+        limit: usize,
+        score_floor: f32,
+        pool: Arc<dyn MemoryPool>,
+    ) -> Result<Option<Vec<ScoredDoc>>> {
+        self.ensure_live()?;
+        self.validate_initial_score_floor(Some(score_floor))?;
+        // Ranked collection pins the address column. Keep sparse reads for cold
+        // partitions and avoid introducing a new reservation in a bounded pool.
+        if !matches!(pool.memory_limit(), MemoryLimit::Infinite)
+            || params.wand_factor != 1.0
+            || params.phrase_slop.is_some()
+            || params.expands_vocabulary()
+            || self.params.get_document_granularity().is_list_element()
+            || !self.document_projections_resident_now()
+        {
+            return Ok(None);
+        }
+        let ranked = self
+            .bm25_search_ranked_prepared(
+                prepared,
+                Arc::new(params.clone().with_limit(Some(limit))),
+                operator,
+                prefilter,
+                metrics,
+                None,
+                1.0,
+                None,
+                Some(FtsStableRowIdResolver::StoredIds),
+                Some(score_floor),
+                Some(pool),
+                None,
+                |doc, _| doc,
+            )
+            .await?;
+        Ok(Some(ranked.rows))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2413,6 +2482,7 @@ impl InvertedIndex {
         boost: f32,
         resolve_rank_key: Option<RowIdToAddrFn>,
         stable_resolver: Option<FtsStableRowIdResolver>,
+        initial_score_floor: Option<f32>,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         memory: Option<Arc<FtsSearchMemory>>,
         output: impl FnMut(ScoredDoc, u64) -> T + Send,
@@ -2484,6 +2554,7 @@ impl InvertedIndex {
             boost,
             resolve_rank_key,
             stable_resolver,
+            initial_score_floor,
             memory_pool,
             memory,
             output,
@@ -2506,6 +2577,7 @@ impl InvertedIndex {
         boost: f32,
         resolve_rank_key: Option<RowIdToAddrFn>,
         stable_resolver: Option<FtsStableRowIdResolver>,
+        initial_score_floor: Option<f32>,
         memory_pool: Option<Arc<dyn datafusion_execution::memory_pool::MemoryPool>>,
         memory: Option<Arc<FtsSearchMemory>>,
         output: impl FnMut(ScoredDoc, u64) -> T + Send,
@@ -2553,7 +2625,11 @@ impl InvertedIndex {
         let stable_order = stable_resolver.is_some();
         let store = self.live_store()?;
         let strict = index_payload_budget(store.as_ref()).is_some();
-        let impact_shared_threshold = Arc::new(AtomicU32::new(f32::NEG_INFINITY.to_bits()));
+        // A shared floor is inclusive. A later partition can still supply a
+        // smaller row address at exactly the probed score.
+        let impact_shared_threshold = Arc::new(AtomicU32::new(
+            initial_score_floor.unwrap_or(f32::NEG_INFINITY).to_bits(),
+        ));
         let cursor_tie_domain_is_row_addr = after.is_some()
             && resolve_rank_key.is_none()
             && stable_resolver.is_none()

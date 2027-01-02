@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use datafusion_execution::memory_pool::{GreedyMemoryPool, UnboundedMemoryPool};
 use std::sync::atomic::AtomicUsize;
 use std::thread::{self, ThreadId};
 
@@ -1616,6 +1617,74 @@ async fn test_score_tie_cut_on_doc_id_is_stable_across_limits() {
     let wide = search_reversed_address_tie(20, 8).await;
     assert_eq!(wide, vec![1000, 999, 998, 997, 996, 995, 994, 993]);
     assert_eq!(wide[..4], search_reversed_address_tie(20, 4).await[..]);
+}
+
+#[tokio::test]
+async fn test_wand_tie_completion_uses_resident_addresses_instead_of_doc_ids() -> Result<()> {
+    let (_tmpdir, _cache, index) = load_reversed_address_tie_index(20).await;
+    let params = Arc::new(FtsSearchParams::new().with_limit(Some(5)));
+    let prepared = Arc::new(
+        crate::scalar::inverted::prepare_bm25_query_with_operator(
+            std::slice::from_ref(&index),
+            Tokens::new(vec!["alpha".to_owned()], DocType::Text),
+            &params,
+            Operator::Or,
+            None,
+            None,
+        )
+        .await?,
+    );
+    let probe = index
+        .bm25_search_prepared_documents(
+            prepared.clone(),
+            params.clone(),
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+        )
+        .await?;
+    assert_eq!(probe.len(), 5);
+    let floor = probe[3].score.0;
+    assert!(
+        probe
+            .iter()
+            .all(|doc| doc.score.0 == floor && doc.row_id >= 996)
+    );
+
+    let complete = |pool| {
+        index.try_complete_wand_ties(
+            prepared.clone(),
+            &params,
+            Operator::Or,
+            Arc::new(NoFilter),
+            Arc::new(NoOpMetricsCollector),
+            4,
+            floor,
+            pool,
+        )
+    };
+    let unbounded = Arc::new(UnboundedMemoryPool::default());
+    assert!(complete(unbounded.clone()).await?.is_none());
+    index
+        .prewarm_with_options(&FtsPrewarmOptions::default())
+        .await?;
+    assert!(
+        complete(Arc::new(GreedyMemoryPool::new(1 << 20)))
+            .await?
+            .is_none()
+    );
+
+    let ranked = complete(unbounded).await?.unwrap();
+    assert_eq!(
+        ranked.iter().map(|doc| doc.row_id).collect::<Vec<_>>(),
+        [981, 982, 983, 984]
+    );
+    assert!(
+        ranked
+            .iter()
+            .all(|doc| doc.score.0.to_bits() == floor.to_bits())
+    );
+    Ok(())
 }
 
 #[tokio::test]
