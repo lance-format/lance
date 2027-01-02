@@ -1676,6 +1676,9 @@ dataset. See [Compaction Algorithm](compaction.md)
 for details on candidate selection, boundary splitting, source budgets, and
 re-encode vs. binary copy execution.
 
+If an earlier compaction used `defer_index_remap=True` and the next one reports
+pending remaps, follow the [steps to return to eager compaction](performance.md#returning-to-eager-compaction).
+
 !!! note
 
     Compaction creates a new version of the table, or two when it both
