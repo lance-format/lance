@@ -625,6 +625,14 @@ class _Dataset:
         assigned_segments: Sequence[str | UUID],
     ) -> ScalarIndexEvaluation: ...
     def index_statistics(self, index_name: str) -> str: ...
+    def read_index_partition(
+        self,
+        index_name: str,
+        partition_id: int,
+        with_vector: bool = False,
+        *,
+        segment_uuid: str | None = None,
+    ) -> pa.RecordBatchReader: ...
     def checked_indexed_bm25(
         self,
         query: PyFullTextQuery,

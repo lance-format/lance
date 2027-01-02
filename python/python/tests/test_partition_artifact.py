@@ -197,6 +197,7 @@ def test_partition_artifact_roundtrip_and_search(tmp_path: Path, num_bits: int):
 
     reader = VectorIndexReader(reopened, "vector_idx")
     assert reader.num_partitions() == 3
+    segment = reopened.describe_indices()[0].segments[0]
     expected = [
         [row_id_by_app_id[1], row_id_by_app_id[3]],
         [row_id_by_app_id[0], row_id_by_app_id[2]],
@@ -205,6 +206,7 @@ def test_partition_artifact_roundtrip_and_search(tmp_path: Path, num_bits: int):
     for part_id, expected_ids in enumerate(expected):
         part = reader.read_partition(part_id)
         assert part.column(0).to_pylist() == expected_ids
+        assert reader.read_partition(part_id, segment_uuid=segment.uuid).equals(part)
 
 
 def test_partition_artifact_validation_and_retry(tmp_path: Path):

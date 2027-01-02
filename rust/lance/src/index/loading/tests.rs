@@ -18,6 +18,7 @@ use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, copy_test_
 use all_asserts::assert_ge;
 use arrow::array::AsArray;
 use arrow::datatypes::{Float32Type, Int32Type, UInt64Type};
+use futures::TryStreamExt;
 use lance_arrow::FixedSizeListArrayExt;
 use lance_core::ROW_ID;
 use lance_core::cache::CacheNamespace;
@@ -42,11 +43,11 @@ use tracing_subscriber::fmt::format::FmtSpan;
 
 use crate::index::IndexScanStatisticsOptions;
 use crate::index::vector::IndexFileVersion;
-use crate::index::vector::VectorIndexParams;
 use crate::index::vector::ivf::v2::tests::{
     NUM_ROWS, PartitionBypassCacheBackend, append_dataset, generate_test_dataset, ground_truth,
     ivf_partition_cache_keys,
 };
+use crate::index::vector::{VectorIndexParams, read_segment_partition};
 
 #[tokio::test]
 async fn test_cold_ivf_initialization_trace() {
@@ -395,6 +396,29 @@ async fn test_open_logical_vector_index_segmented_quality_apis() {
             sizes.iter().sum::<usize>(),
             row_count_by_segment[&segment_id] as usize
         );
+        for (id, size) in sizes.into_iter().enumerate() {
+            let rows = read_segment_partition(&dataset, "vector_idx", segment_id, id, false)
+                .await
+                .unwrap()
+                .try_fold(0, |n, batch| async move { Ok(n + batch.num_rows()) })
+                .await
+                .unwrap();
+            assert_eq!(rows, size);
+        }
+    }
+
+    let (segment_id, count) = partitions_per_segment[0];
+    for (name, id, message) in [
+        ("other_idx", 0, "does not belong to index 'other_idx'"),
+        ("vector_idx", count, "out of range"),
+    ] {
+        let err = read_segment_partition(&dataset, name, segment_id, id, false)
+            .await
+            .err()
+            .expect("invalid segment or partition must be rejected");
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert!(err.to_string().contains(message), "{err}");
+        assert!(err.to_string().contains(&segment_id.to_string()), "{err}");
     }
 }
 
