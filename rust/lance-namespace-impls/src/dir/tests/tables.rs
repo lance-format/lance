@@ -2425,6 +2425,35 @@ async fn test_alter_columns_changes_the_table_that_reads_resolve(
 }
 
 #[tokio::test]
+async fn test_manifest_first_listing_deduplicates_table_names() {
+    use lance_namespace::models::RegisterTableRequest;
+
+    let temp_dir = TempStdDir::default();
+    let root = temp_dir.to_str().unwrap();
+    let namespace = create_listed_tables_namespace(root, true, &["a", "users", "other"]).await;
+
+    // Both a manifest entry and the directory listing can expose "users".
+    let mut request = RegisterTableRequest::new("other.lance".to_string());
+    request.id = Some(vec!["users".to_string()]);
+    namespace.register_table(request).await.unwrap();
+
+    // There are exactly two distinct visible names, so a limit of two must
+    // not produce a continuation token.
+    for limit in [None, Some(2)] {
+        let mut request = ListTablesRequest::new();
+        request.id = Some(vec![]);
+        request.limit = limit;
+
+        let listed = namespace.list_tables(request.clone()).await.unwrap();
+        let all = namespace.list_all_tables(request).await.unwrap();
+        for response in [listed, all] {
+            assert_eq!(response.tables, ["a", "users"]);
+            assert_eq!(response.page_token, None);
+        }
+    }
+}
+
+#[tokio::test]
 async fn test_alter_table_alter_columns_missing_id() {
     use lance_namespace::models::{AlterColumnsEntry, AlterTableAlterColumnsRequest};
 
