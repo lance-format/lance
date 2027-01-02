@@ -32,6 +32,25 @@ string array might both be stored in the same layout but, at read time, we will 
 the size of the offsets returned to the user. There is no requirement the output Arrow type matches the input Arrow
 type. For example, it is acceptable to write an array as "large string" and then read it back as "string".
 
+## Reader Validation
+
+A reader is given bytes it did not produce. Files are written by many implementations and versions, and a file can be
+truncated by a failed write, so every length, offset, count, and type in the metadata must be treated as untrusted.
+
+Two outcomes must be distinguished, and neither is a crash:
+
+- **Corruption.** The bytes are not a valid encoding of what the metadata declares: a buffer shorter than the range
+  addressed in it, a count that disagrees with the payload length, a range that overflows its buffer or the file, a
+  required child or buffer that the layout names but the file lacks, or a value outside the domain its field declares.
+  A reader reports these as corruption of the file, naming the encoding and the offending value or size.
+- **Input error.** The request, rather than the file, is wrong: a request to decode no values where values were
+  expected, or a requested output type that cannot be produced from the stored type. A reader reports these as an
+  error in the request, not as corruption.
+
+A reader must never panic, abort, or return partially initialized data because of the bytes it was given. Every check
+on a file-supplied value is part of the encoding contract: an implementation that cannot satisfy it reports one of the
+two outcomes above, for every layout, codec, and nesting depth alike.
+
 ## Search Cache
 
 The search cache is a key component of the Lance file reader. Random access requires that we locate the physical

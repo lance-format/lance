@@ -3,6 +3,30 @@
 #![cfg_attr(coverage, feature(coverage_attribute))]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+//! Encoding and decoding for the Lance file format.
+//!
+//! # Reader error contract
+//!
+//! Decoders read bytes that may come from a damaged file, a foreign writer, or a
+//! concurrent writer that crashed mid-write. Two kinds of failure are kept
+//! apart, and neither is reported by panicking:
+//!
+//! - **Corruption.** The bytes are not a valid encoding of what the page
+//!   metadata declares: a buffer is too short, a count disagrees with the
+//!   payload length, a buffer range overflows, a required child is missing, or a
+//!   field holds a value outside its declared domain. Report these with
+//!   [`Error::corrupt_file_named`](lance_core::Error::corrupt_file_named), naming
+//!   the encoding and the offending value or size.
+//! - **Caller error.** The request, not the file, is wrong: an empty decode
+//!   input where values were expected, or a requested schema or type that does
+//!   not match what the encoder declared. Report these with
+//!   [`Error::invalid_input`](lance_core::Error::invalid_input).
+//!
+//! A decoder must never panic, abort, or return partially initialized data for
+//! any input bytes. Reachable panics are bugs, not error handling: `unwrap`,
+//! `expect`, indexing, slicing, and integer arithmetic on file-supplied values
+//! all need a checked form that produces one of the errors above.
+
 use std::{ops::Range, sync::Arc};
 
 use bytes::Bytes;
