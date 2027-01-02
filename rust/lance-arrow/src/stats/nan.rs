@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-use arrow_array::cast::AsArray;
-use arrow_array::types::{Float16Type, Float32Type, Float64Type};
-use arrow_array::{Array, ArrayRef};
+use arrow_array::ArrayRef;
+
+use super::simd::count_nans_signed_simd;
 
 /// Exact NaN counts for one array: every NaN, and the subset whose sign bit
 /// is set. Negative NaNs sort below negative infinity under Arrow Rust
@@ -15,86 +15,11 @@ pub struct NanCounts {
     pub negative: u64,
 }
 
-/// Chunk size for branchless inner accumulation so LLVM auto-vectorizes the
-/// scan with lane-width-matched counters (`u16`/`u32`/`u64`) before widening
-/// into `u64`.
-const CHUNK_LEN: usize = 256;
-
-/// Scan a contiguous slice of float values for NaNs and negative NaNs using
-/// IEEE-754 bit patterns.
-///
-/// Shifting left by 1 drops the sign bit, so `(bits << 1) > (exp_mask << 1)`
-/// holds iff all exponent bits are 1 and the mantissa is non-zero (both quiet
-/// and signaling NaNs, excluding ±Inf).
-macro_rules! scan_nans_bits {
-    ($slice:expr, $counts:expr, $acc_ty:ty, $shifted_exp_mask:expr, $sign_mask:expr) => {{
-        let mut total = 0u64;
-        let mut negative = 0u64;
-        let mut chunks = $slice.chunks_exact(CHUNK_LEN);
-        for chunk in &mut chunks {
-            let mut chunk_total: $acc_ty = 0;
-            let mut chunk_negative: $acc_ty = 0;
-            for &value in chunk {
-                let bits = value.to_bits();
-                let is_nan = (bits << 1) > $shifted_exp_mask;
-                chunk_total += <$acc_ty>::from(is_nan);
-                chunk_negative += <$acc_ty>::from(is_nan & ((bits & $sign_mask) != 0));
-            }
-            total += u64::from(chunk_total);
-            negative += u64::from(chunk_negative);
-        }
-        for &value in chunks.remainder() {
-            let bits = value.to_bits();
-            let is_nan = (bits << 1) > $shifted_exp_mask;
-            total += u64::from(is_nan);
-            negative += u64::from(is_nan & ((bits & $sign_mask) != 0));
-        }
-        $counts.total += total;
-        $counts.negative += negative;
-    }};
-}
-
-macro_rules! count_nans_typed {
-    ($array:expr, $arrow_type:ty, $acc_ty:ty, $shifted_exp_mask:expr, $sign_mask:expr) => {{
-        let typed = $array.as_primitive::<$arrow_type>();
-        let values = typed.values().as_ref();
-        let mut counts = NanCounts::default();
-        match typed.nulls().filter(|nulls| nulls.null_count() != 0) {
-            None => scan_nans_bits!(values, counts, $acc_ty, $shifted_exp_mask, $sign_mask),
-            Some(nulls) if nulls.null_count() == typed.len() => return counts,
-            Some(nulls) => {
-                for (start, end) in nulls.valid_slices() {
-                    scan_nans_bits!(
-                        &values[start..end],
-                        counts,
-                        $acc_ty,
-                        $shifted_exp_mask,
-                        $sign_mask
-                    );
-                }
-            }
-        }
-        counts
-    }};
-}
-
 /// Count the non-null NaN values in an array, split by sign bit.
 ///
 /// Returns zero counts for non-float types.
 pub fn count_nans_signed(array: &ArrayRef) -> NanCounts {
-    use arrow_schema::DataType::*;
-    match array.data_type() {
-        Float16 => count_nans_typed!(array, Float16Type, u16, 0xF800, 0x8000),
-        Float32 => count_nans_typed!(array, Float32Type, u32, 0xFF00_0000, 0x8000_0000),
-        Float64 => count_nans_typed!(
-            array,
-            Float64Type,
-            u64,
-            0xFFE0_0000_0000_0000,
-            0x8000_0000_0000_0000
-        ),
-        _ => NanCounts::default(),
-    }
+    count_nans_signed_simd(array, false).unwrap_or_default()
 }
 
 /// Count the number of non-null NaN values in an array.
@@ -108,10 +33,53 @@ pub fn count_nans(array: &ArrayRef) -> u64 {
 mod tests {
     use std::sync::Arc;
 
-    use arrow_array::types::ArrowPrimitiveType;
-    use arrow_array::{Int32Array, PrimitiveArray};
+    use arrow_array::types::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type};
+    use arrow_array::{Array, Int32Array, PrimitiveArray};
     use arrow_buffer::NullBuffer;
-    use half::f16;
+    use half::{bf16, f16};
+
+    const CHUNK_LEN: usize = 256;
+
+    #[test]
+    fn test_float16_total_order_key_roundtrip_and_monotonicity() {
+        use super::super::simd::{float16_key_to_bits, float16_total_order_key};
+
+        let mut prev_key: Option<i16> = None;
+        // All non-NaN u16 bit patterns sorted by IEEE-754 totalOrder.
+        let mut non_nans: Vec<u16> = (0u16..=u16::MAX)
+            .filter(|&b| !f16::from_bits(b).is_nan() && !bf16::from_bits(b).is_nan())
+            .collect();
+        // Verify exhaustive roundtrip and sentinel safety for all non-NaN patterns.
+        for bits in 0u16..=u16::MAX {
+            if !f16::from_bits(bits).is_nan() && !bf16::from_bits(bits).is_nan() {
+                let key = float16_total_order_key(bits);
+                assert!(
+                    key > i16::MIN && key < i16::MAX,
+                    "sentinel collision for {bits:#06x}"
+                );
+                assert_eq!(
+                    float16_key_to_bits(key),
+                    bits,
+                    "roundtrip failed for {bits:#06x}"
+                );
+            }
+        }
+        non_nans.sort_by(|&a, &b| {
+            // Both f16 and bf16 share identical totalOrder on non-NaN bit patterns
+            // because exponents are in the high bits and mantissas in the low bits.
+            f16::from_bits(a).total_cmp(&f16::from_bits(b))
+        });
+        for &bits in &non_nans {
+            let key = float16_total_order_key(bits);
+            if let Some(pk) = prev_key {
+                assert!(
+                    key > pk,
+                    "not strictly increasing at {bits:#06x}: {key} <= {pk}"
+                );
+            }
+            prev_key = Some(key);
+        }
+    }
 
     use super::*;
 
