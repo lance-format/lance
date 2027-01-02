@@ -362,6 +362,90 @@ impl BackgroundExecutor {
             err = interrupt_future => err,
         }
     }
+
+    /// Spawn a Rust future on this fork-safe Tokio runtime and return an
+    /// `asyncio.Future` that resolves with its converted Python value.
+    ///
+    /// - Reuses Lance's existing `BackgroundExecutor` runtime (no second
+    ///   Tokio runtime and no external `pyo3-async-runtimes` dependency).
+    /// - Uses `Python::try_attach` when completing the future so interpreter
+    ///   shutdown cannot trigger a `PyGILState_Release` crash.
+    /// - Registers a done callback that aborts the Tokio task if the returned
+    ///   `asyncio.Future` is cancelled.
+    pub fn future_into_py<'py, F, T, C>(
+        &self,
+        py: Python<'py>,
+        future: F,
+        convert: C,
+    ) -> PyResult<pyo3::Bound<'py, pyo3::PyAny>>
+    where
+        F: Future<Output = PyResult<T>> + Send + 'static,
+        T: Send + 'static,
+        C: FnOnce(Python<'_>, T) -> PyResult<pyo3::Py<pyo3::PyAny>> + Send + 'static,
+    {
+        use pyo3::prelude::*;
+
+        let asyncio = py.import("asyncio")?;
+        let event_loop = asyncio.call_method0("get_running_loop")?;
+        let py_future = event_loop.call_method0("create_future")?;
+        let loop_ref = event_loop.unbind();
+        let fut_ref = py_future.clone().unbind();
+
+        let task = self.runtime.spawn(async move {
+            let outcome = future.await;
+            Python::try_attach(|py| {
+                let loop_bound = loop_ref.bind(py);
+                let fut_bound = fut_ref.bind(py);
+                if matches!(
+                    fut_bound.call_method0("cancelled").and_then(|v| v.extract::<bool>()),
+                    Ok(true)
+                ) {
+                    return;
+                }
+                match outcome.and_then(|val| convert(py, val)) {
+                    Ok(py_val) => {
+                        let _ = loop_bound.call_method1(
+                            "call_soon_threadsafe",
+                            (fut_bound.getattr("set_result").unwrap(), py_val),
+                        );
+                    }
+                    Err(err) => {
+                        let _ = loop_bound.call_method1(
+                            "call_soon_threadsafe",
+                            (fut_bound.getattr("set_exception").unwrap(), err.into_value(py)),
+                        );
+                    }
+                }
+            });
+        });
+
+        let callback = Py::new(
+            py,
+            AbortOnCancel {
+                handle: task.abort_handle(),
+            },
+        )?;
+        py_future.call_method1("add_done_callback", (callback,))?;
+        Ok(py_future)
+    }
+}
+
+#[pyo3::pyclass(module = "lance._lib")]
+struct AbortOnCancel {
+    handle: tokio::task::AbortHandle,
+}
+
+#[pyo3::pymethods]
+impl AbortOnCancel {
+    fn __call__(&self, fut: &pyo3::Bound<'_, pyo3::PyAny>) {
+        use pyo3::prelude::*;
+        if matches!(
+            fut.call_method0("cancelled").and_then(|v| v.extract::<bool>()),
+            Ok(true)
+        ) {
+            self.handle.abort();
+        }
+    }
 }
 
 impl Default for BackgroundExecutor {
