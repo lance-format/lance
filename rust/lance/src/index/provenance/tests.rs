@@ -4409,6 +4409,31 @@ async fn test_a_coverage_walk_starts_again_for_other_indexed_fields() {
     assert_eq!(unverified, RoaringBitmap::from_iter([0]));
 }
 
+#[tokio::test]
+async fn test_a_coverage_walk_rechecks_a_new_build_receipt() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    let built = writer.clone();
+    writer.append(id_vector_rows(), None).await.unwrap();
+    let wider = IndexMetadata {
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0, 1])),
+        ..segment.clone()
+    };
+    let walks = CoverageWalks::default();
+    // Without a receipt this could be a merge stamped with the oldest input version.
+    let unverified = unverified_staged_coverage(&writer, &wider, Some(&walks))
+        .await
+        .unwrap();
+    assert!(unverified.is_empty());
+
+    // A direct build receipt rules out the later append, even on a retry.
+    record_built_coverage(&built, &segment).await.unwrap();
+    let unverified = unverified_staged_coverage(&writer, &wider, Some(&walks))
+        .await
+        .unwrap();
+    assert_eq!(unverified, RoaringBitmap::from_iter([1]));
+}
+
 /// A walk that went past a version cannot answer for it.
 #[tokio::test]
 async fn test_a_coverage_walk_past_a_version_does_not_answer_for_it() {

@@ -2107,7 +2107,7 @@ async fn walk_coverage(
             }
             seen |= introduced;
         }
-        previous = snapshot;
+        previous = Some(snapshot);
     }
     Ok(CoverageWalk {
         inputs,
