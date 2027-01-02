@@ -748,8 +748,16 @@ def cast(
             offset=storage.offset * 2,
         )
         float_arr = np_arr.astype(float_type.to_pandas_dtype())
-        mask = arr.is_null().to_numpy(zero_copy_only=False) if arr.null_count else None
-        return pa.array(float_arr, mask=mask)
+        if not arr.null_count:
+            return pa.array(float_arr)
+        # Rebase sliced validity bits without unpacking a boolean per row.
+        validity = arr.is_valid().buffers()[1]
+        return pa.Array.from_buffers(
+            float_type,
+            len(arr),
+            [validity, pa.py_buffer(float_arr)],
+            null_count=arr.null_count,
+        )
     elif to_bf16:
         from ml_dtypes import bfloat16
 
