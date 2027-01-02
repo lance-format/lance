@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -33,13 +33,12 @@ use lance_arrow::json::convert_lance_json_to_arrow;
 use lance_arrow::{
     ARROW_EXT_META_KEY, ARROW_EXT_NAME_KEY, BLOB_DEDICATED_SIZE_THRESHOLD_META_KEY,
     BLOB_INLINE_SIZE_THRESHOLD_META_KEY, BLOB_META_KEY, BLOB_PACK_FILE_SIZE_THRESHOLD_META_KEY,
-    FieldExt, SchemaExt,
+    FieldExt,
 };
 use lance_core::ROW_ID;
 use lance_core::datatypes::{
     BlobHandling, Field, LANCE_FIELD_ID_KEY, LANCE_UNENFORCED_CLUSTERING_KEY_POSITION,
     LANCE_UNENFORCED_PRIMARY_KEY, LANCE_UNENFORCED_PRIMARY_KEY_POSITION, Schema,
-    format_field_path_minimal,
 };
 use lance_datafusion::projection::{OutputColumn, ProjectionPlan};
 use lance_datafusion::utils::StreamingWriteSource;
@@ -68,6 +67,7 @@ pub use lance_table::format::ColumnAlteration;
 mod blob_copy;
 mod cast;
 pub mod optimize;
+mod sql_columns;
 
 use blob_copy::{plain_descriptor_batch, plain_descriptor_schema};
 use optimize::{ChainedNewColumnTransformOptimizer, NewColumnTransformOptimizer};
@@ -460,8 +460,8 @@ fn check_field_conflict(
 // All SQL planning passes must see the same descriptor fields as the mapper.
 // Unloading also replaces the logical Blob v2 extension metadata, so copying
 // a descriptor with SQL produces an ordinary struct.
-fn add_columns_input_schema(dataset: &Dataset) -> Arc<ArrowSchema> {
-    let mut schema = dataset.schema().clone();
+fn add_columns_input_schema(schema: &Schema) -> Arc<ArrowSchema> {
+    let mut schema = schema.clone();
     for field in &mut schema.fields {
         field.unload_blobs_recursive();
     }
@@ -525,8 +525,7 @@ pub(super) async fn add_columns_to_fragments(
         NewColumnTransform::SqlExpressions(expressions) => {
             // We just transform the SQL expression into a UDF backed by DataFusion
             // physical expressions.
-            let arrow_schema = add_columns_input_schema(dataset);
-            let planner = Planner::new(arrow_schema.clone());
+            let planner = Planner::new(add_columns_input_schema(dataset.schema()));
             let exprs = expressions
                 .into_iter()
                 .map(|(name, expr)| {
@@ -536,22 +535,16 @@ pub(super) async fn add_columns_to_fragments(
                 })
                 .collect::<Result<Vec<_>>>()?;
 
-            // The updater reads whole top-level columns. In particular, a
-            // descriptor child like blob.kind has no stored field ID of its own.
-            let needed_columns = exprs
+            // Name the exact fields, so that a struct is not read with the
+            // siblings of a field that an expression uses.
+            let read_columns = exprs
                 .iter()
-                .flat_map(|(_, expr)| expr.column_refs())
-                .map(|column| column.name.as_str())
-                .collect::<HashSet<_>>();
-            let indices = arrow_schema
-                .fields()
-                .iter()
-                .enumerate()
-                .filter_map(|(i, field)| {
-                    needed_columns.contains(field.name().as_str()).then_some(i)
-                })
+                .flat_map(|(_, expr)| Planner::column_names_in_expr(expr))
+                .map(|path| sql_columns::stored_field_path(dataset.schema(), path))
+                .collect::<Result<BTreeSet<_>>>()?
+                .into_iter()
                 .collect::<Vec<_>>();
-            let read_schema = Arc::new(arrow_schema.project(&indices)?);
+            let read_schema = add_columns_input_schema(&dataset.schema().project(&read_columns)?);
             // Need to re-create the planner with the read schema because physical
             // expressions use positional column references.
             let planner = Planner::new(read_schema.clone());
@@ -599,17 +592,9 @@ pub(super) async fn add_columns_to_fragments(
             };
             let mapper = Box::new(mapper);
 
-            // The updater takes field paths, so quote names that contain a backtick.
-            let read_columns = Some(
-                read_schema
-                    .field_names()
-                    .into_iter()
-                    .map(|name| format_field_path_minimal(&[name]))
-                    .collect(),
-            );
             let result = add_columns_impl(
                 fragments,
-                read_columns,
+                Some(read_columns),
                 mapper,
                 batch_size,
                 None,
@@ -862,7 +847,7 @@ fn adds_only_nulls(dataset: &Dataset, transforms: &NewColumnTransform) -> Result
     match transforms {
         NewColumnTransform::AllNulls(_) => Ok(true),
         NewColumnTransform::SqlExpressions(expressions) => {
-            let planner = Planner::new(add_columns_input_schema(dataset));
+            let planner = Planner::new(add_columns_input_schema(dataset.schema()));
             for (_, expression) in expressions {
                 let expr = planner.optimize_expr(planner.parse_expr(expression)?)?;
                 if !matches!(&expr, Expr::Literal(value, _) if value.is_null()) {
@@ -2709,7 +2694,7 @@ mod test {
     use arrow_buffer::{NullBuffer, OffsetBuffer};
     use arrow_cast::cast_with_options;
     use arrow_schema::TimeUnit;
-    use lance_arrow::FixedSizeListArrayExt;
+    use lance_arrow::{FixedSizeListArrayExt, SchemaExt};
 
     use super::*;
     use arrow_schema::Fields as ArrowFields;
