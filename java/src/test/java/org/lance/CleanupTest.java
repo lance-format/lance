@@ -17,6 +17,7 @@ import org.lance.cleanup.CleanupExplanation;
 import org.lance.cleanup.CleanupPolicy;
 import org.lance.cleanup.CleanupRule;
 import org.lance.cleanup.RemovalStats;
+import org.lance.ipc.LanceScanner;
 
 import org.apache.arrow.memory.RootAllocator;
 import org.junit.jupiter.api.Assertions;
@@ -181,6 +182,128 @@ public class CleanupTest {
   }
 
   @Test
+  public void testCleanupRetainVersions(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      fixture.createEmptyDataset().close();
+      fixture.write(1, 10).close();
+      fixture.write(2, 10).close();
+      try (Dataset dataset = fixture.write(3, 10)) {
+        CleanupPolicy keepAll = CleanupPolicy.builder().withRetainVersions(Long.MAX_VALUE).build();
+        assertEquals(0L, dataset.cleanup(keepAll).explain().getStats().getOldVersions());
+
+        CleanupOperation cleanup =
+            dataset.cleanup(CleanupPolicy.builder().withRetainVersions(2).build());
+        assertEquals(2L, cleanup.explain().getStats().getOldVersions());
+        assertEquals(4L, dataset.getVersionCount());
+
+        // Removing v3 between preview and execution makes v2 the second newest version.
+        dataset.cleanupWithPolicy(CleanupPolicy.builder().withVersions(List.of(3L)).build());
+        assertEquals(1L, cleanup.execute().getOldVersions());
+        assertEquals(
+            List.of(2L, 4L),
+            dataset.listVersions().stream().map(Version::getId).collect(Collectors.toList()));
+        assertEquals(0L, cleanup.explain().getStats().getOldVersions());
+        assertEquals(0L, cleanup.execute().getOldVersions());
+      }
+    }
+  }
+
+  @Test
+  public void testCleanupRetainVersionsWithRemoveAll(@TempDir Path tempDir) {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      fixture.createEmptyDataset().close();
+      fixture.write(1, 2).close();
+      try (Dataset dataset = fixture.write(2, 2)) {
+        CleanupPolicy.Builder keepTwo = CleanupPolicy.builder().withRetainVersions(2);
+        CleanupPolicy afterThirtyDays =
+            keepTwo.withRules(List.of(CleanupRule.removeAll(Duration.ofDays(30)))).build();
+        assertEquals(0L, dataset.cleanup(afterThirtyDays).execute().getOldVersions());
+
+        CleanupPolicy immediately =
+            keepTwo.withRules(List.of(CleanupRule.removeAll(Duration.ZERO))).build();
+        assertEquals(1L, dataset.cleanup(immediately).execute().getOldVersions());
+        assertEquals(
+            List.of(2L, 3L),
+            dataset.listVersions().stream().map(Version::getId).collect(Collectors.toList()));
+      }
+    }
+  }
+
+  @Test
+  public void testCleanupRetainVersionsWithKeepOne() {
+    // v1 and v2 share a UTC day more than two days before v4, the sampling anchor.
+    Path path =
+        Path.of("..", "test_data", "v0.24.1", "legacy_ivf_pq_4bit_unpacked_appended")
+            .toAbsolutePath();
+    try (Dataset dataset = Dataset.open().uri(path.toString()).build()) {
+      CleanupRule daily = CleanupRule.keepOne(Duration.ofDays(1), Duration.ofDays(2));
+      CleanupPolicy.Builder policy = CleanupPolicy.builder().withRules(List.of(daily));
+
+      // Protected versions do not compete for the daily sample, so v1 survives on its own.
+      CleanupPolicy retainThree = policy.withRetainVersions(3).build();
+      assertEquals(0L, dataset.cleanup(retainThree).explain().getStats().getOldVersions());
+
+      CleanupPolicy retainTwo = policy.withRetainVersions(2).build();
+      CleanupExplanation explanation = dataset.cleanup(retainTwo).explain();
+      assertEquals(1L, explanation.getStats().getOldVersions());
+      assertTrue(
+          explanation.getCandidateFiles().stream()
+              .anyMatch(file -> file.getPath().endsWith("_versions/1.manifest")));
+    }
+  }
+
+  @Test
+  public void testCleanupRetainVersionsWithTimestamp(@TempDir Path tempDir) throws Exception {
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset fixture =
+          new TestUtils.SimpleTestDataset(allocator, tempDir.toString());
+      fixture.createEmptyDataset().close();
+      // Each truncation leaves the preceding version as the only reference to its data file.
+      try (Dataset dataset = fixture.write(1, 2)) {
+        dataset.truncateTable();
+      }
+      try (Dataset dataset = fixture.write(3, 3)) {
+        dataset.truncateTable();
+        CleanupPolicy.Builder keepTwo = CleanupPolicy.builder().withRetainVersions(2);
+        CleanupPolicy beforeEpoch = keepTwo.withBeforeTimestampMillis(0L).build();
+        assertEquals(0L, dataset.cleanup(beforeEpoch).execute().getOldVersions());
+
+        long afterLatest = dataset.getVersion().getDataTime().toInstant().toEpochMilli() + 1;
+        CleanupPolicy policy = keepTwo.withBeforeTimestampMillis(afterLatest).build();
+        RemovalStats stats = dataset.cleanup(policy).execute();
+        assertEquals(3L, stats.getOldVersions());
+        assertEquals(1L, stats.getDataFilesRemoved());
+        assertEquals(
+            List.of(4L, 5L),
+            dataset.listVersions().stream().map(Version::getId).collect(Collectors.toList()));
+        assertEquals(0L, dataset.countRows());
+        try (Dataset retained = dataset.checkoutVersion(4);
+            LanceScanner scanner = retained.newScan()) {
+          fixture.validateScanResults(retained, scanner, 3, 3, 0);
+        }
+      }
+    }
+  }
+
+  @Test
+  public void testCleanupRetainVersionsValidation() {
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> CleanupPolicy.builder().withRetainVersions(0));
+    Assertions.assertThrows(
+        IllegalArgumentException.class, () -> CleanupPolicy.builder().withRetainVersions(-1));
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () -> CleanupPolicy.builder().withBeforeVersion(3).withRetainVersions(2).build());
+    Assertions.assertThrows(
+        IllegalArgumentException.class,
+        () -> CleanupPolicy.builder().withRetainVersions(2).withBeforeVersion(3).build());
+  }
+
+  @Test
   public void testCleanupSpecificVersions(@TempDir Path tempDir) {
     String datasetPath = tempDir.resolve("test_dataset_for_cleanup").toString();
     try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
@@ -256,6 +379,12 @@ public class CleanupTest {
       testDataset.write(2, 10).close();
 
       try (Dataset dataset = testDataset.write(3, 10)) {
+        CleanupPolicy.Builder byTime = CleanupPolicy.builder().withBeforeTimestampMillis(beforeTs);
+        CleanupPolicy keepThree = byTime.withRetainVersions(3).build();
+        CleanupPolicy keepOne = byTime.withRetainVersions(1).build();
+        assertEquals(1L, dataset.cleanup(keepThree).explain().getStats().getOldVersions());
+        assertEquals(2L, dataset.cleanup(keepOne).explain().getStats().getOldVersions());
+
         RemovalStats stats =
             dataset.cleanupWithPolicy(
                 CleanupPolicy.builder().withBeforeTimestampMillis(beforeTs).build());

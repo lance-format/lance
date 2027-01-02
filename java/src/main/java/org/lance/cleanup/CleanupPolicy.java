@@ -13,6 +13,8 @@
  */
 package org.lance.cleanup;
 
+import org.apache.arrow.util.Preconditions;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -30,6 +32,7 @@ import java.util.Optional;
 public class CleanupPolicy {
   private final Optional<Long> beforeTimestampMillis;
   private final Optional<Long> beforeVersion;
+  private final Optional<Long> retainVersions;
   private final Optional<List<Long>> versions;
   private final Optional<Boolean> deleteUnverified;
   private final Optional<Boolean> errorIfTaggedOldVersions;
@@ -40,6 +43,7 @@ public class CleanupPolicy {
   private CleanupPolicy(
       Optional<Long> beforeTimestampMillis,
       Optional<Long> beforeVersion,
+      Optional<Long> retainVersions,
       Optional<List<Long>> versions,
       Optional<Boolean> deleteUnverified,
       Optional<Boolean> errorIfTaggedOldVersions,
@@ -48,6 +52,7 @@ public class CleanupPolicy {
       Optional<List<CleanupRule>> rules) {
     this.beforeTimestampMillis = beforeTimestampMillis;
     this.beforeVersion = beforeVersion;
+    this.retainVersions = retainVersions;
     this.versions = versions;
     this.deleteUnverified = deleteUnverified;
     this.errorIfTaggedOldVersions = errorIfTaggedOldVersions;
@@ -78,6 +83,7 @@ public class CleanupPolicy {
         Optional.empty(),
         Optional.empty(),
         Optional.empty(),
+        Optional.empty(),
         Optional.of(List.copyOf(rules)));
   }
 
@@ -96,6 +102,11 @@ public class CleanupPolicy {
 
   public Optional<Long> getBeforeVersion() {
     return beforeVersion;
+  }
+
+  /** Minimum number of recent versions to keep, or empty if no count was specified. */
+  public Optional<Long> getRetainVersions() {
+    return retainVersions;
   }
 
   public Optional<List<Long>> getVersions() {
@@ -122,6 +133,7 @@ public class CleanupPolicy {
   public static class Builder {
     private Optional<Long> beforeTimestampMillis = Optional.empty();
     private Optional<Long> beforeVersion = Optional.empty();
+    private Optional<Long> retainVersions = Optional.empty();
     private Optional<List<Long>> versions = Optional.empty();
     private Optional<Boolean> deleteUnverified = Optional.empty();
     private Optional<Boolean> errorIfTaggedOldVersions = Optional.empty();
@@ -137,9 +149,37 @@ public class CleanupPolicy {
       return this;
     }
 
-    /** Set a version threshold; versions older than this will be cleaned. */
+    /**
+     * Select versions below this threshold. Cannot be combined with {@link #withRetainVersions}.
+     */
     public Builder withBeforeVersion(long beforeVersion) {
       this.beforeVersion = Optional.of(beforeVersion);
+      return this;
+    }
+
+    /**
+     * Protect the newest {@code retainVersions} versions on the current branch, including the
+     * latest version. Preview and execution each count existing versions, even when version numbers
+     * have gaps. If fewer versions exist, all are kept.
+     *
+     * <p>This protection applies only to this cleanup. A concurrent cleanup through another dataset
+     * handle or process can remove protected versions. To keep at least this many versions, avoid
+     * overlapping cleanup operations on the same branch.
+     *
+     * <p>Other filters and retention rules may keep additional versions. For example, a timestamp
+     * cutoff only applies to versions outside the protected set. The builder rejects combining this
+     * option with {@link #withBeforeVersion}.
+     *
+     * <p>Example: {@code CleanupPolicy.builder().withRetainVersions(8).build()}.
+     *
+     * @param retainVersions positive number of versions to keep
+     * @return this builder
+     * @throws IllegalArgumentException if the count is not positive
+     */
+    public Builder withRetainVersions(long retainVersions) {
+      Preconditions.checkArgument(
+          retainVersions > 0, "retainVersions must be positive, got %s", retainVersions);
+      this.retainVersions = Optional.of(retainVersions);
       return this;
     }
 
@@ -193,9 +233,13 @@ public class CleanupPolicy {
     }
 
     public CleanupPolicy build() {
+      Preconditions.checkArgument(
+          !(beforeVersion.isPresent() && retainVersions.isPresent()),
+          "beforeVersion and retainVersions cannot be combined");
       return new CleanupPolicy(
           beforeTimestampMillis,
           beforeVersion,
+          retainVersions,
           versions,
           deleteUnverified,
           errorIfTaggedOldVersions,
