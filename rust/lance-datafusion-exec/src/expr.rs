@@ -696,15 +696,22 @@ impl TreeNodeVisitor<'_> for ColumnCapturingVisitor {
                 self.current_path.clear();
             }
             Expr::ScalarFunction(udf) if udf.name() == GetFieldFunc::default().name() => {
-                // One call can name several fields. Stop at the first, which covers
-                // the rest and any field an outer call takes from the result.
-                if udf.args.len() > 2 {
+                // One call can name every step to a nested field. DataFusion also
+                // merges nested calls into this form.
+                let mut names = Vec::with_capacity(udf.args.len());
+                for arg in udf.args.iter().skip(1) {
+                    let Expr::Literal(ScalarValue::Utf8(Some(name)), _) = arg else {
+                        break;
+                    };
+                    names.push(name.clone());
+                }
+                // Without a name for some step, stop above it. The field there
+                // covers whatever this call and the outer ones take from it.
+                if names.is_empty() || names.len() + 1 < udf.args.len() {
                     self.current_path.clear();
                 }
-                if let Some(Expr::Literal(ScalarValue::Utf8(Some(name)), _)) = udf.args.get(1) {
-                    self.current_path.push_front(name.clone())
-                } else {
-                    self.current_path.clear();
+                for name in names.into_iter().rev() {
+                    self.current_path.push_front(name);
                 }
             }
             _ => {
