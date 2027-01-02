@@ -1004,8 +1004,16 @@ impl CommitHandler for ExternalManifestCommitHandler {
         let size = if let Some(size) = location.size {
             size
         } else {
-            let meta = storage.stat(&location.path).await?;
-            meta.size
+            match storage.stat(&location.path).await {
+                Ok(meta) => meta.size,
+                Err(StorageError::NotFound { .. }) => {
+                    // Another finalizer may have removed staging after the lookup.
+                    return self
+                        .refresh_staged_location(base_path, version, storage)
+                        .await;
+                }
+                Err(e) => return Err(e.into()),
+            }
         };
 
         let mut final_location = self
@@ -1068,8 +1076,17 @@ impl CommitHandler for ExternalManifestCommitHandler {
         let size = if let Some(size) = location.size {
             size
         } else {
-            let meta = storage.stat(&location.path).await?;
-            meta.size
+            match storage.stat(&location.path).await {
+                Ok(meta) => meta.size,
+                Err(StorageError::NotFound { .. }) => {
+                    // Another finalizer may have removed staging after the lookup.
+                    return self
+                        .refresh_staged_location(base_path, version, storage)
+                        .await
+                        .map(|loc| (loc, None));
+                }
+                Err(e) => return Err(e.into()),
+            }
         };
 
         let mut final_location = self
@@ -1437,6 +1454,7 @@ mod tests {
     #[derive(Debug)]
     struct TestExternalManifestStore {
         manifests: Mutex<HashMap<(String, u64), StoredManifest>>,
+        stale_location_once: Mutex<Option<ManifestLocation>>,
         fail_next_put_response: AtomicBool,
         fail_next_final_publish: AtomicBool,
         block_first_final_publish: bool,
@@ -1449,6 +1467,7 @@ mod tests {
         fn new(fail_next_put_response: bool) -> Self {
             Self {
                 manifests: Mutex::new(HashMap::new()),
+                stale_location_once: Mutex::new(None),
                 fail_next_put_response: AtomicBool::new(fail_next_put_response),
                 fail_next_final_publish: AtomicBool::new(false),
                 block_first_final_publish: false,
@@ -1489,6 +1508,9 @@ mod tests {
             base_uri: &str,
             version: u64,
         ) -> Result<ManifestLocation> {
+            if let Some(location) = self.stale_location_once.lock().unwrap().take() {
+                return Ok(location);
+            }
             let stored = self
                 .manifests
                 .lock()
@@ -1662,6 +1684,50 @@ mod tests {
             tail.as_ref().map(|t| t.bytes.as_ref()),
             fetch_tail.then_some(b"new!".as_slice())
         );
+    }
+
+    #[rstest::rstest]
+    #[case::without_tail(false)]
+    #[case::with_tail(true)]
+    #[tokio::test]
+    async fn test_resolve_version_refreshes_missing_staging_without_size(
+        #[case] fetch_tail: bool,
+        #[values(ManifestNamingScheme::V1, ManifestNamingScheme::V2)]
+        naming_scheme: ManifestNamingScheme,
+    ) {
+        let external_store = Arc::new(TestExternalManifestStore::new(false));
+        let handler = ExternalManifestCommitHandler {
+            external_manifest_store: external_store.clone(),
+        };
+        let storage = Storage::memory();
+        let base_path = Path::from("dataset");
+        let version = 2;
+        let final_path = naming_scheme.manifest_path(&base_path, version);
+        let staging_path = make_staging_manifest_path(&final_path).unwrap();
+        storage
+            .put_payload(&final_path, PutPayload::from_static(b"manifest"))
+            .await
+            .unwrap();
+        external_store
+            .put_if_not_exists(base_path.as_ref(), version, final_path.as_ref(), 8, None)
+            .await
+            .unwrap();
+
+        // The lookup observed staging before another finalizer published the
+        // canonical location and deleted staging, leaving no size for stat.
+        *external_store.stale_location_once.lock().unwrap() =
+            Some(ManifestLocation::from_external_path(version, staging_path.as_ref()).unwrap());
+
+        let (resolved, tail) = handler
+            .resolve_version_location_with_tail(&base_path, version, &storage, fetch_tail)
+            .await
+            .expect("a concurrent finalizer must not make fixed-version lookup fail");
+        assert_eq!(resolved.version, version);
+        assert_eq!(resolved.path, final_path);
+        assert_eq!(resolved.naming_scheme, naming_scheme);
+        assert_eq!(resolved.size, None);
+        assert_eq!(resolved.e_tag, None);
+        assert!(tail.is_none());
     }
 
     #[tokio::test]
