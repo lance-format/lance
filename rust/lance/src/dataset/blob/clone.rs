@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use lance_io::storage::Path;
-use lance_io::storage::{Storage, is_local_storage_uri};
+use lance_io::storage::{Storage, is_same_storage_authority};
 use lance_table::format::Manifest;
 use lance_table::io::commit::InitialHistoryLock;
 use roaring::RoaringBitmap;
@@ -39,11 +39,9 @@ pub async fn copy_blob_columns(
     manifest: &mut Manifest,
     initial_lock: Option<&InitialHistoryLock>,
 ) -> Result<()> {
-    let remote_target = !is_local_storage_uri(uri)?;
     let mut external_bases = RoaringBitmap::new();
     let source_table = source.table_view().to_table();
-    let requirements =
-        clone_requirements(&source, remote_target.then_some(&mut external_bases)).await?;
+    let requirements = clone_requirements(&source, Some(&mut external_bases)).await?;
     let hook = Arc::new(LanceWriteSeedHook::new(source.session.clone()));
     // Each payload streams from the store of its own base, which may be remote
     // even when the primary store and the target are local.
@@ -70,18 +68,17 @@ pub async fn copy_blob_columns(
     )
     .await?;
 
-    if remote_target {
-        // Copied files and Managed payloads use the target root. Only live
-        // External descriptors can still refer to a local base.
-        let mut unused_local_bases = Vec::new();
-        for (&id, base) in &manifest.base_paths {
-            if !external_bases.contains(id) && is_local_storage_uri(&base.path)? {
-                unused_local_bases.push(id);
-            }
+    // Copied files and Managed payloads use the target root. Only live External
+    // descriptors can still refer to a base, and an unused base in other storage
+    // would keep the clone from opening without a binding for it.
+    let mut unused_bases = Vec::new();
+    for (&id, base) in &manifest.base_paths {
+        if !external_bases.contains(id) && !is_same_storage_authority(uri, None, &base.path)? {
+            unused_bases.push(id);
         }
-        for id in unused_local_bases {
-            manifest.base_paths.remove(&id);
-        }
+    }
+    for id in unused_bases {
+        manifest.base_paths.remove(&id);
     }
     Ok(())
 }
