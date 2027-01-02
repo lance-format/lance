@@ -69,6 +69,31 @@ def test_loader_schema_lookups(tmp_path, monkeypatch, columns):
     assert loader.schema.metadata[b"version"] == b"two"
 
 
+@pytest.mark.parametrize("with_row_id", [False, True])
+def test_empty_projection(tmp_path, with_row_id):
+    table = pa.table(
+        {"id": [1, 2, 3], "blob": lance.blob_array([b"a", b"b", b"c"])},
+        metadata={b"source": b"test"},
+    )
+    ds = lance.write_dataset(table, tmp_path, max_rows_per_file=2)
+    loader = LanceDataset(
+        ds,
+        batch_size=32,
+        columns=[],
+        with_row_id=with_row_id,
+        to_tensor_fn=None,
+        auto_detect_rank=False,
+    )
+
+    expected = ds.to_table(columns=[], with_row_id=with_row_id)
+    actual = pa.Table.from_batches(list(loader))
+    assert actual.shape == (3, int(with_row_id))
+    assert actual.equals(expected, check_metadata=True)
+    assert loader.schema.equals(
+        pa.schema([], metadata=ds.schema.metadata), check_metadata=True
+    )
+
+
 @pytest.mark.parametrize("arange", [np.arange, torch.arange], ids=["numpy", "torch"])
 def test_tensor_dataset_batches_one_dimensional_input(arange):
     dataset = TensorDataset(arange(5), batch_size=2)
@@ -1151,8 +1176,10 @@ def test_sample_batches_with_filter(tmp_path: Path):
     assert randomized_ids == all_ids
 
 
-@pytest.mark.parametrize("dtype", [np.uint8, np.int64])
-def test_convert_int_tensors(tmp_path: Path, dtype):
+@pytest.mark.parametrize(
+    "dtype, expected_dtype", [(np.uint8, torch.uint8), (np.int64, torch.int64)]
+)
+def test_convert_int_tensors(tmp_path: Path, dtype, expected_dtype):
     data = np.random.randint(0, 256, size=128 * 32, dtype=dtype)
     fsl = pa.FixedSizeListArray.from_arrays(data, 32)
     ids = pa.array(range(0, 128), type=pa.int32())
@@ -1165,7 +1192,7 @@ def test_convert_int_tensors(tmp_path: Path, dtype):
         batch_size=4,
     )
     first = next(iter(torch_ds))
-    assert first["vec"].dtype == torch.uint8 if dtype == np.uint8 else torch.int64
+    assert first["vec"].dtype == expected_dtype
     assert first["vec"].shape == (4, 32)
 
 

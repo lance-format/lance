@@ -11,10 +11,10 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::rowids::RowIdSequence;
+use crate::rowids::segment::U64Segment;
 use lance_core::utils::deletion::DeletionVector;
 use lance_select::RowAddrTreeMap;
-use lance_table::rowids::RowIdSequence;
-use lance_table::rowids::segment::U64Segment;
 use roaring::RoaringBitmap;
 
 const SERIAL_COOKIE_NO_RUNCONTAINER: u32 = 12346;
@@ -703,7 +703,7 @@ impl RowIdMapBuilder {
     }
 
     /// Insert all row IDs in `range` (`start..end`).
-    pub fn add_range(&mut self, range: Range<u64>) {
+    fn add_range(&mut self, range: Range<u64>) {
         if range.is_empty() {
             return;
         }
@@ -711,7 +711,7 @@ impl RowIdMapBuilder {
     }
 
     /// Insert all row IDs in inclusive `start..=end` (supports `end == u64::MAX`).
-    pub fn add_range_inclusive(&mut self, start: u64, end: u64) {
+    fn add_range_inclusive(&mut self, start: u64, end: u64) {
         if start > end {
             return;
         }
@@ -789,7 +789,7 @@ impl RowIdMapBuilder {
     ///
     /// Anchors strictly at `clipped_start >= seg_start` so `base_id < seg_start`
     /// can never underflow `u64`.
-    pub fn add_shifted_portable(
+    fn add_shifted_portable(
         &mut self,
         portable: &PortableRoaring<'_>,
         orig_bitmap: &RoaringBitmap,
@@ -1685,9 +1685,9 @@ pub fn remove_deletions_from_offsets<'a>(
 mod tests {
     use std::collections::HashSet;
 
+    use crate::rowids::{RowIdSequence, segment::U64Segment};
     use lance_core::utils::deletion::DeletionVector;
     use lance_select::{RowAddrSelection, RowAddrTreeMap, RowSetOps};
-    use lance_table::rowids::{RowIdSequence, segment::U64Segment};
     use roaring::RoaringBitmap;
 
     use super::{PortableRoaring, RowIdMapBuilder, remove_deletions_from_offsets};
@@ -2184,7 +2184,7 @@ mod tests {
 
     #[test]
     fn test_non_range_segments_with_deletions_preserve_zero_dense_containers() {
-        use lance_table::rowids::{read_row_ids, write_row_ids};
+        use crate::rowids::{read_row_ids, write_row_ids};
 
         // Construct a 128-container sequence with an existing hole (id=100), so it
         // encodes as `RangeWithHoles` in memory and folds into `RangeWithBitmap` /

@@ -288,6 +288,13 @@ class TensorDataset(torch.utils.data.Dataset):
 
 
 def concat_batches(bs):
+    if bs[0].num_columns == 0:
+        # Constructing a batch from no arrays would lose its row count.
+        return pa.record_batch(
+            [pa.nulls(sum(b.num_rows for b in bs))],
+            names=["_"],
+            metadata=bs[0].schema.metadata,
+        ).select([])
     return pa.RecordBatch.from_arrays(
         [pa.concat_arrays([b.column(i) for b in bs]) for i in range(bs[0].num_columns)],
         schema=bs[0].schema,
@@ -522,7 +529,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
     @property
     def schema(self) -> pa.Schema:
-        if not self.columns:
+        if self.columns is None:
             return self.dataset.schema
         if isinstance(self.columns, dict):
             return self.dataset.scanner(columns=self.columns).projected_schema
@@ -600,7 +607,9 @@ class LanceDataset(torch.utils.data.IterableDataset):
 
         dataset = self.dataset
         use_blob_api = bool(self._blob_columns)
-        projected_columns = self._projection() or dataset.schema.names
+        projected_columns = self._projection()
+        if projected_columns is None:
+            projected_columns = dataset.schema.names
         if use_blob_api:
             if isinstance(projected_columns, dict):
                 projected_columns = {
@@ -722,7 +731,7 @@ class LanceDataset(torch.utils.data.IterableDataset):
     def _blob_columns(self, schema: pa.Schema) -> Dict[str, str]:
         """Maps each projected Blob (v1 or v2) output column to its source column."""
         cols = self.columns
-        if not cols:
+        if cols is None:
             cols = schema.names
         if not isinstance(cols, dict):
             cols = {col: col for col in cols}

@@ -186,8 +186,9 @@ class CompactionOptions(TypedDict, total=False):
     Whether to defer index remapping during compaction (default: False).
 
     On a dataset with stable row IDs, every index must store row addresses
-    and apply the fragment reuse index. JSON, FM and MinHash LSH indices
-    block deferred remapping even when they store row addresses. Vector
+    and apply the fragment reuse index. Current built-in scalar indices
+    (including FM, MinHash LSH, and JSON over compatible address-domain scalar
+    targets) support deferred remapping when they store row addresses; vector
     indices store stable row IDs by default. The first deferred compaction makes
     the dataset unreadable by Lance releases older than 17. See the
     ``defer_index_remap`` argument of ``DatasetOptimizer.compact_files`` for
@@ -237,6 +238,15 @@ class CompactionOptions(TypedDict, total=False):
     remain unchanged and act as boundaries, so fragments on opposite sides
     are not combined into the same task. Duplicate and unknown IDs are
     ignored. (default: None)
+    """
+    max_overlays_per_fragment: Optional[int]
+    """
+    Maximum number of data overlays a fragment may carry before it is rewritten
+    into a fresh fragment with its overlays materialized into the base data.
+    Set to 0 to fold every fragment carrying an overlay. Disabling the trigger
+    entirely is a table config setting (``"none"``), not a per-call value.
+    (default: the table config ``lance.compaction.max_overlays_per_fragment``,
+    else 10)
     """
     max_data_files_per_fragment: Optional[int]
     """

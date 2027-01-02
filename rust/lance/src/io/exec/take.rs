@@ -11,7 +11,10 @@ use arrow::compute::TakeOptions;
 use arrow::datatypes::UInt64Type;
 use arrow_array::{Array, BooleanArray, UInt32Array};
 use arrow_array::{RecordBatch, UInt64Array};
-use arrow_schema::{Schema as ArrowSchema, SchemaRef};
+use arrow_schema::{
+    DataType as ArrowDataType, FieldRef as ArrowFieldRef, Fields as ArrowFields,
+    Schema as ArrowSchema, SchemaRef,
+};
 use datafusion::common::Statistics;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::common::tree_node::TreeNodeRecursion;
@@ -110,6 +113,10 @@ struct TakeStream {
     scan_scheduler: Arc<ScanScheduler>,
     /// Bounds the memory of batches being taken, if the session has a budget.
     scan_budget: Option<ScanBudget>,
+    /// Retains the caller's DataFusion `MemoryPool` across `SpawnedTask::spawn`
+    /// so task-owned admission leases stay held until `map_batch` fully exits
+    /// even if the outer stream is cancelled mid-gather.
+    _memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     /// The metrics for the stream
     metrics: TakeStreamMetrics,
 }
@@ -125,6 +132,7 @@ impl TakeStream {
         partition: usize,
         batch_size_bytes: Option<u64>,
         scan_budget: Option<ScanBudget>,
+        memory_pool: Option<Arc<dyn datafusion::execution::memory_pool::MemoryPool>>,
     ) -> Self {
         let materialize_blob_v2_binary =
             crate::dataset::blob::schema_has_blob_v2_binary_view(fields_to_take.as_ref());
@@ -146,6 +154,7 @@ impl TakeStream {
             readers_cache: Arc::new(Mutex::new(HashMap::new())),
             scan_scheduler,
             scan_budget,
+            _memory_pool: memory_pool,
             metrics: TakeStreamMetrics::new(metrics, partition),
         }
     }
@@ -153,7 +162,8 @@ impl TakeStream {
     async fn do_open_reader(&self, fragment_id: u32) -> DataFusionResult<Arc<FragmentReader>> {
         let fragment = self
             .dataset
-            .get_fragment(fragment_id as usize)
+            .load_file_fragment(fragment_id as usize)
+            .await?
             .ok_or_else(|| {
                 let branch = self
                     .dataset
@@ -694,7 +704,12 @@ impl TakeExec {
         let output_schema = Arc::new(crate::dataset::blob::public_blob_v2_binary_output_schema(
             &output_schema,
         ));
-        let output_arrow = Arc::new(ArrowSchema::from(output_schema.as_ref()));
+        let output_arrow = Arc::new(Self::output_arrow_schema(
+            dataset.schema(),
+            &input.schema(),
+            &projection,
+            output_schema.as_ref(),
+        ));
         let has_unchanged_input = input
             .schema()
             .fields()
@@ -803,6 +818,165 @@ impl TakeExec {
         }
     }
 
+    fn preserve_carried_arrow_field(
+        in_field: &ArrowFieldRef,
+        out_field: &ArrowFieldRef,
+        projected_field: Option<&Field>,
+    ) -> ArrowFieldRef {
+        let Some(projected_field) = projected_field else {
+            return in_field.clone();
+        };
+        match (in_field.data_type(), out_field.data_type()) {
+            (ArrowDataType::Struct(in_children), ArrowDataType::Struct(out_children)) => {
+                let preserved_children: Vec<ArrowFieldRef> = out_children
+                    .iter()
+                    .map(|out_child| {
+                        if let Some(in_child) =
+                            in_children.iter().find(|c| c.name() == out_child.name())
+                        {
+                            Self::preserve_carried_arrow_field(
+                                in_child,
+                                out_child,
+                                projected_field.child(out_child.name()),
+                            )
+                        } else {
+                            out_child.clone()
+                        }
+                    })
+                    .collect();
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::Struct(ArrowFields::from(
+                            preserved_children,
+                        ))),
+                )
+            }
+            (ArrowDataType::List(in_item), ArrowDataType::List(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::List(item)),
+                )
+            }
+            (ArrowDataType::LargeList(in_item), ArrowDataType::LargeList(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::LargeList(item)),
+                )
+            }
+            (ArrowDataType::ListView(in_item), ArrowDataType::ListView(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::ListView(item)),
+                )
+            }
+            (ArrowDataType::LargeListView(in_item), ArrowDataType::LargeListView(out_item)) => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::LargeListView(item)),
+                )
+            }
+            (
+                ArrowDataType::FixedSizeList(in_item, in_len),
+                ArrowDataType::FixedSizeList(out_item, out_len),
+            ) if in_len == out_len => {
+                let item = Self::preserve_carried_arrow_field(
+                    in_item,
+                    out_item,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::FixedSizeList(item, *out_len)),
+                )
+            }
+            (
+                ArrowDataType::Map(in_entries, in_sorted),
+                ArrowDataType::Map(out_entries, out_sorted),
+            ) if in_sorted == out_sorted => {
+                let entries = Self::preserve_carried_arrow_field(
+                    in_entries,
+                    out_entries,
+                    projected_field.children.first(),
+                );
+                Arc::new(
+                    out_field
+                        .as_ref()
+                        .clone()
+                        .with_data_type(ArrowDataType::Map(entries, *out_sorted)),
+                )
+            }
+            _ => out_field.clone(),
+        }
+    }
+
+    /// Converts a Lance `output_schema` produced by [`Self::calculate_output_schema`]
+    /// into an Arrow [`ArrowSchema`], preserving untouched carried fields (and
+    /// untouched carried struct subfields) from `input_schema` verbatim so
+    /// Arrow-only types such as `Utf8View` / `BinaryView` are not lossily
+    /// downgraded to `Utf8` / `Binary` during Lance `Field` round-tripping.
+    pub(crate) fn output_arrow_schema(
+        dataset_schema: &Schema,
+        input_schema: &ArrowSchema,
+        projection: &Projection,
+        lance_output_schema: &Schema,
+    ) -> ArrowSchema {
+        let arrow_schema = ArrowSchema::from(lance_output_schema);
+        let fields: Vec<ArrowFieldRef> = arrow_schema
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(idx, out_field)| {
+                if let Some(in_field) = input_schema.fields().get(idx)
+                    && in_field.name() == out_field.name()
+                {
+                    let projected_field = dataset_schema
+                        .field(in_field.name())
+                        .and_then(|ds_field| ds_field.apply_projection(projection));
+                    Self::preserve_carried_arrow_field(
+                        in_field,
+                        out_field,
+                        projected_field.as_ref(),
+                    )
+                } else {
+                    out_field.clone()
+                }
+            })
+            .collect();
+        ArrowSchema::new_with_metadata(fields, arrow_schema.metadata().clone())
+    }
+
     /// Get the dataset.
     pub fn dataset(&self) -> &Arc<Dataset> {
         &self.dataset
@@ -886,6 +1060,7 @@ impl ExecutionPlan for TakeExec {
                     ),
                 )
             });
+        let memory_pool = context.memory_pool().clone();
         let input_stream = self.input.execute(partition, context)?;
         let dataset = self.dataset.clone();
         let schema_to_take = self.schema_to_take.clone();
@@ -911,6 +1086,7 @@ impl ExecutionPlan for TakeExec {
                 partition,
                 batch_size_bytes,
                 scan_budget,
+                Some(memory_pool),
             ));
             take_stream.apply(input_stream)
         });
@@ -1401,6 +1577,7 @@ mod tests {
             scheduler,
             &ExecutionPlanMetricsSet::new(),
             0,
+            None,
             None,
             None,
         );
@@ -2021,5 +2198,137 @@ mod tests {
             "nonexistent fragment open must return error"
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_take_exec_retains_task_context_memory_pool_until_stream_drops() -> Result<()> {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+
+        let dir = tempfile::tempdir()?;
+        let uri = dir.path().join("take_pool_hold.lance");
+        let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            "id",
+            DataType::Int32,
+            false,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![10, 20, 30, 40]))],
+        )?;
+        let ds = Arc::new(
+            Dataset::write(
+                RecordBatchIterator::new(vec![Ok(batch)], schema),
+                uri.to_str().unwrap(),
+                None,
+            )
+            .await?,
+        );
+
+        let addr_schema = Arc::new(ArrowSchema::new(vec![Field::new(
+            ROW_ADDR,
+            DataType::UInt64,
+            true,
+        )]));
+        let addr_batch = RecordBatch::try_new(
+            addr_schema.clone(),
+            vec![Arc::new(UInt64Array::from(vec![0u64, 1, 2, 3]))],
+        )?;
+        let input_stream = Box::pin(RecordBatchStreamAdapter::new(
+            addr_schema,
+            futures::stream::once(async move { Ok(addr_batch) }),
+        ));
+        let input = Arc::new(OneShotExec::new(input_stream));
+        let proj = ds.empty_projection().union_column("id", OnMissing::Error)?;
+        let take_exec = TakeExec::try_new(ds, input, proj)?.unwrap();
+
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024 * 1024));
+        let runtime = RuntimeEnvBuilder::new()
+            .with_memory_pool(pool.clone())
+            .build_arc()?;
+        let task_ctx = Arc::new(TaskContext::default().with_runtime(runtime));
+        let stream = take_exec.execute(0, task_ctx)?;
+        // After dropping `task_ctx`, `TakeStream` must still hold an `Arc<dyn MemoryPool>`
+        // reference so spawned `map_batch` tasks retain admission leases until exit.
+        assert!(
+            Arc::strong_count(&pool) > 1,
+            "TakeExec stream must retain TaskContext MemoryPool after task_ctx drops"
+        );
+        let batches: Vec<RecordBatch> = stream.try_collect().await?;
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 4);
+        assert_eq!(
+            Arc::strong_count(&pool),
+            1,
+            "TakeExec must release TaskContext MemoryPool once stream and spawned tasks exit"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_output_arrow_schema_preserves_carried_view_in_partial_list_struct_projection() {
+        let dataset_arrow = ArrowSchema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![
+                    Field::new("label", DataType::Utf8, true),
+                    Field::new("extra", DataType::Int32, true),
+                ])),
+                true,
+            ))),
+            true,
+        )]);
+        let dataset_schema = Schema::try_from(&dataset_arrow).unwrap();
+
+        let carried_label = Field::new("label", DataType::Utf8View, true).with_metadata(
+            HashMap::from([("lance:field_id".to_string(), "2".to_string())]),
+        );
+        let input_schema = ArrowSchema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![carried_label.clone()])),
+                true,
+            ))),
+            true,
+        )]);
+
+        let requested_arrow = ArrowSchema::new(vec![Field::new(
+            "items",
+            DataType::List(Arc::new(Field::new(
+                "item",
+                DataType::Struct(Fields::from(vec![Field::new(
+                    "extra",
+                    DataType::Int32,
+                    true,
+                )])),
+                true,
+            ))),
+            true,
+        )]);
+        let requested_schema = Schema::try_from(&requested_arrow).unwrap();
+        let projection =
+            Projection::from_schema(Arc::new(dataset_schema.clone()), &requested_schema).unwrap();
+
+        let lance_output =
+            TakeExec::calculate_output_schema(&dataset_schema, &input_schema, &projection);
+        let out_arrow = TakeExec::output_arrow_schema(
+            &dataset_schema,
+            &input_schema,
+            &projection,
+            &lance_output,
+        );
+
+        let items = out_arrow.field_with_name("items").unwrap();
+        let DataType::List(item_field) = items.data_type() else {
+            panic!("expected List, got {:?}", items.data_type());
+        };
+        let DataType::Struct(children) = item_field.data_type() else {
+            panic!("expected Struct item, got {:?}", item_field.data_type());
+        };
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].as_ref(), &carried_label);
+        assert_eq!(children[1].name(), "extra");
+        assert_eq!(children[1].data_type(), &DataType::Int32);
     }
 }

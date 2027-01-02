@@ -1,17 +1,17 @@
 """
 Check whether there are any breaking changes in the PRs between the base and head commits.
-If there are, assert that we have incremented the minor version.
+If there are, assert that we have incremented the major version.
 
 Can also be used as a library to detect breaking changes without version validation.
 """
+
 import argparse
 import os
 import sys
 from contextlib import redirect_stdout
 
-from packaging.version import parse
-
 from github import Github
+from packaging.version import parse
 
 
 def detect_breaking_changes(repo, base, head):
@@ -42,8 +42,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("base", help="Base commit/tag for comparison")
     parser.add_argument("head", help="Head commit/tag for comparison")
-    parser.add_argument("last_stable_version", nargs="?", help="Last stable version (for validation)")
-    parser.add_argument("current_version", nargs="?", help="Current version (for validation)")
+    parser.add_argument(
+        "last_stable_version", nargs="?", help="Last stable version (for validation)"
+    )
+    parser.add_argument(
+        "current_version", nargs="?", help="Current version (for validation)"
+    )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument(
         "--detect-only",
@@ -82,6 +86,8 @@ if __name__ == "__main__":
 
     last_stable_version = parse(args.last_stable_version)
     current_version = parse(args.current_version)
-    if current_version.minor <= last_stable_version.minor:
-        print("Minor version is not greater than the last stable version.")
+    if current_version.major <= last_stable_version.major:
+        print(
+            "Breaking changes require a higher major version than the last stable release."
+        )
         sys.exit(1)

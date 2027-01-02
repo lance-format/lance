@@ -31,10 +31,13 @@ fn distance_field() -> ArrowField {
 /// - Simple column names: "column"
 /// - Nested paths: "parent.child" or "parent.child.grandchild"
 /// - Backtick-escaped field names: "parent.`field.with.dots`"
-fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result<ArrayRef> {
+fn get_column_from_batch(
+    batch: &RecordBatch,
+    column: &str,
+) -> Result<(ArrayRef, Option<NullBuffer>)> {
     // Try to get the column directly first (fast path for simple columns)
     if let Some(col) = batch.column_by_name(column) {
-        return Ok(col.clone());
+        return Ok((col.clone(), None));
     }
 
     // Parse the field path using Lance's field path parsing logic
@@ -60,7 +63,9 @@ fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result<ArrayRef> 
         })?
         .clone();
 
-    // Navigate through nested struct fields
+    // Preserve nulls from every ancestor, since a null struct may contain
+    // physically valid child values.
+    let mut parent_validity = None;
     for part in &parts[1..] {
         let struct_array = current_array
             .as_any()
@@ -72,6 +77,7 @@ fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result<ArrayRef> 
                 ))
             })?;
 
+        parent_validity = NullBuffer::union(parent_validity.as_ref(), struct_array.nulls());
         current_array = struct_array
             .column_by_name(part)
             .ok_or_else(|| {
@@ -83,7 +89,7 @@ fn get_column_from_batch(batch: &RecordBatch, column: &str) -> Result<ArrayRef> 
             .clone();
     }
 
-    Ok(current_array)
+    Ok((current_array, parent_validity))
 }
 
 #[instrument(level = "debug", skip_all)]
@@ -98,12 +104,13 @@ pub async fn compute_distance(
         batch = batch.drop_column(DIST_COL)?;
     }
 
-    let vectors = get_column_from_batch(&batch, column)?;
+    let (vectors, parent_validity) = get_column_from_batch(&batch, column)?;
 
+    let validity_buffer = NullBuffer::union(parent_validity.as_ref(), vectors.nulls());
     let validity_buffer = if let Some(rowids) = batch.column_by_name(ROW_ID) {
-        NullBuffer::union(rowids.nulls(), vectors.nulls())
+        NullBuffer::union(rowids.nulls(), validity_buffer.as_ref())
     } else {
-        vectors.nulls().cloned()
+        validity_buffer
     };
 
     tokio::task::spawn_blocking(move || {
@@ -141,8 +148,98 @@ pub async fn compute_distance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::types::UInt8Type;
-    use arrow_array::{FixedSizeListArray, UInt8Array, UInt64Array};
+    use arrow::buffer::OffsetBuffer;
+    use arrow_array::types::{Float32Type, UInt8Type};
+    use arrow_array::{FixedSizeListArray, ListArray, StructArray, UInt8Array, UInt64Array};
+
+    #[tokio::test]
+    async fn nested_vector_distance_respects_ancestor_nulls() {
+        let vectors = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
+            [
+                Some([Some(8.0), Some(8.0)]),
+                Some([Some(0.0), Some(0.0)]),
+                Some([Some(0.0), Some(0.0)]),
+                None,
+                Some([Some(0.0), Some(0.0)]),
+                Some([Some(1.0), Some(2.0)]),
+                Some([Some(8.0), Some(8.0)]),
+            ],
+            2,
+        );
+        for multivector in [false, true] {
+            let vectors: ArrayRef = if multivector {
+                Arc::new(ListArray::new(
+                    Arc::new(ArrowField::new("item", vectors.data_type().clone(), true)),
+                    OffsetBuffer::from_lengths([1; 7]),
+                    Arc::new(vectors.clone()),
+                    vectors.nulls().cloned(),
+                ))
+            } else {
+                Arc::new(vectors.clone())
+            };
+            let inner = StructArray::new(
+                vec![Arc::new(ArrowField::new(
+                    "vector",
+                    vectors.data_type().clone(),
+                    true,
+                ))]
+                .into(),
+                vec![vectors],
+                Some(NullBuffer::from(vec![
+                    true, true, false, true, true, true, true,
+                ])),
+            );
+            let outer = StructArray::new(
+                vec![Arc::new(ArrowField::new(
+                    "inner",
+                    inner.data_type().clone(),
+                    true,
+                ))]
+                .into(),
+                vec![Arc::new(inner)],
+                Some(NullBuffer::from(vec![
+                    true, false, true, true, true, true, true,
+                ])),
+            );
+            let batch = RecordBatch::try_from_iter([
+                ("outer", Arc::new(outer) as ArrayRef),
+                (
+                    ROW_ID,
+                    Arc::new(UInt64Array::from(vec![
+                        Some(0),
+                        Some(1),
+                        Some(2),
+                        Some(3),
+                        None,
+                        Some(5),
+                        Some(6),
+                    ])) as ArrayRef,
+                ),
+            ])
+            .unwrap()
+            .slice(1, 5);
+
+            let result = compute_distance(
+                Arc::new(Float32Array::from(vec![0.0, 0.0])),
+                DistanceType::L2,
+                "outer.inner.vector",
+                batch,
+            )
+            .await
+            .unwrap();
+            let distances = result[DIST_COL].as_primitive::<Float32Type>();
+            if multivector {
+                assert_eq!(distances.null_count(), 0);
+                assert!(distances.values()[..4].iter().all(|value| value.is_nan()));
+                assert_eq!(distances.value(4), 5.0);
+            } else {
+                assert_eq!(
+                    distances.iter().collect::<Vec<_>>(),
+                    vec![None, None, None, None, Some(5.0)]
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn hamming_distance_keeps_sliced_vector_validity() {

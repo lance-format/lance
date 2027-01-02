@@ -598,13 +598,14 @@ impl Updater {
         Ok(batch_blank_row_bytes(sample_batch, &plans))
     }
 
-    fn ensure_write_schema(&mut self, output_schema: &ArrowSchema) -> Result<Schema> {
+    async fn ensure_write_schema(&mut self, output_schema: &ArrowSchema) -> Result<Schema> {
         if let Some(write_schema) = &self.write_schema {
             validate_output_layout(output_schema, write_schema, self.write_version)?;
         } else {
             // A leading deleted run may not produce any writable rows until a later batch.
             let mut final_schema = self.fragment.schema().merge(output_schema)?;
-            final_schema.try_set_field_id(Some(self.fragment.table().manifest.max_field_id()))?;
+            let max_field_id = self.fragment.table().view().load_max_field_id().await?;
+            final_schema.try_set_field_id(Some(max_field_id))?;
             final_schema.validate()?;
             let write_schema = final_schema.project_by_schema(
                 output_schema,
@@ -676,7 +677,7 @@ impl Updater {
             )));
         }
 
-        let write_schema = self.ensure_write_schema(chunk.schema().as_ref())?;
+        let write_schema = self.ensure_write_schema(chunk.schema().as_ref()).await?;
         let max_restored_bytes = max_restored_bytes.max(1);
         if self.writer.is_none() {
             let budget = max_restored_bytes as u64;
@@ -994,7 +995,7 @@ impl Updater {
             )));
         }
 
-        let write_schema = self.ensure_write_schema(&output_schema)?;
+        let write_schema = self.ensure_write_schema(&output_schema).await?;
         for batch in batches.iter().skip(1) {
             if !Arc::ptr_eq(batch.schema_ref(), &output_schema) {
                 validate_output_layout(batch.schema_ref(), &write_schema, self.write_version)?;

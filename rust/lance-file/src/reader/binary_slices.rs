@@ -101,7 +101,7 @@ impl FileReader {
         column_index: usize,
         row: u64,
     ) -> Result<Option<PreparedBinaryValue>> {
-        if self.core.admitted_flat_scope.is_some() {
+        if self.core.admitted_flat_scope().is_some() {
             return Err(Error::backpressure(
                 "admitted flat index reader cannot prepare binary value slices",
             ));

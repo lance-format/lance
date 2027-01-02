@@ -102,7 +102,7 @@ impl SidecarRewrite {
             };
             match blob {
                 StoredBlob::Packed { blob_id, .. } | StoredBlob::Dedicated { blob_id, .. } => {
-                    let base_id = locator.sidecar(row_addr, blob_id)?.0;
+                    let base_id = locator.sidecar(row_addr, blob_id).await?.0;
                     let file = locator.locate(&blob, row_addr).await?;
                     let id = self.register(
                         base_id,
@@ -148,7 +148,7 @@ impl SidecarRewrite {
                     // A clone can retain Managed descriptors after the schema's
                     // write opt-in is removed. Stream those ranges into ordinary
                     // packs rather than changing the write capability.
-                    let base = locator.managed_base(base_id, row_addr)?;
+                    let base = locator.managed_base(base_id, row_addr).await?;
                     let file = locator.locate(&blob, row_addr).await?;
                     let id = self.register(
                         base,

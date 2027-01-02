@@ -16,12 +16,13 @@ use crate::{
     index::{
         prefilter::DatasetPreFilter,
         scalar_logical::{
-            open_named_scalar_index, open_scalar_index_segments, scalar_index_fragment_bitmap,
+            LogicalScalarIndex, OpenedScalarIndexCache, open_named_scalar_index,
+            open_scalar_index_segments_with_physical_rows, scalar_index_fragment_bitmap,
         },
     },
 };
 use arrow_array::{Array, ArrayRef, RecordBatch, UInt64Array, cast::AsArray, types::UInt64Type};
-use arrow_schema::{Schema, SchemaRef};
+use arrow_schema::{DataType, Schema, SchemaRef};
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::{
@@ -39,8 +40,9 @@ use futures::{
     FutureExt, StreamExt, TryFutureExt, TryStreamExt, future::BoxFuture, stream::BoxStream,
 };
 use lance_core::{
-    Error, ROW_ADDR_FIELD, ROW_ID_FIELD, Result,
+    Error, ROW_ADDR, ROW_ADDR_FIELD, ROW_ID, ROW_ID_FIELD, Result,
     deepsize::DeepSizeOf,
+    memory::{cgroup_memory_limit_bytes, constrained_cgroup_limit_bytes},
     utils::{address::RowAddress, deletion::DeletionVector},
 };
 use lance_datafusion::{
@@ -58,8 +60,9 @@ use lance_index::{
     Index, IndexType,
     metrics::MetricsCollector,
     scalar::{
-        AnyQuery, CreatedIndex, IndexStore, OldIndexDataFilter, SargableQuery, ScalarIndex,
-        ScalarIndexParams, SearchOptions, SearchResult, UpdateCriteria,
+        AnyQuery, CreatedIndex, IndexStore, InternalScalarIndexCostEstimate, OldIndexDataFilter,
+        SargableQuery, ScalarIndex, ScalarIndexParams, SearchOptions, SearchResult, UpdateCriteria,
+        estimate_scalar_index_search_cost,
         expression::{ScalarIndexExpr, ScalarIndexLoader, ScalarIndexSearch},
     },
 };
@@ -70,6 +73,24 @@ use lance_select::{
 use lance_table::format::Fragment;
 use roaring::RoaringBitmap;
 use tracing::{debug_span, instrument};
+
+/// Flushes accumulated per-query `IoStats` into `IndexMetrics` gauges when an
+/// async scalar-index execution future or stream finishes, errors, or is dropped.
+struct FlushIoGuard<'a>(&'a IndexMetrics);
+
+impl Drop for FlushIoGuard<'_> {
+    fn drop(&mut self) {
+        self.0.flush_io();
+    }
+}
+
+struct OwnedFlushIoGuard(Arc<IndexMetrics>);
+
+impl Drop for OwnedFlushIoGuard {
+    fn drop(&mut self) {
+        self.0.flush_io();
+    }
+}
 
 #[async_trait]
 impl ScalarIndexLoader for Dataset {
@@ -134,6 +155,9 @@ fn restrict_search_result_to_fragments(
 struct FragmentScopedScalarIndex {
     inner: Arc<dyn ScalarIndex>,
     fragments: RoaringBitmap,
+    /// Full physical row count across all fragments covered by the underlying
+    /// segment(s) prior to fragment restriction.
+    segment_physical_rows: u64,
 }
 
 impl DeepSizeOf for FragmentScopedScalarIndex {
@@ -232,24 +256,36 @@ pub(crate) struct ScopedScalarIndexLoader<'a> {
     fragments: Option<&'a RoaringBitmap>,
     segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
     leaf_fragments: Option<&'a RoaringBitmap>,
+    opened_cache: Option<&'a OpenedScalarIndexCache>,
 }
 
 impl<'a> ScopedScalarIndexLoader<'a> {
-    pub(crate) fn for_expr(
+    pub(crate) async fn for_expr(
         expr: &ScalarIndexExpr,
         dataset: &'a Dataset,
         fragments: Option<&'a RoaringBitmap>,
         segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
-    ) -> Self {
-        let leaf_fragments = fragments.filter(|scope| {
-            *scope != dataset.fragment_bitmap().as_ref() && !Self::contains_negation(expr)
-        });
-        Self {
+    ) -> Result<Self> {
+        Self::for_expr_with_cache(expr, dataset, fragments, segment_uuids, None).await
+    }
+
+    pub(crate) async fn for_expr_with_cache(
+        expr: &ScalarIndexExpr,
+        dataset: &'a Dataset,
+        fragments: Option<&'a RoaringBitmap>,
+        segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+        opened_cache: Option<&'a OpenedScalarIndexCache>,
+    ) -> Result<Self> {
+        let live = dataset.load_fragment_bitmap().await?;
+        let leaf_fragments =
+            fragments.filter(|scope| *scope != live.as_ref() && !Self::contains_negation(expr));
+        Ok(Self {
             dataset,
             fragments,
             segment_uuids,
             leaf_fragments,
-        }
+            opened_cache,
+        })
     }
 
     // NOT can turn leaf hits into exclusions outside the fragment scope.
@@ -278,13 +314,14 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
         index_name: &str,
         metrics: &dyn MetricsCollector,
     ) -> Result<Arc<dyn ScalarIndex>> {
-        let index = open_scalar_index_segments(
+        let (index, segment_physical_rows) = open_scalar_index_segments_with_physical_rows(
             self.dataset,
             column,
             index_name,
             self.fragments,
             self.segment_uuids,
             metrics,
+            self.opened_cache,
         )
         .await?;
         // Without stable row IDs, native row IDs can be scoped as addresses.
@@ -294,6 +331,7 @@ impl ScalarIndexLoader for ScopedScalarIndexLoader<'_> {
             return Ok(Arc::new(FragmentScopedScalarIndex {
                 inner: index,
                 fragments: fragments.clone(),
+                segment_physical_rows,
             }));
         }
         Ok(index)
@@ -367,6 +405,946 @@ pub(crate) fn prefilter_upper_in_coverage(
     upper
 }
 
+/// Recursively attach an execution-scoped [`OpenedScalarIndexCache`] to any
+/// [`ScalarIndexExec`] descendant bound to the same pinned `dataset` snapshot.
+pub(crate) fn attach_shared_opened_indices(
+    plan: &Arc<dyn ExecutionPlan>,
+    dataset: &Arc<Dataset>,
+    cache: &OpenedScalarIndexCache,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    if let Some(scalar_exec) = plan.downcast_ref::<ScalarIndexExec>() {
+        if Arc::ptr_eq(scalar_exec.dataset(), dataset) {
+            return Ok(Arc::new(
+                scalar_exec.with_shared_opened_indices(cache.clone()),
+            ));
+        }
+        return Ok(plan.clone());
+    }
+    let children = plan.children();
+    if children.is_empty() {
+        return Ok(plan.clone());
+    }
+    let mut changed = false;
+    let mut new_children = Vec::with_capacity(children.len());
+    for child in children {
+        let updated = attach_shared_opened_indices(child, dataset, cache)?;
+        if !Arc::ptr_eq(&updated, child) {
+            changed = true;
+        }
+        new_children.push(updated);
+    }
+    if changed {
+        Ok(datafusion::physical_plan::replace_children_if_necessary(
+            plan.clone(),
+            new_children,
+        )?)
+    } else {
+        Ok(plan.clone())
+    }
+}
+
+/// Internal cross-crate cost and working-set admission gate for scalar index execution.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct ScalarIndexCostGate {
+    pub for_count_only: bool,
+    pub has_after_filter_limit: bool,
+    pub atomic_subtree: bool,
+    pub under_not: bool,
+    pub scope_rows: u64,
+    pub scope_fragments: u64,
+    pub scope_deletion_runs: u64,
+    pub uncovered_deletion_runs: u64,
+    pub max_frag_deletion_runs: u64,
+    pub estimated_scan_bytes: u64,
+    pub working_set_cap_bytes: u64,
+}
+
+/// Outcome of pruning a [`ScalarIndexExpr`] against a [`ScalarIndexCostGate`].
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub enum ScalarIndexPruneOutcome {
+    KeepAll,
+    Pruned {
+        expr: ScalarIndexExpr,
+        downgraded_to_at_most: bool,
+    },
+    DropAll,
+}
+
+const MIN_CGROUP_WORKING_SET_CAP_BYTES: u64 = 8 << 20;
+const MAX_CGROUP_WORKING_SET_CAP_BYTES: u64 = 64 << 20;
+const MIN_DIVIDED_WORKING_SET_CAP_BYTES: u64 = 1 << 20;
+// Sized to cover <= 4 standard BTree/Bitmap pages (including a single ~300 KiB MiniBlock
+// Bitmap lookup page on small high-cardinality tables) so point lookups and tiny indexes are
+// never wrongly declined while remaining strictly bounded by `working_set_cap_bytes` above.
+const TINY_INDEX_MAX_PAYLOAD_BYTES: u64 = 512 * 1024;
+const TINY_INDEX_MAX_PEAK_BYTES: u64 = 1536 * 1024;
+const TINY_INDEX_MAX_PAGES: usize = 4;
+const POSTING_MERGE_OVERHEAD_BYTES: u64 = 4096;
+/// Maximum number of runs held per active window when `FilteredReadExec`
+/// streams a positive `AllowList` via `physical_selection` /
+/// `PhysicalReadWindows` (matching `physical_windows::WINDOW_ROWS`).
+const STREAMING_ALLOW_LIST_WINDOW_RUNS: u64 = 64 * 1024;
+
+pub(super) fn default_working_set_cap_bytes(concurrent_leaf_divisor: u32) -> u64 {
+    let base_cap = match constrained_cgroup_limit_bytes(cgroup_memory_limit_bytes()) {
+        Some(limit) => (limit / 8).clamp(
+            MIN_CGROUP_WORKING_SET_CAP_BYTES,
+            MAX_CGROUP_WORKING_SET_CAP_BYTES,
+        ),
+        None => MAX_CGROUP_WORKING_SET_CAP_BYTES,
+    };
+    (base_cap / u64::from(concurrent_leaf_divisor.max(1))).max(MIN_DIVIDED_WORKING_SET_CAP_BYTES)
+}
+
+fn fragment_deletion_runs(frag: &Fragment, with_deleted_rows: bool) -> u64 {
+    if with_deleted_rows {
+        return 1;
+    }
+    match &frag.deletion_file {
+        None => 1,
+        Some(df) => {
+            let phys = frag.physical_rows.unwrap_or(0) as u64;
+            let deleted = df
+                .num_deleted_rows
+                .map(|n| n as u64)
+                .unwrap_or_else(|| phys.max(1));
+            1u64.saturating_add(deleted)
+        }
+    }
+}
+
+fn estimate_data_type_width(data_type: &DataType) -> u64 {
+    match data_type {
+        DataType::Null => 1,
+        DataType::Boolean => 1,
+        DataType::FixedSizeBinary(len) => (*len).max(1) as u64,
+        DataType::FixedSizeList(field, len) => {
+            let elem = estimate_data_type_width(field.data_type());
+            (*len).max(1) as u64 * elem
+        }
+        DataType::Struct(fields) => fields
+            .iter()
+            .map(|f| estimate_data_type_width(f.data_type()))
+            .fold(0u64, u64::saturating_add)
+            .max(1),
+        DataType::Dictionary(key_type, _) => key_type.primitive_width().unwrap_or(4) as u64,
+        other => other.primitive_width().map(|w| w as u64).unwrap_or(32),
+    }
+}
+
+fn estimate_projected_row_bytes(dataset: &Dataset, projected_columns: &[String]) -> u64 {
+    let schema = dataset.schema();
+    let mut seen = HashSet::with_capacity(projected_columns.len());
+    let mut total = 0u64;
+    for col in projected_columns {
+        if !seen.insert(col.as_str()) {
+            continue;
+        }
+        if col == ROW_ID || col == ROW_ADDR {
+            if dataset.manifest.uses_stable_row_ids() {
+                total = total.saturating_add(8);
+            }
+            continue;
+        }
+        if let Some(field) = schema.field(col) {
+            total = total.saturating_add(estimate_data_type_width(&field.data_type()));
+        } else {
+            total = total.saturating_add(16);
+        }
+    }
+    total.max(4)
+}
+
+impl ScalarIndexCostGate {
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn for_dataset(
+        dataset: &Dataset,
+        projected_columns: &[String],
+        scope_fragments: Option<&RoaringBitmap>,
+        covered_fragments: Option<&RoaringBitmap>,
+        for_count_only: bool,
+        has_after_filter_limit: bool,
+        concurrent_leaf_divisor: u32,
+        atomic_subtree: bool,
+        under_not: bool,
+    ) -> Self {
+        let mut scope_rows = 0u64;
+        let mut scope_frags = 0u64;
+        let mut scope_deletion_runs = 0u64;
+        let mut uncovered_deletion_runs = 0u64;
+        let mut max_frag_deletion_runs = 0u64;
+
+        for frag in dataset.fragments().iter() {
+            let frag_id = frag.id as u32;
+            if scope_fragments.is_some_and(|scope| !scope.contains(frag_id)) {
+                continue;
+            }
+            scope_frags = scope_frags.saturating_add(1);
+            let phys = frag.physical_rows.unwrap_or(0) as u64;
+            let live = frag.num_rows().map(|n| n as u64).unwrap_or(phys);
+            scope_rows = scope_rows.saturating_add(live);
+            let del_runs = fragment_deletion_runs(frag, false);
+            scope_deletion_runs = scope_deletion_runs.saturating_add(del_runs);
+            max_frag_deletion_runs = max_frag_deletion_runs.max(del_runs);
+            if covered_fragments.is_some_and(|cov| !cov.contains(frag_id)) {
+                uncovered_deletion_runs = uncovered_deletion_runs.saturating_add(del_runs);
+            }
+        }
+
+        let bytes_per_row = estimate_projected_row_bytes(dataset, projected_columns);
+        let estimated_scan_bytes = scope_rows.saturating_mul(bytes_per_row);
+        let working_set_cap_bytes = default_working_set_cap_bytes(concurrent_leaf_divisor);
+
+        Self {
+            for_count_only,
+            has_after_filter_limit,
+            atomic_subtree,
+            under_not,
+            scope_rows,
+            scope_fragments: scope_frags,
+            scope_deletion_runs,
+            uncovered_deletion_runs,
+            max_frag_deletion_runs,
+            estimated_scan_bytes,
+            working_set_cap_bytes,
+        }
+    }
+}
+
+/// Count disjoint contiguous runs in `bitmap`, exiting early once `runs > max_runs`.
+fn bounded_bitmap_runs(bitmap: &RoaringBitmap, max_runs: u64) -> u64 {
+    let len = bitmap.len();
+    if len == 0 {
+        return 0;
+    }
+    if let (Some(first), Some(last)) = (bitmap.min(), bitmap.max())
+        && u64::from(last) - u64::from(first) + 1 == len
+    {
+        return 1;
+    }
+    let mut runs = 0u64;
+    let mut iter = bitmap.iter();
+    while iter.next_range().is_some() {
+        runs += 1;
+        if runs > max_runs {
+            return runs;
+        }
+    }
+    runs
+}
+
+/// Bound the disjoint range count produced by intersecting `bm` with a
+/// fragment's live rows after subtracting `frag_del_runs - 1` deletion splits.
+fn post_deletion_bitmap_runs(
+    bm: &RoaringBitmap,
+    phys: u64,
+    frag_del_runs: u64,
+    total_so_far: u64,
+    cap_runs: u64,
+) -> u64 {
+    let bm_len = if phys > 0 {
+        bm.len().min(phys)
+    } else {
+        bm.len()
+    };
+    if bm_len == 0 {
+        return 0;
+    }
+    let del_splits = frag_del_runs.saturating_sub(1);
+    if total_so_far.saturating_add(bm_len) <= cap_runs {
+        bm_len
+    } else {
+        let remaining = cap_runs.saturating_sub(total_so_far);
+        let min_del_split_runs = del_splits.saturating_add(1).min(bm_len);
+        if min_del_split_runs > remaining {
+            min_del_split_runs
+        } else {
+            let runs = bounded_bitmap_runs(bm, remaining.saturating_sub(del_splits));
+            runs.saturating_add(del_splits).min(bm_len)
+        }
+    }
+}
+
+/// Defense-in-depth realized range-budget check over `(upper, applicable_fragments,
+/// physical_row_addr_prefilter)` before `FilteredReadStream::plan_scan` opens any
+/// deletion vector or expands any `Vec<Range<u64>>`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn realized_mask_exceeds_working_set_cap(
+    scoped_fragments: &[Fragment],
+    applicable_fragments: &RoaringBitmap,
+    upper: &RowAddrMask,
+    physical_row_addr_prefilter: Option<&RowAddrTreeMap>,
+    only_indexed_fragments: bool,
+    has_after_filter_limit: bool,
+    with_deleted_rows: bool,
+    working_set_cap_bytes: u64,
+) -> bool {
+    let range_bytes_per_run: u64 = if has_after_filter_limit { 80 } else { 64 };
+    let cap_runs = working_set_cap_bytes / range_bytes_per_run;
+
+    let mut uncovered_runs = 0u64;
+    let mut covered_runs = 0u64;
+    let mut max_frag_scratch_runs = 0u64;
+
+    for frag in scoped_fragments {
+        let frag_id = frag.id as u32;
+        let prefilter_bitmap = match physical_row_addr_prefilter {
+            None => None,
+            Some(prefilter) => match prefilter.get(&frag_id) {
+                None => continue,
+                Some(RowAddrSelection::Full) => None,
+                Some(RowAddrSelection::Partial(pbm)) if pbm.is_empty() => continue,
+                Some(RowAddrSelection::Partial(pbm)) => Some(pbm),
+            },
+        };
+        let phys = frag.physical_rows.unwrap_or(0) as u64;
+        let frag_del_runs = fragment_deletion_runs(frag, with_deleted_rows);
+        let total_so_far = uncovered_runs.saturating_add(covered_runs);
+
+        if !applicable_fragments.contains(frag_id) {
+            if only_indexed_fragments {
+                continue;
+            }
+            if let Some(pbm) = prefilter_bitmap {
+                let runs =
+                    post_deletion_bitmap_runs(pbm, phys, frag_del_runs, total_so_far, cap_runs);
+                uncovered_runs = uncovered_runs.saturating_add(runs);
+            } else {
+                uncovered_runs = uncovered_runs.saturating_add(frag_del_runs);
+            }
+        } else {
+            match upper {
+                RowAddrMask::AllowList(rows) => match rows.get(&frag_id) {
+                    None => {}
+                    Some(RowAddrSelection::Full) => {
+                        if let Some(pbm) = prefilter_bitmap {
+                            let runs = post_deletion_bitmap_runs(
+                                pbm,
+                                phys,
+                                frag_del_runs,
+                                total_so_far,
+                                cap_runs,
+                            );
+                            covered_runs = covered_runs.saturating_add(runs);
+                        } else {
+                            covered_runs = covered_runs.saturating_add(frag_del_runs);
+                            max_frag_scratch_runs = max_frag_scratch_runs.max(frag_del_runs);
+                        }
+                    }
+                    Some(RowAddrSelection::Partial(bm)) if !bm.is_empty() => {
+                        if let Some(pbm) = prefilter_bitmap {
+                            let intersected = bm & pbm;
+                            let runs = post_deletion_bitmap_runs(
+                                &intersected,
+                                phys,
+                                frag_del_runs,
+                                total_so_far,
+                                cap_runs,
+                            );
+                            covered_runs = covered_runs.saturating_add(runs);
+                        } else {
+                            max_frag_scratch_runs = max_frag_scratch_runs.max(frag_del_runs);
+                            let runs = post_deletion_bitmap_runs(
+                                bm,
+                                phys,
+                                frag_del_runs,
+                                total_so_far,
+                                cap_runs,
+                            );
+                            covered_runs = covered_runs.saturating_add(runs);
+                        }
+                    }
+                    Some(RowAddrSelection::Partial(_)) => {}
+                },
+                RowAddrMask::BlockList(blocked) => match blocked.get(&frag_id) {
+                    Some(RowAddrSelection::Full) => {}
+                    None => {
+                        if let Some(pbm) = prefilter_bitmap {
+                            let runs = post_deletion_bitmap_runs(
+                                pbm,
+                                phys,
+                                frag_del_runs,
+                                total_so_far,
+                                cap_runs,
+                            );
+                            covered_runs = covered_runs.saturating_add(runs);
+                        } else {
+                            covered_runs = covered_runs.saturating_add(frag_del_runs);
+                        }
+                    }
+                    Some(RowAddrSelection::Partial(bm)) => {
+                        if let Some(pbm) = prefilter_bitmap {
+                            let mut live_pbm = pbm.clone();
+                            live_pbm -= bm;
+                            let runs = post_deletion_bitmap_runs(
+                                &live_pbm,
+                                phys,
+                                frag_del_runs,
+                                total_so_far,
+                                cap_runs,
+                            );
+                            covered_runs = covered_runs.saturating_add(runs);
+                        } else {
+                            let bm_len = bm.len();
+                            let extra = if total_so_far
+                                .saturating_add(frag_del_runs)
+                                .saturating_add(bm_len)
+                                <= cap_runs
+                            {
+                                bm_len
+                            } else {
+                                let remaining = cap_runs
+                                    .saturating_sub(total_so_far.saturating_add(frag_del_runs));
+                                bounded_bitmap_runs(bm, remaining)
+                            };
+                            let frag_runs = frag_del_runs.saturating_add(extra).min(phys.max(1));
+                            covered_runs = covered_runs.saturating_add(frag_runs);
+                        }
+                    }
+                },
+            }
+        }
+
+        let base_bytes = uncovered_runs
+            .saturating_add(covered_runs)
+            .saturating_mul(range_bytes_per_run);
+        if base_bytes > working_set_cap_bytes {
+            return true;
+        }
+        if let Some(pbm) = prefilter_bitmap {
+            // `FilteredReadStream::plan_scan` materializes `to_read` for `pbm`
+            // (16 B per run) before intersecting with `upper`.
+            let rem_scratch_runs = (working_set_cap_bytes - base_bytes) / 16;
+            if pbm.len() > rem_scratch_runs {
+                let pbm_runs =
+                    post_deletion_bitmap_runs(pbm, phys, frag_del_runs, 0, rem_scratch_runs);
+                max_frag_scratch_runs = max_frag_scratch_runs.max(pbm_runs);
+            }
+        }
+        let scratch_bytes = max_frag_scratch_runs.saturating_mul(16);
+        if base_bytes.saturating_add(scratch_bytes) > working_set_cap_bytes {
+            return true;
+        }
+    }
+
+    false
+}
+
+async fn estimate_loaded_index_search_cost(
+    index: &Arc<dyn ScalarIndex>,
+    query: &dyn AnyQuery,
+    options: SearchOptions,
+    fallback_segment_rows: u64,
+) -> Result<Option<InternalScalarIndexCostEstimate>> {
+    // Unwrap FragmentScopedScalarIndex while keeping all pre-restriction
+    // estimates sized to the full physical segment (restriction happens post-search).
+    let (inner, segment_rows) = match index.as_any().downcast_ref::<FragmentScopedScalarIndex>() {
+        Some(scoped) => (&scoped.inner, scoped.segment_physical_rows),
+        None => (index, fallback_segment_rows),
+    };
+    if let Some(logical) = inner.as_any().downcast_ref::<LogicalScalarIndex>() {
+        return logical.estimate_search_cost(query, options).await;
+    }
+    let as_index = inner.clone().as_index();
+    estimate_scalar_index_search_cost(as_index.as_ref(), query, options, segment_rows).await
+}
+
+struct NodeCostDecision {
+    outcome: ScalarIndexPruneOutcome,
+    peak_bytes: u64,
+    effective_cost_bytes: u64,
+    /// True only when this node produces a selective positive `AllowList` upper bound
+    /// whose output-range expansion is already budgeted in `peak_bytes`. Negated
+    /// (`Not` / `BlockList`), unestimated, and broad (`selectivity >= 0.5`) nodes
+    /// MUST set this to `false` so enclosing positive `And` nodes never retain broad
+    /// leaves without an actual selective positive output bound.
+    bounds_positive_output: bool,
+    /// When a positive `!needs_recheck` leaf was declined standalone, carries
+    /// `(search_peak_bytes, index_effective_cost_bytes)` so an enclosing positive
+    /// `And` that already admitted a selective positive conjunct (bounding output
+    /// rows and paying `range_bytes` in `cum_peak`) can retain compact leaves that
+    /// avoid costly per-fragment data-column rechecks within `working_set_cap_bytes`.
+    declined_and_leaf: Option<(u64, u64)>,
+}
+
+struct AndCandidate {
+    idx: usize,
+    expr: ScalarIndexExpr,
+    peak_bytes: u64,
+    effective_cost_bytes: u64,
+    downgraded: bool,
+    bounds_positive_output: bool,
+}
+
+fn flatten_and<'a>(expr: &'a ScalarIndexExpr, out: &mut Vec<&'a ScalarIndexExpr>) {
+    match expr {
+        ScalarIndexExpr::And(lhs, rhs) => {
+            flatten_and(lhs, out);
+            flatten_and(rhs, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn eval_leaf_cost(
+    est: &InternalScalarIndexCostEstimate,
+    gate: &ScalarIndexCostGate,
+    track_nulls: bool,
+    under_not: bool,
+) -> Option<(u64, u64)> {
+    let range_bytes_per_run: u64 = if gate.for_count_only {
+        0
+    } else if gate.has_after_filter_limit {
+        80
+    } else {
+        64
+    };
+    let is_negated = under_not || gate.under_not;
+    let range_bytes = if is_negated {
+        let block_runs = gate
+            .scope_deletion_runs
+            .saturating_add(est.estimated_true_rows)
+            .saturating_add(est.estimated_unknown_rows)
+            .min(gate.scope_rows.max(gate.scope_fragments));
+        block_runs.saturating_mul(range_bytes_per_run)
+    } else {
+        let raw_allow_runs = est
+            .estimated_true_rows
+            .saturating_add(if track_nulls {
+                est.estimated_unknown_rows
+            } else {
+                0
+            })
+            .min(gate.scope_rows)
+            .saturating_add(gate.uncovered_deletion_runs);
+        let streams_allow_list = !gate.for_count_only && !gate.has_after_filter_limit;
+        let allow_runs = if streams_allow_list {
+            raw_allow_runs.min(STREAMING_ALLOW_LIST_WINDOW_RUNS)
+        } else {
+            raw_allow_runs
+        };
+        let scratch = if gate.for_count_only {
+            0
+        } else if streams_allow_list {
+            gate.max_frag_deletion_runs
+                .min(STREAMING_ALLOW_LIST_WINDOW_RUNS)
+                .saturating_mul(16)
+        } else {
+            gate.max_frag_deletion_runs.saturating_mul(16)
+        };
+        allow_runs
+            .saturating_mul(range_bytes_per_run)
+            .saturating_add(scratch)
+    };
+    let peak_bytes = est.search_peak_bytes.saturating_add(range_bytes);
+
+    // Zero-match bypass (with deletion-run guard for uncovered and negated cases).
+    if est.read_pages == 0
+        && est.index_payload_bytes == 0
+        && est.search_peak_bytes == 0
+        && est.estimated_true_rows == 0
+        && est.estimated_unknown_rows == 0
+    {
+        let uncovered_runs = if !gate.for_count_only && !gate.has_after_filter_limit {
+            gate.uncovered_deletion_runs
+                .min(STREAMING_ALLOW_LIST_WINDOW_RUNS)
+        } else {
+            gate.uncovered_deletion_runs
+        };
+        let uncovered_ok =
+            uncovered_runs.saturating_mul(range_bytes_per_run) <= gate.working_set_cap_bytes;
+        let negated_ok = !is_negated
+            || gate.scope_deletion_runs.saturating_mul(range_bytes_per_run)
+                <= gate.working_set_cap_bytes;
+        return if uncovered_ok && negated_ok {
+            Some((peak_bytes, 0))
+        } else {
+            None
+        };
+    }
+
+    // Hard working-set cap.
+    if peak_bytes > gate.working_set_cap_bytes {
+        return None;
+    }
+
+    let index_effective_cost_bytes = est.index_payload_bytes.saturating_mul(2).saturating_add(
+        (est.postings_to_merge as u64).saturating_mul(POSTING_MERGE_OVERHEAD_BYTES),
+    );
+
+    // Tiny-index guard (point-lookup & unit-test safety, zero OOM risk; strictly
+    // subordinate to `working_set_cap_bytes` checked above).
+    if est.index_payload_bytes <= TINY_INDEX_MAX_PAYLOAD_BYTES
+        && peak_bytes <= TINY_INDEX_MAX_PEAK_BYTES
+        && est.read_pages <= TINY_INDEX_MAX_PAGES
+    {
+        return Some((peak_bytes, index_effective_cost_bytes));
+    }
+
+    // Byte-cost inequality.
+    let effective_selectivity = if is_negated {
+        1.0 - est.selectivity.clamp(0.0, 1.0)
+    } else {
+        est.selectivity.clamp(0.0, 1.0)
+    };
+    let scan_savings_bytes: u64 = if gate.for_count_only {
+        gate.estimated_scan_bytes
+    } else {
+        ((1.0 - effective_selectivity) * gate.estimated_scan_bytes as f64) as u64
+    };
+    if index_effective_cost_bytes < scan_savings_bytes {
+        Some((peak_bytes, index_effective_cost_bytes))
+    } else {
+        None
+    }
+}
+
+fn prune_node<'a>(
+    expr: &'a ScalarIndexExpr,
+    loader: &'a dyn ScalarIndexLoader,
+    gate: &'a ScalarIndexCostGate,
+    metrics: &'a dyn MetricsCollector,
+    track_nulls: bool,
+    under_not: bool,
+    must_be_exact: bool,
+) -> BoxFuture<'a, Result<NodeCostDecision>> {
+    async move {
+        match expr {
+            ScalarIndexExpr::Query(search) => {
+                let index = loader
+                    .load_index(&search.column, &search.index_name, metrics)
+                    .await?;
+                let options = SearchOptions::default().with_track_nulls(track_nulls);
+                let Some(est) = estimate_loaded_index_search_cost(
+                    &index,
+                    search.query.as_ref(),
+                    options,
+                    gate.scope_rows,
+                )
+                .await?
+                else {
+                    return Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::KeepAll,
+                        peak_bytes: 0,
+                        effective_cost_bytes: 0,
+                        bounds_positive_output: false,
+                        declined_and_leaf: None,
+                    });
+                };
+                match eval_leaf_cost(&est, gate, track_nulls, under_not) {
+                    Some((peak_bytes, effective_cost_bytes)) => Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::KeepAll,
+                        peak_bytes,
+                        effective_cost_bytes,
+                        bounds_positive_output: !(under_not || gate.under_not)
+                            && est.selectivity < 0.5,
+                        declined_and_leaf: None,
+                    }),
+                    None => {
+                        let declined_and_leaf =
+                            (!search.needs_recheck && !(under_not || gate.under_not)).then(|| {
+                                let eff_cost =
+                                    est.index_payload_bytes.saturating_mul(2).saturating_add(
+                                        (est.postings_to_merge as u64)
+                                            .saturating_mul(POSTING_MERGE_OVERHEAD_BYTES),
+                                    );
+                                (est.search_peak_bytes, eff_cost)
+                            });
+                        Ok(NodeCostDecision {
+                            outcome: ScalarIndexPruneOutcome::DropAll,
+                            peak_bytes: 0,
+                            effective_cost_bytes: u64::MAX,
+                            bounds_positive_output: false,
+                            declined_and_leaf,
+                        })
+                    }
+                }
+            }
+            ScalarIndexExpr::Not(inner) => {
+                let decision = prune_node(inner, loader, gate, metrics, true, true, true).await?;
+                match decision.outcome {
+                    ScalarIndexPruneOutcome::KeepAll
+                        if decision.peak_bytes <= gate.working_set_cap_bytes =>
+                    {
+                        // A `Not` node produces a `BlockList` complement, never a
+                        // selective positive `AllowList` upper bound.
+                        Ok(NodeCostDecision {
+                            bounds_positive_output: false,
+                            declined_and_leaf: None,
+                            ..decision
+                        })
+                    }
+                    _ => Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::DropAll,
+                        peak_bytes: 0,
+                        effective_cost_bytes: u64::MAX,
+                        bounds_positive_output: false,
+                        declined_and_leaf: None,
+                    }),
+                }
+            }
+            ScalarIndexExpr::Or(lhs, rhs) => {
+                let (lhs_dec, rhs_dec) = futures::try_join!(
+                    prune_node(lhs, loader, gate, metrics, track_nulls, under_not, true),
+                    prune_node(rhs, loader, gate, metrics, track_nulls, under_not, true),
+                )?;
+                let combined_peak = lhs_dec.peak_bytes.saturating_add(rhs_dec.peak_bytes);
+                if matches!(lhs_dec.outcome, ScalarIndexPruneOutcome::KeepAll)
+                    && matches!(rhs_dec.outcome, ScalarIndexPruneOutcome::KeepAll)
+                    && combined_peak <= gate.working_set_cap_bytes
+                {
+                    Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::KeepAll,
+                        peak_bytes: combined_peak,
+                        effective_cost_bytes: lhs_dec
+                            .effective_cost_bytes
+                            .saturating_add(rhs_dec.effective_cost_bytes),
+                        bounds_positive_output: lhs_dec.bounds_positive_output
+                            && rhs_dec.bounds_positive_output,
+                        declined_and_leaf: None,
+                    })
+                } else {
+                    Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::DropAll,
+                        peak_bytes: 0,
+                        effective_cost_bytes: u64::MAX,
+                        bounds_positive_output: false,
+                        declined_and_leaf: None,
+                    })
+                }
+            }
+            ScalarIndexExpr::And(_, _) => {
+                let mut conjuncts = Vec::new();
+                flatten_and(expr, &mut conjuncts);
+                let atomic = gate.atomic_subtree || must_be_exact;
+                let is_negated = under_not || gate.under_not;
+
+                let evaluated = futures::future::try_join_all(conjuncts.iter().enumerate().map(
+                    |(idx, &conj)| async move {
+                        let dec =
+                            prune_node(conj, loader, gate, metrics, track_nulls, under_not, atomic)
+                                .await?;
+                        Ok::<_, Error>((idx, conj, dec))
+                    },
+                ))
+                .await?;
+                if atomic
+                    && evaluated.iter().any(|(_, _, dec)| {
+                        !matches!(dec.outcome, ScalarIndexPruneOutcome::KeepAll)
+                            && (is_negated || dec.declined_and_leaf.is_none())
+                    })
+                {
+                    return Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::DropAll,
+                        peak_bytes: 0,
+                        effective_cost_bytes: u64::MAX,
+                        bounds_positive_output: false,
+                        declined_and_leaf: None,
+                    });
+                }
+
+                let mut candidates: Vec<AndCandidate> = Vec::new();
+                let mut recheck_candidates: Vec<(usize, &ScalarIndexExpr, u64, u64)> = Vec::new();
+                let mut any_dropped = false;
+                for (idx, conj, dec) in evaluated {
+                    match dec.outcome {
+                        ScalarIndexPruneOutcome::KeepAll => {
+                            candidates.push(AndCandidate {
+                                idx,
+                                expr: conj.clone(),
+                                peak_bytes: dec.peak_bytes,
+                                effective_cost_bytes: dec.effective_cost_bytes,
+                                downgraded: false,
+                                bounds_positive_output: dec.bounds_positive_output,
+                            });
+                        }
+                        ScalarIndexPruneOutcome::Pruned {
+                            expr: pruned,
+                            downgraded_to_at_most,
+                        } => {
+                            if downgraded_to_at_most {
+                                any_dropped = true;
+                            }
+                            candidates.push(AndCandidate {
+                                idx,
+                                expr: pruned,
+                                peak_bytes: dec.peak_bytes,
+                                effective_cost_bytes: dec.effective_cost_bytes,
+                                downgraded: downgraded_to_at_most,
+                                bounds_positive_output: dec.bounds_positive_output,
+                            });
+                        }
+                        ScalarIndexPruneOutcome::DropAll => {
+                            if !is_negated
+                                && let Some((search_peak, eff_cost)) = dec.declined_and_leaf
+                            {
+                                recheck_candidates.push((idx, conj, search_peak, eff_cost));
+                            } else {
+                                any_dropped = true;
+                            }
+                        }
+                    }
+                }
+
+                candidates.sort_by_key(|c| (c.effective_cost_bytes, c.peak_bytes, c.idx));
+                let mut admitted: Vec<AndCandidate> = Vec::new();
+                let mut cum_peak = 0u64;
+                let mut cum_cost = 0u64;
+                for item in candidates {
+                    if cum_peak.saturating_add(item.peak_bytes) <= gate.working_set_cap_bytes {
+                        cum_peak = cum_peak.saturating_add(item.peak_bytes);
+                        cum_cost = cum_cost.saturating_add(item.effective_cost_bytes);
+                        admitted.push(item);
+                    } else {
+                        any_dropped = true;
+                    }
+                }
+
+                // In a positive `And` that already admitted at least one selective
+                // positive `AllowList` conjunct (whose range expansion is already
+                // budgeted in `cum_peak` and upper-bounds the intersected output
+                // rows — explicitly excluding `Not`/`BlockList` and unestimated
+                // conjuncts), retain compact declined leaves (e.g. a small broad
+                // Bitmap) whose incremental `search_peak_bytes` fits inside
+                // `working_set_cap_bytes` and whose index read cost is cheaper than
+                // rechecking the column from data files.
+                if !is_negated && admitted.iter().any(|c| c.bounds_positive_output) {
+                    let col_recheck_bytes = gate
+                        .scope_rows
+                        .saturating_mul(2)
+                        .min(gate.estimated_scan_bytes);
+                    recheck_candidates.sort_by_key(|(idx, _, search_peak, eff_cost)| {
+                        (*eff_cost, *search_peak, *idx)
+                    });
+                    for (idx, conj, search_peak, eff_cost) in recheck_candidates {
+                        if eff_cost < col_recheck_bytes
+                            && cum_peak.saturating_add(search_peak) <= gate.working_set_cap_bytes
+                        {
+                            cum_peak = cum_peak.saturating_add(search_peak);
+                            cum_cost = cum_cost.saturating_add(eff_cost);
+                            admitted.push(AndCandidate {
+                                idx,
+                                expr: conj.clone(),
+                                peak_bytes: search_peak,
+                                effective_cost_bytes: eff_cost,
+                                downgraded: false,
+                                bounds_positive_output: false,
+                            });
+                        } else {
+                            any_dropped = true;
+                        }
+                    }
+                } else if !recheck_candidates.is_empty() {
+                    any_dropped = true;
+                }
+
+                if admitted.is_empty() {
+                    return Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::DropAll,
+                        peak_bytes: 0,
+                        effective_cost_bytes: u64::MAX,
+                        bounds_positive_output: false,
+                        declined_and_leaf: None,
+                    });
+                }
+                let has_positive_bound =
+                    !is_negated && admitted.iter().any(|c| c.bounds_positive_output);
+                let all_kept_exact = !any_dropped
+                    && admitted.len() == conjuncts.len()
+                    && admitted.iter().all(|c| !c.downgraded);
+                if atomic {
+                    return if all_kept_exact {
+                        Ok(NodeCostDecision {
+                            outcome: ScalarIndexPruneOutcome::KeepAll,
+                            peak_bytes: cum_peak,
+                            effective_cost_bytes: cum_cost,
+                            bounds_positive_output: has_positive_bound,
+                            declined_and_leaf: None,
+                        })
+                    } else {
+                        Ok(NodeCostDecision {
+                            outcome: ScalarIndexPruneOutcome::DropAll,
+                            peak_bytes: 0,
+                            effective_cost_bytes: u64::MAX,
+                            bounds_positive_output: false,
+                            declined_and_leaf: None,
+                        })
+                    };
+                }
+                if all_kept_exact {
+                    return Ok(NodeCostDecision {
+                        outcome: ScalarIndexPruneOutcome::KeepAll,
+                        peak_bytes: cum_peak,
+                        effective_cost_bytes: cum_cost,
+                        bounds_positive_output: has_positive_bound,
+                        declined_and_leaf: None,
+                    });
+                }
+
+                // Restore original conjunct order.
+                admitted.sort_by_key(|c| c.idx);
+                let mut iter = admitted.into_iter().map(|c| c.expr);
+                let first = iter.next().expect("admitted is non-empty");
+                let rebuilt = iter.fold(first, |acc, rhs| {
+                    ScalarIndexExpr::And(Box::new(acc), Box::new(rhs))
+                });
+                Ok(NodeCostDecision {
+                    outcome: ScalarIndexPruneOutcome::Pruned {
+                        expr: rebuilt,
+                        downgraded_to_at_most: true,
+                    },
+                    peak_bytes: cum_peak,
+                    effective_cost_bytes: cum_cost,
+                    bounds_positive_output: has_positive_bound,
+                    declined_and_leaf: None,
+                })
+            }
+        }
+    }
+    .boxed()
+}
+
+async fn prune_scalar_index_expr_by_cost_with_null_tracking(
+    expr: &ScalarIndexExpr,
+    loader: &dyn ScalarIndexLoader,
+    gate: &ScalarIndexCostGate,
+    metrics: &dyn MetricsCollector,
+    track_nulls: bool,
+) -> Result<ScalarIndexPruneOutcome> {
+    let decision = prune_node(
+        expr,
+        loader,
+        gate,
+        metrics,
+        track_nulls || gate.under_not,
+        gate.under_not,
+        gate.atomic_subtree,
+    )
+    .await?;
+    Ok(decision.outcome)
+}
+
+/// Evaluate and prune a [`ScalarIndexExpr`] against a [`ScalarIndexCostGate`]
+/// using zero-payload index metadata before reading bulk index pages/postings.
+///
+/// Cross-crate callers (such as nullable SQL 3VL scalar-index executors that
+/// run `evaluate_nullable`) always track NULLs on every leaf, so this public
+/// entry point enables null-tracking budgets by default; `ScalarIndexExec`
+/// inside `lance` calls the private helper with `track_nulls = false` unless
+/// executing under `Not`.
+#[doc(hidden)]
+pub async fn prune_scalar_index_expr_by_cost(
+    expr: &ScalarIndexExpr,
+    loader: &dyn ScalarIndexLoader,
+    gate: &ScalarIndexCostGate,
+    metrics: &dyn MetricsCollector,
+) -> Result<ScalarIndexPruneOutcome> {
+    prune_scalar_index_expr_by_cost_with_null_tracking(expr, loader, gate, metrics, true).await
+}
+
 /// An execution node that performs a scalar index search
 ///
 /// This does not actually scan any data.  We only look through the index to determine
@@ -388,6 +1366,11 @@ pub struct ScalarIndexExec {
     /// `(indexed_rows, scan_rows)`. `None` when the planner did not supply
     /// coverage (e.g. an exec constructed directly in a test).
     row_coverage: Option<(u64, u64)>,
+    /// Execution-scoped cache of already-opened scalar index segments shared
+    /// with parent fragment pruning so cold scans avoid redundant segment reads.
+    shared_opened_indices: Option<OpenedScalarIndexCache>,
+    /// Optional cost/working-set admission gate.
+    cost_gate: Option<ScalarIndexCostGate>,
 }
 
 impl DisplayAs for ScalarIndexExec {
@@ -432,6 +1415,44 @@ impl ScalarIndexExec {
             fragment_scope: None,
             segment_uuids: None,
             row_coverage: None,
+            shared_opened_indices: None,
+            cost_gate: None,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn with_cost_gate(&self, gate: Option<ScalarIndexCostGate>) -> Self {
+        Self {
+            dataset: self.dataset.clone(),
+            expr: self.expr.clone(),
+            properties: self.properties.clone(),
+            metrics: self.metrics.clone(),
+            result_format: self.result_format,
+            fragment_scope: self.fragment_scope.clone(),
+            segment_uuids: self.segment_uuids.clone(),
+            row_coverage: self.row_coverage,
+            shared_opened_indices: self.shared_opened_indices.clone(),
+            cost_gate: gate,
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn cost_gate(&self) -> Option<&ScalarIndexCostGate> {
+        self.cost_gate.as_ref()
+    }
+
+    pub(crate) fn with_shared_opened_indices(&self, cache: OpenedScalarIndexCache) -> Self {
+        Self {
+            dataset: self.dataset.clone(),
+            expr: self.expr.clone(),
+            properties: self.properties.clone(),
+            metrics: self.metrics.clone(),
+            result_format: self.result_format,
+            fragment_scope: self.fragment_scope.clone(),
+            segment_uuids: self.segment_uuids.clone(),
+            row_coverage: self.row_coverage,
+            shared_opened_indices: Some(cache),
+            cost_gate: self.cost_gate.clone(),
         }
     }
 
@@ -575,30 +1596,58 @@ impl ScalarIndexExec {
         let plan_metrics = self.metrics.clone();
         let fragment_scope = self.fragment_scope.clone();
         let segment_uuids = self.segment_uuids.clone();
+        let shared_opened_indices = self.shared_opened_indices.clone();
+        let cost_gate = self.cost_gate.clone();
         let metrics =
             IndexMetrics::new(&plan_metrics, 0).with_read_budget(&dataset.session, context);
         async move {
-            let (mask, domain, is_exact) = {
+            let _flush_io = FlushIoGuard(&metrics);
+            let (effective_expr, downgraded, mask, domain, is_exact) = {
                 let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
                 let _timer = search_time.timer();
-                match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
-                    (Some(fragments), _) if fragments.is_empty() => {
-                        (RowAddrMask::allow_nothing(), MaskDomain::RowAddress, true)
-                    }
-                    (None, None) => {
-                        expr.evaluate_prefilter_with_exactness(dataset.as_ref(), &metrics)
-                            .await?
-                    }
-                    (fragments, segment_uuids) => {
-                        let loader = ScopedScalarIndexLoader::for_expr(
-                            &expr,
+                if fragment_scope
+                    .as_deref()
+                    .is_some_and(RoaringBitmap::is_empty)
+                {
+                    (
+                        expr,
+                        false,
+                        RowAddrMask::allow_nothing(),
+                        MaskDomain::RowAddress,
+                        true,
+                    )
+                } else {
+                    let Some((effective_expr, downgraded, eval_loader)) =
+                        Self::admit_expr_with_cost_gate(
+                            expr,
                             dataset.as_ref(),
-                            fragments,
-                            segment_uuids,
+                            fragment_scope.as_deref(),
+                            segment_uuids.as_deref(),
+                            shared_opened_indices.as_ref(),
+                            cost_gate.as_ref(),
+                            &metrics,
+                        )
+                        .await?
+                    else {
+                        let declined = RowAddrMask::all_rows();
+                        record_bound(
+                            &declined,
+                            SCALAR_INDEX_MAX_ALLOWED_METRIC,
+                            SCALAR_INDEX_MAX_BLOCKED_METRIC,
+                            &plan_metrics,
                         );
-                        expr.evaluate_prefilter_with_exactness(&loader, &metrics)
+                        return Ok((declined, false));
+                    };
+                    let (mask, domain, is_exact) = if let Some(loader) = eval_loader {
+                        effective_expr
+                            .evaluate_prefilter_with_exactness(&loader, &metrics)
                             .await?
-                    }
+                    } else {
+                        effective_expr
+                            .evaluate_prefilter_with_exactness(dataset.as_ref(), &metrics)
+                            .await?
+                    };
+                    (effective_expr, downgraded, mask, domain, is_exact)
                 }
             };
             // Match ScalarIndexExec's wire contract even if the leaf index uses
@@ -617,8 +1666,12 @@ impl ScalarIndexExec {
                 &plan_metrics,
             );
             let covered =
-                Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
-            Ok((prefilter_upper_in_coverage(mask, &covered), is_exact))
+                Self::result_coverage(&effective_expr, dataset.as_ref(), fragment_scope.as_deref())
+                    .await?;
+            Ok((
+                prefilter_upper_in_coverage(mask, &covered),
+                is_exact && !downgraded,
+            ))
         }
         .boxed()
     }
@@ -660,6 +1713,69 @@ impl ScalarIndexExec {
         Ok(covered)
     }
 
+    /// Shared cost-gate admission and scoped-loader setup used by both
+    /// `evaluate_prefilter` and `do_execute`. Returns `Ok(None)` when the cost
+    /// gate declines the full expression (`DropAll`).
+    async fn admit_expr_with_cost_gate<'a>(
+        expr: ScalarIndexExpr,
+        dataset: &'a Dataset,
+        fragment_scope: Option<&'a RoaringBitmap>,
+        segment_uuids: Option<&'a HashSet<uuid::Uuid>>,
+        shared_opened_indices: Option<&'a OpenedScalarIndexCache>,
+        cost_gate: Option<&ScalarIndexCostGate>,
+        metrics: &IndexMetrics,
+    ) -> Result<Option<(ScalarIndexExpr, bool, Option<ScopedScalarIndexLoader<'a>>)>> {
+        let use_scoped =
+            fragment_scope.is_some() || segment_uuids.is_some() || shared_opened_indices.is_some();
+        let (effective_expr, downgraded) = if let Some(gate) = cost_gate {
+            let outcome = if use_scoped {
+                let loader = ScopedScalarIndexLoader::for_expr_with_cache(
+                    &expr,
+                    dataset,
+                    fragment_scope,
+                    segment_uuids,
+                    shared_opened_indices,
+                )
+                .await?;
+                prune_scalar_index_expr_by_cost_with_null_tracking(
+                    &expr, &loader, gate, metrics, false,
+                )
+                .await?
+            } else {
+                prune_scalar_index_expr_by_cost_with_null_tracking(
+                    &expr, dataset, gate, metrics, false,
+                )
+                .await?
+            };
+            match outcome {
+                ScalarIndexPruneOutcome::KeepAll => (expr, false),
+                ScalarIndexPruneOutcome::Pruned {
+                    expr: pruned,
+                    downgraded_to_at_most,
+                } => (pruned, downgraded_to_at_most),
+                ScalarIndexPruneOutcome::DropAll => return Ok(None),
+            }
+        } else {
+            (expr, false)
+        };
+        let eval_loader = if use_scoped {
+            Some(
+                ScopedScalarIndexLoader::for_expr_with_cache(
+                    &effective_expr,
+                    dataset,
+                    fragment_scope,
+                    segment_uuids,
+                    shared_opened_indices,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        Ok(Some((effective_expr, downgraded, eval_loader)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn do_execute(
         expr: ScalarIndexExpr,
         dataset: Arc<Dataset>,
@@ -668,24 +1784,48 @@ impl ScalarIndexExec {
         result_format: IndexExprResultWireFormat,
         fragment_scope: Option<Arc<RoaringBitmap>>,
         segment_uuids: Option<Arc<HashSet<uuid::Uuid>>>,
+        shared_opened_indices: Option<OpenedScalarIndexCache>,
+        cost_gate: Option<ScalarIndexCostGate>,
     ) -> Result<RecordBatch> {
-        let query_result = {
+        let _flush_io = FlushIoGuard(&metrics);
+        let (effective_expr, query_result) = {
             let search_time = plan_metrics.new_time(SCALAR_INDEX_SEARCH_TIME_METRIC, 0);
             let _timer = search_time.timer();
-            match (fragment_scope.as_deref(), segment_uuids.as_deref()) {
-                (Some(fragments), _) if fragments.is_empty() => {
-                    IndexExprResult::exact(RowAddrMask::allow_nothing())
-                }
-                (None, None) => expr.evaluate(dataset.as_ref(), &metrics).await?,
-                (fragments, segment_uuids) => {
-                    let loader = ScopedScalarIndexLoader::for_expr(
-                        &expr,
+            if fragment_scope
+                .as_deref()
+                .is_some_and(RoaringBitmap::is_empty)
+            {
+                (expr, IndexExprResult::exact(RowAddrMask::allow_nothing()))
+            } else {
+                let Some((effective_expr, downgraded, eval_loader)) =
+                    Self::admit_expr_with_cost_gate(
+                        expr,
                         dataset.as_ref(),
-                        fragments,
-                        segment_uuids,
-                    );
-                    expr.evaluate(&loader, &metrics).await?
+                        fragment_scope.as_deref(),
+                        segment_uuids.as_deref(),
+                        shared_opened_indices.as_ref(),
+                        cost_gate.as_ref(),
+                        &metrics,
+                    )
+                    .await?
+                else {
+                    let declined = IndexExprResult::at_most(RowAddrMask::all_rows());
+                    Self::record_match_bounds(&declined, &plan_metrics);
+                    let empty_coverage = RoaringBitmap::new();
+                    let ser_time = plan_metrics.new_time(SCALAR_INDEX_SER_TIME_METRIC, 0);
+                    let _timer = ser_time.timer();
+                    return declined.serialize(&empty_coverage, result_format);
+                };
+                let mut query_result = if let Some(loader) = eval_loader {
+                    effective_expr.evaluate(&loader, &metrics).await?
+                } else {
+                    effective_expr.evaluate(dataset.as_ref(), &metrics).await?
+                };
+                if downgraded {
+                    let domain = query_result.domain;
+                    query_result = IndexExprResult::at_most(query_result.upper).with_domain(domain);
                 }
+                (effective_expr, query_result)
             }
         };
         // Finalize once at the plan boundary so address-only subtrees
@@ -693,7 +1833,8 @@ impl ScalarIndexExec {
         let query_result = finalize_to_row_addrs(dataset.as_ref(), query_result).await?;
         Self::record_match_bounds(&query_result, &plan_metrics);
         let fragments_covered_by_result =
-            Self::result_coverage(&expr, dataset.as_ref(), fragment_scope.as_deref()).await?;
+            Self::result_coverage(&effective_expr, dataset.as_ref(), fragment_scope.as_deref())
+                .await?;
         {
             let ser_time = plan_metrics.new_time(SCALAR_INDEX_SER_TIME_METRIC, 0);
             let _timer = ser_time.timer();
@@ -776,6 +1917,8 @@ impl ExecutionPlan for ScalarIndexExec {
             self.result_format,
             self.fragment_scope.clone(),
             self.segment_uuids.clone(),
+            self.shared_opened_indices.clone(),
+            self.cost_gate.clone(),
         );
         let stream = futures::stream::iter(vec![batch_fut])
             .then(|batch_fut| batch_fut.map_err(|err| err.into()))
@@ -951,23 +2094,24 @@ struct AddressFilterState {
 }
 
 impl AddressFilterState {
-    fn new(
+    async fn new(
         dataset: Arc<Dataset>,
         fragment_bitmap: RoaringBitmap,
         overlay_block: Option<RowAddrMask>,
-    ) -> Self {
+    ) -> Result<Self> {
         let live_fragments = dataset
-            .fragments()
+            .load_all_fragments()
+            .await?
             .iter()
             .map(|frag| (frag.id as u32, frag.clone()))
             .collect();
-        Self {
+        Ok(Self {
             dataset,
             fragment_bitmap,
             live_fragments,
             fragment_cache: tokio::sync::Mutex::new(HashMap::new()),
             overlay_block,
-        }
+        })
     }
 
     async fn load_fragments(
@@ -1383,13 +2527,14 @@ impl MapIndexExec {
                 }
             }
             MaskDomain::RowAddress => MapIndexFilterState::RowAddress(Arc::new(
-                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block),
+                AddressFilterState::new(dataset.clone(), fragment_bitmap, overlay_block).await?,
             )),
         };
 
         let baseline = BaselineMetrics::new(&metrics_set, partition);
         let elapsed_compute = baseline.elapsed_compute().clone();
         let map_output_schema = output_schema.clone();
+        let flush_guard = OwnedFlushIoGuard(index_metrics.clone());
         let stream = input.then(move |batch_result| {
             let lookups = lookups.clone();
             let dataset = dataset.clone();
@@ -1403,16 +2548,18 @@ impl MapIndexExec {
                 // the per-batch sargable index evaluation, which is the work
                 // we want attributed here.
                 let _t = elapsed_compute.timer();
-                Self::map_batch(
+                let res = Self::map_batch(
                     lookups,
                     dataset,
                     output_domain,
                     filter_state,
                     output_schema,
                     batch,
-                    metrics,
+                    metrics.clone(),
                 )
-                .await
+                .await;
+                metrics.flush_io();
+                res
             }
         });
         let mut distinct_row_addrs = DistinctRowAddrs::new(candidate_reservation);
@@ -1430,6 +2577,7 @@ impl MapIndexExec {
             futures::future::ready(result)
         });
         let stream = stream.map(move |batch| {
+            let _flush_guard = &flush_guard;
             let poll = baseline.record_poll(std::task::Poll::Ready(Some(batch)));
             match poll {
                 std::task::Poll::Ready(Some(b)) => b,
@@ -1875,6 +3023,7 @@ impl MaterializeIndexExec {
         overlay_block: Option<RowAddrMask>,
         metrics: Arc<IndexMetrics>,
     ) -> Result<RecordBatch> {
+        let _flush_io = FlushIoGuard(metrics.as_ref());
         // Legacy storage materializes index hits here. UUID selection has to be applied at load
         // time; evaluating against the dataset opens every segment of the logical index.
         let loader = ScopedScalarIndexLoader::for_expr(
@@ -1882,7 +3031,8 @@ impl MaterializeIndexExec {
             dataset.as_ref(),
             None,
             segment_uuids.as_deref(),
-        );
+        )
+        .await?;
         let needs_recheck = expr.needs_recheck();
         // This node's contract is a list of row ids (`row_ids_for_mask` below
         // treats the combined mask's values as such), matching `prefilter`'s
@@ -2484,6 +3634,7 @@ mod tests {
             fragments: Some(&scope),
             segment_uuids: None,
             leaf_fragments: Some(&scope),
+            opened_cache: None,
         };
         let id_mask = NullableRowAddrMask::AllowList(NullableRowAddrSet::new(
             RowAddrTreeMap::from_iter([6]),
@@ -3269,7 +4420,9 @@ mod tests {
             &dataset,
             Some(dataset.fragment_bitmap().as_ref()),
             None,
-        );
+        )
+        .await
+        .unwrap();
         let full_loaded = full_scope_loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3282,7 +4435,9 @@ mod tests {
         );
 
         // Exercise a loader configured to clip leaf masks to the target fragment.
-        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None);
+        let loader = ScopedScalarIndexLoader::for_expr(&zm_eq(20), &dataset, Some(&scope), None)
+            .await
+            .unwrap();
         let scoped_loaded = loader
             .load_index("zm", "zm_idx", &NoOpMetricsCollector)
             .await
@@ -3713,7 +4868,9 @@ mod tests {
             dataset.clone(),
             fragment_bitmap,
             Some(RowAddrMask::from_block(overlay)),
-        );
+        )
+        .await
+        .unwrap();
 
         // 1. AllowList with `Full` entry (fragment 0) + `Partial` (fragment 1)
         // + out-of-scope fragment 2 + retired fragment 99.
@@ -3800,5 +4957,1320 @@ mod tests {
             )
             .unwrap();
         assert_eq!(rebuilt.schema().field(0).name(), lance_core::ROW_ADDR);
+    }
+
+    fn metric_usize(plan: &dyn ExecutionPlan, name: &str) -> usize {
+        plan.metrics()
+            .and_then(|m| m.sum_by_name(name))
+            .map(|v| v.as_usize())
+            .unwrap_or(0)
+    }
+
+    fn parse_analyze_plan_metric<'a>(
+        analyzed: &'a str,
+        node_substring: &str,
+        metric_name: &str,
+    ) -> &'a str {
+        let line = analyzed
+            .lines()
+            .find(|line| line.contains(node_substring))
+            .unwrap_or_else(|| {
+                panic!("missing {node_substring} line in analyze_plan:\n{analyzed}")
+            });
+        let prefix = format!("{metric_name}=");
+        let rest = line
+            .split(&prefix)
+            .nth(1)
+            .unwrap_or_else(|| panic!("missing {metric_name}= on line: {line}"));
+        rest.split([',', ']']).next().unwrap().trim()
+    }
+
+    #[tokio::test]
+    async fn test_scalar_index_exec_analyze_plan_reports_cold_vs_warm_io_metrics() {
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::session::Session;
+        use lance_datafusion::utils::{
+            BYTES_READ_METRIC, INDEX_CACHE_HITS_METRIC, INDEX_CACHE_MISSES_METRIC, IOPS_METRIC,
+            REQUESTS_METRIC,
+        };
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset(
+                test_dir.as_str(),
+                FragmentCount::from(10),
+                FragmentRowCount::from(1000),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // Reopen with a fresh cache so the first query is strictly cold and the
+        // second identical query is fully cache-resident.
+        let session = Arc::new(Session::new(
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            Default::default(),
+        ));
+        let reopened = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(session)
+                .load()
+                .await
+                .unwrap(),
+        );
+
+        let cold_plan = reopened
+            .scan()
+            .filter("ordered >= 100 AND ordered < 5000")
+            .unwrap()
+            .analyze_plan()
+            .await
+            .unwrap();
+        assert_ne!(
+            parse_analyze_plan_metric(&cold_plan, "ScalarIndexQuery", "bytes_read"),
+            "0",
+            "cold BTree ScalarIndexQuery must report non-zero bytes_read:\n{cold_plan}"
+        );
+        assert_ne!(
+            parse_analyze_plan_metric(&cold_plan, "ScalarIndexQuery", "iops"),
+            "0",
+            "cold BTree ScalarIndexQuery must report non-zero iops:\n{cold_plan}"
+        );
+        assert_ne!(
+            parse_analyze_plan_metric(&cold_plan, "ScalarIndexQuery", "requests"),
+            "0",
+            "cold BTree ScalarIndexQuery must report non-zero requests:\n{cold_plan}"
+        );
+
+        let warm_plan = reopened
+            .scan()
+            .filter("ordered >= 100 AND ordered < 5000")
+            .unwrap()
+            .analyze_plan()
+            .await
+            .unwrap();
+        assert_eq!(
+            parse_analyze_plan_metric(&warm_plan, "ScalarIndexQuery", "bytes_read"),
+            "0",
+            "warm cache-resident BTree ScalarIndexQuery must report 0 bytes_read:\n{warm_plan}"
+        );
+        assert_eq!(
+            parse_analyze_plan_metric(&warm_plan, "ScalarIndexQuery", "iops"),
+            "0",
+            "warm cache-resident BTree ScalarIndexQuery must report 0 iops:\n{warm_plan}"
+        );
+        assert_eq!(
+            parse_analyze_plan_metric(&warm_plan, "ScalarIndexQuery", "requests"),
+            "0",
+            "warm cache-resident BTree ScalarIndexQuery must report 0 requests:\n{warm_plan}"
+        );
+
+        // Also assert direct ScalarIndexExec metric counters on a fresh cold session.
+        let fresh_session = Arc::new(Session::new(
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+            Default::default(),
+        ));
+        let fresh_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(fresh_session)
+                .load()
+                .await
+                .unwrap(),
+        );
+        let expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Included(ScalarValue::UInt64(Some(100))),
+                Bound::Excluded(ScalarValue::UInt64(Some(5000))),
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        let cold_exec = ScalarIndexExec::new(
+            fresh_ds.clone(),
+            expr.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        );
+        let _ = cold_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&cold_exec, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&cold_exec, IOPS_METRIC) > 0);
+        assert!(metric_usize(&cold_exec, REQUESTS_METRIC) > 0);
+        assert!(metric_usize(&cold_exec, INDEX_CACHE_MISSES_METRIC) > 0);
+
+        let warm_exec = ScalarIndexExec::new(fresh_ds, expr, IndexExprResultWireFormat::TwoMask);
+        let _ = warm_exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&warm_exec, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&warm_exec, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&warm_exec, REQUESTS_METRIC), 0);
+        assert!(metric_usize(&warm_exec, INDEX_CACHE_HITS_METRIC) > 0);
+    }
+
+    #[tokio::test]
+    async fn test_materialize_map_and_bitmap_scalar_index_cold_vs_warm_io_metrics() {
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::session::Session;
+        use lance_datafusion::utils::{BYTES_READ_METRIC, IOPS_METRIC, REQUESTS_METRIC};
+
+        let test_dir = TempStrDir::default();
+        let categories: Vec<i32> = (0..1000).map(|i| i % 8).collect();
+        let ordered: Vec<u64> = (0..1000).collect();
+        let batch = RecordBatch::try_from_iter(vec![
+            ("ordered", Arc::new(UInt64Array::from(ordered)) as ArrayRef),
+            (
+                "category",
+                Arc::new(Int32Array::from(categories)) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            test_dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["category"],
+                IndexType::Bitmap,
+                None,
+                &ScalarIndexParams::for_builtin(BuiltinIndexType::Bitmap),
+                true,
+            )
+            .await
+            .unwrap();
+
+        // 1. MaterializeIndexExec cold vs warm on BTree
+        let mat_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+        let btree_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "ordered".to_string(),
+            index_name: "ordered_idx".to_string(),
+            index_type: "BTree".to_string(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Included(ScalarValue::UInt64(Some(10))),
+                Bound::Excluded(ScalarValue::UInt64(Some(200))),
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let mat_cold = MaterializeIndexExec::new(
+            mat_ds.clone(),
+            btree_expr.clone(),
+            mat_ds.fragments().clone(),
+        );
+        let batches = mat_cold
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(|b| b.num_rows()).sum::<usize>(), 190);
+        assert!(metric_usize(&mat_cold, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&mat_cold, IOPS_METRIC) > 0);
+        assert!(metric_usize(&mat_cold, REQUESTS_METRIC) > 0);
+
+        let mat_warm =
+            MaterializeIndexExec::new(mat_ds.clone(), btree_expr, mat_ds.fragments().clone());
+        let _ = mat_warm
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&mat_warm, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&mat_warm, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&mat_warm, REQUESTS_METRIC), 0);
+
+        // 2. Sibling scalar index (Bitmap) cold vs warm on ScalarIndexExec
+        let bmp_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+        let bmp_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "category".to_string(),
+            index_name: "category_idx".to_string(),
+            index_type: "Bitmap".to_string(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(3)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let bmp_cold = ScalarIndexExec::new(
+            bmp_ds.clone(),
+            bmp_expr.clone(),
+            IndexExprResultWireFormat::TwoMask,
+        );
+        let _ = bmp_cold
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&bmp_cold, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&bmp_cold, IOPS_METRIC) > 0);
+        assert!(metric_usize(&bmp_cold, REQUESTS_METRIC) > 0);
+
+        let bmp_warm = ScalarIndexExec::new(bmp_ds, bmp_expr, IndexExprResultWireFormat::TwoMask);
+        let _ = bmp_warm
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&bmp_warm, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&bmp_warm, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&bmp_warm, REQUESTS_METRIC), 0);
+
+        // 3. MapIndexExec cold vs warm (exercises lazy stream FlushIoGuard)
+        let map_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+        let probe_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![arrow_schema::Field::new(
+                "ordered",
+                arrow_schema::DataType::UInt64,
+                false,
+            )])),
+            vec![Arc::new(UInt64Array::from(vec![5u64, 50, 500]))],
+        )
+        .unwrap();
+        let map_cold = MapIndexExec::new(
+            map_ds.clone(),
+            "ordered".into(),
+            "ordered_idx".into(),
+            Arc::new(OneShotExec::from_batch(probe_batch.clone())),
+        );
+        let _ = map_cold
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&map_cold, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&map_cold, IOPS_METRIC) > 0);
+        assert!(metric_usize(&map_cold, REQUESTS_METRIC) > 0);
+
+        let map_warm = MapIndexExec::new(
+            map_ds,
+            "ordered".into(),
+            "ordered_idx".into(),
+            Arc::new(OneShotExec::from_batch(probe_batch)),
+        );
+        let _ = map_warm
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(metric_usize(&map_warm, BYTES_READ_METRIC), 0);
+        assert_eq!(metric_usize(&map_warm, IOPS_METRIC), 0);
+        assert_eq!(metric_usize(&map_warm, REQUESTS_METRIC), 0);
+    }
+
+    #[tokio::test]
+    async fn test_scalar_index_exec_concurrent_btree_io_isolation() {
+        use crate::dataset::builder::DatasetBuilder;
+        use crate::session::Session;
+        use lance_datafusion::utils::{BYTES_READ_METRIC, IOPS_METRIC};
+
+        let test_dir = TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_dataset(
+                test_dir.as_str(),
+                FragmentCount::from(10),
+                FragmentRowCount::from(2000),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["ordered"],
+                IndexType::BTree,
+                None,
+                &ScalarIndexParams::default(),
+                true,
+            )
+            .await
+            .unwrap();
+
+        let shared_ds = Arc::new(
+            DatasetBuilder::from_uri(test_dir.as_str())
+                .with_session(Arc::new(Session::new(
+                    64 * 1024 * 1024,
+                    64 * 1024 * 1024,
+                    Default::default(),
+                )))
+                .load()
+                .await
+                .unwrap(),
+        );
+
+        let make_exec = |lo: u64, hi: u64| {
+            ScalarIndexExec::new(
+                shared_ds.clone(),
+                ScalarIndexExpr::Query(ScalarIndexSearch {
+                    column: "ordered".to_string(),
+                    index_name: "ordered_idx".to_string(),
+                    index_type: "BTree".to_string(),
+                    query: Arc::new(SargableQuery::Range(
+                        Bound::Included(ScalarValue::UInt64(Some(lo))),
+                        Bound::Excluded(ScalarValue::UInt64(Some(hi))),
+                    )),
+                    needs_recheck: false,
+                    fragment_bitmap: None,
+                }),
+                IndexExprResultWireFormat::TwoMask,
+            )
+        };
+
+        let exec_a = make_exec(0, 100);
+        let exec_b = make_exec(19_000, 19_100);
+        let (res_a, res_b) = tokio::join!(
+            async {
+                exec_a
+                    .execute(0, Arc::new(TaskContext::default()))
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            },
+            async {
+                exec_b
+                    .execute(0, Arc::new(TaskContext::default()))
+                    .unwrap()
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .unwrap()
+            },
+        );
+        assert_eq!(res_a.len(), 1);
+        assert_eq!(res_b.len(), 1);
+        let bytes_a_before = metric_usize(&exec_a, BYTES_READ_METRIC);
+        let bytes_b_before = metric_usize(&exec_b, BYTES_READ_METRIC);
+        let iops_a_before = metric_usize(&exec_a, IOPS_METRIC);
+        let iops_b_before = metric_usize(&exec_b, IOPS_METRIC);
+        assert!(bytes_a_before > 0 && bytes_b_before > 0);
+        assert!(iops_a_before > 0 && iops_b_before > 0);
+
+        // A third query on a disjoint cold page reuses the cached page reader.
+        // Its I/O must attribute strictly to exec_c and never leak into exec_a/exec_b.
+        let exec_c = make_exec(9_000, 9_100);
+        let _ = exec_c
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert!(metric_usize(&exec_c, BYTES_READ_METRIC) > 0);
+        assert!(metric_usize(&exec_c, IOPS_METRIC) > 0);
+        assert_eq!(metric_usize(&exec_a, BYTES_READ_METRIC), bytes_a_before);
+        assert_eq!(metric_usize(&exec_b, BYTES_READ_METRIC), bytes_b_before);
+        assert_eq!(metric_usize(&exec_a, IOPS_METRIC), iops_a_before);
+        assert_eq!(metric_usize(&exec_b, IOPS_METRIC), iops_b_before);
+    }
+
+    #[tokio::test]
+    async fn test_scalar_index_cost_gate_broad_selective_compound_and_not() {
+        use super::{ScalarIndexCostGate, ScalarIndexPruneOutcome};
+        use crate::index::DatasetIndexExt;
+        use arrow_array::{FixedSizeBinaryArray, Int32Array};
+        use lance_index::IndexType;
+        use lance_index::metrics::NoOpMetricsCollector;
+        use lance_index::scalar::ScalarIndexParams;
+        use lance_index::scalar::expression::ScalarIndexSearch;
+        use std::ops::Bound;
+
+        // 25_000 rows (7 BTree pages > TINY_INDEX_MAX_PAGES=4, >1.7 MiB peak)
+        // with an indexed BTree column `broad` (0..25_000), indexed Bitmap column
+        // `tag` (0..1000, so `tag = 5` is 0.1% selective), and a 512 B payload column so
+        // wide projections (~13 MB) diverge sharply from narrow projections (100 KB).
+        let num_rows = 25_000i32;
+        let payload_bytes = vec![7u8; (num_rows as usize) * 512];
+        let payload = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            (0..num_rows as usize).map(|i| Some(&payload_bytes[i * 512..(i + 1) * 512])),
+            512,
+        )
+        .unwrap();
+        let schema = Arc::new(Schema::new(vec![
+            arrow_schema::Field::new("broad", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("tag", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new(
+                "payload",
+                arrow_schema::DataType::FixedSizeBinary(512),
+                false,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..num_rows)),
+                Arc::new(Int32Array::from_iter_values(
+                    (0..num_rows).map(|i| i % 1000),
+                )),
+                Arc::new(payload),
+            ],
+        )
+        .unwrap();
+        let tmp = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            tmp.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["broad"],
+                IndexType::Scalar,
+                Some("broad_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["tag"],
+                IndexType::Bitmap,
+                Some("tag_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let metrics = NoOpMetricsCollector;
+
+        let broad_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "broad".into(),
+            index_name: "broad_idx".into(),
+            index_type: "BTREE".into(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Included(ScalarValue::Int32(Some(0))),
+                Bound::Unbounded,
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let tag_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "tag".into(),
+            index_name: "tag_idx".into(),
+            index_type: "BITMAP".into(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(5)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        // 1. Broad predicate on narrow projection (`broad` only) must be declined by cost gate.
+        let narrow_gate = ScalarIndexCostGate::for_dataset(
+            &dataset,
+            &["broad".to_string()],
+            None,
+            None,
+            false,
+            false,
+            1,
+            false,
+            false,
+        );
+        let outcome_broad = super::prune_scalar_index_expr_by_cost(
+            &broad_expr,
+            dataset.as_ref(),
+            &narrow_gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome_broad, ScalarIndexPruneOutcome::DropAll),
+            "95% broad predicate on narrow scan must decline, got: {outcome_broad:?}"
+        );
+
+        // Executing ScalarIndexExec with the narrow gate emits the exact declined sentinel.
+        let exec = ScalarIndexExec::new(
+            dataset.clone(),
+            broad_expr.clone(),
+            IndexExprResultWireFormat::ThreeVariant,
+        )
+        .with_cost_gate(Some(narrow_gate.clone()));
+        let batches: Vec<RecordBatch> = exec
+            .execute(0, Arc::new(TaskContext::default()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let (decoded, frags) = IndexExprResult::deserialize(&batches[0]).unwrap();
+        assert!(!decoded.is_exact());
+        assert_eq!(decoded.upper, RowAddrMask::all_rows());
+        assert!(frags.is_empty());
+
+        // 2. Selective predicate (`tag = 5`, 0.1%) with wide payload projection is KEPT.
+        let wide_gate = ScalarIndexCostGate::for_dataset(
+            &dataset,
+            &[
+                "tag".to_string(),
+                "broad".to_string(),
+                "payload".to_string(),
+            ],
+            None,
+            None,
+            false,
+            false,
+            1,
+            false,
+            false,
+        );
+        let outcome_sel = super::prune_scalar_index_expr_by_cost(
+            &tag_expr,
+            dataset.as_ref(),
+            &wide_gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome_sel, ScalarIndexPruneOutcome::KeepAll),
+            "0.1% selective predicate on 4 KiB payload must keep index, got: {outcome_sel:?}"
+        );
+
+        // 3. Compound `AND(broad >= 100, tag = 5)` on wide projection prunes ONLY the broad leaf
+        //    and keeps the selective `tag = 5` leaf with `downgraded_to_at_most = true`.
+        let and_expr =
+            ScalarIndexExpr::And(Box::new(broad_expr.clone()), Box::new(tag_expr.clone()));
+        let outcome_and = super::prune_scalar_index_expr_by_cost(
+            &and_expr,
+            dataset.as_ref(),
+            &wide_gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                outcome_and,
+                ScalarIndexPruneOutcome::Pruned {
+                    expr: ScalarIndexExpr::Query(ref q),
+                    downgraded_to_at_most: true,
+                } if q.column == "tag"
+            ),
+            "compound AND should prune broad leaf and retain selective tag leaf, got: {outcome_and:?}"
+        );
+
+        // 4. `NOT(broad >= 50)`: count-only gate on wide projection keeps index; narrow SELECT declines!
+        let not_expr = ScalarIndexExpr::Not(Box::new(broad_expr.clone()));
+        let count_gate = ScalarIndexCostGate::for_dataset(
+            &dataset,
+            &["broad".to_string(), "payload".to_string()],
+            None,
+            None,
+            true,
+            false,
+            1,
+            false,
+            false,
+        );
+        let outcome_not_count = super::prune_scalar_index_expr_by_cost(
+            &not_expr,
+            dataset.as_ref(),
+            &count_gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome_not_count, ScalarIndexPruneOutcome::KeepAll),
+            "COUNT(*) NOT(broad>=50) must keep index, got: {outcome_not_count:?}"
+        );
+
+        let outcome_not_select = super::prune_scalar_index_expr_by_cost(
+            &not_expr,
+            dataset.as_ref(),
+            &narrow_gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome_not_select, ScalarIndexPruneOutcome::DropAll),
+            "SELECT NOT(broad>=50) on narrow projection must decline, got: {outcome_not_select:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_fragment_scoped_btree_uses_segment_wide_physical_search_peak() {
+        use super::{ScalarIndexCostGate, ScalarIndexPruneOutcome, ScopedScalarIndexLoader};
+        use crate::index::DatasetIndexExt;
+        use lance_index::IndexType;
+        use lance_index::metrics::NoOpMetricsCollector;
+        use lance_index::scalar::ScalarIndexParams;
+        use lance_index::scalar::expression::ScalarIndexSearch;
+        use std::ops::Bound;
+
+        // 10 fragments x 4_096 rows = 40_960 rows in ONE single-segment BTree index.
+        // Scoped PE owns only 1 fragment (4_096 rows), yet `BTreeIndex::search`
+        // materializes all 10 pages (~40_960 rows * 10 B = ~409_600 B) before restriction.
+        let tmp = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = gen_batch()
+            .col("id", lance_datagen::array::step::<Int32Type>())
+            .into_dataset(
+                tmp.as_str(),
+                FragmentCount::from(10),
+                FragmentRowCount::from(4_096),
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::BTree,
+                Some("id_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+
+        let expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "id".into(),
+            index_name: "id_idx".into(),
+            index_type: "BTREE".into(),
+            query: Arc::new(SargableQuery::Range(
+                Bound::Included(ScalarValue::Int32(Some(0))),
+                Bound::Unbounded,
+            )),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let single_frag: RoaringBitmap = [0u32].into_iter().collect();
+        let loader = ScopedScalarIndexLoader::for_expr(&expr, &dataset, Some(&single_frag), None)
+            .await
+            .unwrap();
+        let mut gate = ScalarIndexCostGate::for_dataset(
+            &dataset,
+            &["id".to_string()],
+            Some(&single_frag),
+            Some(&single_frag),
+            false,
+            false,
+            1,
+            false,
+            false,
+        );
+        // Set cap above single-fragment search peak (~41 KB + range) yet below
+        // full-segment physical search peak (~409 KB).
+        gate.working_set_cap_bytes = 200_000;
+        let _ = dataset.io_stats_incremental();
+        let outcome =
+            super::prune_scalar_index_expr_by_cost(&expr, &loader, &gate, &NoOpMetricsCollector)
+                .await
+                .unwrap();
+        let prune_io = dataset.io_stats_incremental();
+        assert!(
+            matches!(outcome, ScalarIndexPruneOutcome::DropAll),
+            "fragment-scoped BTree must charge full-segment physical search_peak_bytes, got: {outcome:?}"
+        );
+        // Opening + cost estimation must read only metadata/lookup, NEVER stream BTree payload pages.
+        let loaded = loader
+            .load_index("id", "id_idx", &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let _ = dataset.io_stats_incremental();
+        let _ = loaded.calculate_included_frags().await.unwrap();
+        let full_payload_io = dataset.io_stats_incremental();
+        assert!(
+            prune_io.read_bytes < full_payload_io.read_bytes / 4,
+            "scoped BTree cost gate must not stream payload pages: prune_io={prune_io:?}, full_payload_io={full_payload_io:?}"
+        );
+
+        // Once the segment is already resident in the execution-scoped cache, re-evaluating
+        // the cost gate must perform zero storage I/O.
+        let cache = super::OpenedScalarIndexCache::default();
+        let cached_loader = ScopedScalarIndexLoader::for_expr_with_cache(
+            &expr,
+            &dataset,
+            Some(&single_frag),
+            None,
+            Some(&cache),
+        )
+        .await
+        .unwrap();
+        let _ = cached_loader
+            .load_index("id", "id_idx", &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        let _ = dataset.io_stats_incremental();
+        let cached_outcome = super::prune_scalar_index_expr_by_cost(
+            &expr,
+            &cached_loader,
+            &gate,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        let cached_io = dataset.io_stats_incremental();
+        assert!(matches!(cached_outcome, ScalarIndexPruneOutcome::DropAll));
+        assert_eq!(
+            (cached_io.read_iops, cached_io.read_bytes),
+            (0, 0),
+            "cached scoped BTree cost gate must perform zero payload reads: {cached_io:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scalar_index_cost_gate_compound_and_retains_compact_broad_bitmap() {
+        use super::{ScalarIndexCostGate, ScalarIndexPruneOutcome};
+        use crate::index::DatasetIndexExt;
+        use arrow_array::Int32Array;
+        use lance_index::IndexType;
+        use lance_index::metrics::NoOpMetricsCollector;
+        use lance_index::scalar::ScalarIndexParams;
+        use lance_index::scalar::expression::ScalarIndexSearch;
+
+        // 100_000 rows: `zipf_tag` is 80% `0` (compact Bitmap posting, ~12 KB payload,
+        // ~24 KB search_peak << working_set_cap, yet standalone range_bytes = 80k * 64 =
+        // 5.12 MB > 1.5 MiB tiny guard and > 400 KB narrow scan); `uniform_tag` is 0.1% `7`.
+        let num_rows = 100_000i32;
+        let schema = Arc::new(Schema::new(vec![
+            arrow_schema::Field::new("zipf_tag", arrow_schema::DataType::Int32, false),
+            arrow_schema::Field::new("uniform_tag", arrow_schema::DataType::Int32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(
+                    (0..num_rows).map(|i| if i % 10 < 8 { 0 } else { (i % 10) - 7 }),
+                )),
+                Arc::new(Int32Array::from_iter_values(
+                    (0..num_rows).map(|i| i % 1000),
+                )),
+            ],
+        )
+        .unwrap();
+        let tmp = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            tmp.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["zipf_tag"],
+                IndexType::Bitmap,
+                Some("zipf_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        dataset
+            .create_index(
+                &["uniform_tag"],
+                IndexType::Bitmap,
+                Some("uniform_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+        let metrics = NoOpMetricsCollector;
+
+        let zipf_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "zipf_tag".into(),
+            index_name: "zipf_idx".into(),
+            index_type: "BITMAP".into(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(0)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let uniform_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "uniform_tag".into(),
+            index_name: "uniform_idx".into(),
+            index_type: "BITMAP".into(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(7)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+
+        let mut gate = ScalarIndexCostGate::for_dataset(
+            &dataset,
+            &["zipf_tag".to_string(), "uniform_tag".to_string()],
+            None,
+            None,
+            false,
+            false,
+            1,
+            false,
+            false,
+        );
+        // Cap at 2 MiB: standalone `zipf_tag = 0` (~5.12 MiB range_bytes) exceeds cap
+        // and declines, while `AND(zipf_tag = 0, uniform_tag = 7)` intersects the small
+        // ~12 KB RoaringBitmap inside ScalarIndexExec (total peak ~30 KiB << 2 MiB)
+        // and keeps both leaves to avoid rechecking `zipf_tag` from data files.
+        gate.working_set_cap_bytes = 2 << 20;
+
+        let standalone =
+            super::prune_scalar_index_expr_by_cost(&zipf_expr, dataset.as_ref(), &gate, &metrics)
+                .await
+                .unwrap();
+        assert!(
+            matches!(standalone, ScalarIndexPruneOutcome::DropAll),
+            "standalone 80% zipf Bitmap must still decline when range expansion exceeds cap, got: {standalone:?}"
+        );
+
+        let and_expr =
+            ScalarIndexExpr::And(Box::new(zipf_expr.clone()), Box::new(uniform_expr.clone()));
+        let compound =
+            super::prune_scalar_index_expr_by_cost(&and_expr, dataset.as_ref(), &gate, &metrics)
+                .await
+                .unwrap();
+        assert!(
+            matches!(compound, ScalarIndexPruneOutcome::KeepAll),
+            "positive AND with selective conjunct must retain compact broad Bitmap leaf to avoid data recheck, got: {compound:?}"
+        );
+
+        // Under an ultra-tight cap that fits `uniform_tag = 7` alone but cannot also hold
+        // `zipf_tag = 0`'s incremental `search_peak_bytes`, the hard working-set cap still
+        // drops `zipf_tag = 0` and keeps only `uniform_tag = 7`.
+        let uniform_dec = super::prune_node(
+            &uniform_expr,
+            dataset.as_ref(),
+            &gate,
+            &metrics,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let zipf_dec = super::prune_node(
+            &zipf_expr,
+            dataset.as_ref(),
+            &gate,
+            &metrics,
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        let (zipf_search_peak, _) = zipf_dec
+            .declined_and_leaf
+            .expect("declined compact zipf Bitmap must expose its search_peak_bytes");
+        assert!(
+            zipf_search_peak > 0,
+            "zipf Bitmap search_peak_bytes must be non-zero"
+        );
+        let mut ultra_tight = gate.clone();
+        ultra_tight.working_set_cap_bytes = uniform_dec
+            .peak_bytes
+            .saturating_add(zipf_search_peak)
+            .saturating_sub(1);
+        let capped = super::prune_scalar_index_expr_by_cost(
+            &and_expr,
+            dataset.as_ref(),
+            &ultra_tight,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                capped,
+                ScalarIndexPruneOutcome::Pruned {
+                    expr: ScalarIndexExpr::Query(ref q),
+                    downgraded_to_at_most: true,
+                } if q.column == "uniform_tag"
+            ),
+            "hard working_set_cap_bytes must still drop compact leaf when search_peak exceeds cap, got: {capped:?}"
+        );
+
+        // Regression guard (Step 2B r2 Finding #2):
+        // A negated conjunct (`NOT(uniform_tag = 999_999)`) produces a `BlockList`
+        // matching all rows and MUST NOT be treated as a selective positive output
+        // bound that retains a declined broad leaf (`zipf_tag = 0`).
+        let absent_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "uniform_tag".into(),
+            index_name: "uniform_idx".into(),
+            index_type: "BITMAP".into(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(999_999)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let not_absent_expr = ScalarIndexExpr::Not(Box::new(absent_expr));
+        let not_and_broad = ScalarIndexExpr::And(
+            Box::new(not_absent_expr.clone()),
+            Box::new(zipf_expr.clone()),
+        );
+        let pruned_not_and = super::prune_scalar_index_expr_by_cost(
+            &not_and_broad,
+            dataset.as_ref(),
+            &gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                pruned_not_and,
+                ScalarIndexPruneOutcome::Pruned {
+                    expr: ScalarIndexExpr::Not(_),
+                    downgraded_to_at_most: true,
+                }
+            ),
+            "NOT(absent) AND broad_bitmap must NOT retain broad_bitmap, got: {pruned_not_and:?}"
+        );
+
+        // Under `atomic_subtree = true`, `NOT(absent) AND broad_bitmap` must decline
+        // completely rather than partially retaining `broad_bitmap`.
+        let mut atomic_gate = gate.clone();
+        atomic_gate.atomic_subtree = true;
+        let atomic_not_and = super::prune_scalar_index_expr_by_cost(
+            &not_and_broad,
+            dataset.as_ref(),
+            &atomic_gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(atomic_not_and, ScalarIndexPruneOutcome::DropAll),
+            "atomic NOT(absent) AND broad_bitmap must DropAll, got: {atomic_not_and:?}"
+        );
+
+        // An `OR(NOT(absent), selective)` also produces a `BlockList` and MUST NOT
+        // trigger broad-leaf retention in an enclosing `AND`.
+        let or_with_not =
+            ScalarIndexExpr::Or(Box::new(not_absent_expr), Box::new(uniform_expr.clone()));
+        let or_and_broad = ScalarIndexExpr::And(Box::new(or_with_not), Box::new(zipf_expr.clone()));
+        let pruned_or_and = super::prune_scalar_index_expr_by_cost(
+            &or_and_broad,
+            dataset.as_ref(),
+            &gate,
+            &metrics,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                pruned_or_and,
+                ScalarIndexPruneOutcome::Pruned {
+                    expr: ScalarIndexExpr::Or(_, _),
+                    downgraded_to_at_most: true,
+                }
+            ),
+            "OR(NOT(absent), selective) AND broad_bitmap must NOT retain broad_bitmap, got: {pruned_or_and:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_scalar_index_cost_gate_track_nulls_budgets_absent_equality_without_not() {
+        use super::{ScalarIndexCostGate, ScalarIndexPruneOutcome};
+        use crate::index::DatasetIndexExt;
+        use arrow_array::{Int32Array, RecordBatch, RecordBatchIterator};
+        use arrow_schema::{DataType, Field, Schema};
+        use lance_index::metrics::NoOpMetricsCollector;
+        use lance_index::scalar::{SargableQuery, ScalarIndexParams};
+
+        let schema = Arc::new(Schema::new(vec![Field::new("v", DataType::Int32, true)]));
+        let values: Vec<Option<i32>> = (0..40_000)
+            .map(|i| if i < 30_000 { None } else { Some(i % 10) })
+            .collect();
+        let batch =
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(values))]).unwrap();
+        let tmp = lance_core::utils::tempfile::TempStrDir::default();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch)], schema),
+            tmp.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        dataset
+            .create_index(
+                &["v"],
+                IndexType::BTree,
+                Some("v_idx".into()),
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        let dataset = Arc::new(dataset);
+
+        let absent_expr = ScalarIndexExpr::Query(ScalarIndexSearch {
+            column: "v".into(),
+            index_name: "v_idx".into(),
+            index_type: "BTREE".into(),
+            query: Arc::new(SargableQuery::Equals(ScalarValue::Int32(Some(999)))),
+            needs_recheck: false,
+            fragment_bitmap: None,
+        });
+        let mut gate = ScalarIndexCostGate::for_dataset(
+            &dataset,
+            &["v".to_string()],
+            None,
+            None,
+            false,
+            false,
+            1,
+            false,
+            false,
+        );
+        gate.working_set_cap_bytes = 64 * 1024;
+
+        // Without `track_nulls` (ScalarIndexExec path), absent equality bypasses NULL pages
+        // and stays KeepAll.
+        let non_nullable = super::prune_scalar_index_expr_by_cost_with_null_tracking(
+            &absent_expr,
+            dataset.as_ref(),
+            &gate,
+            &NoOpMetricsCollector,
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(non_nullable, ScalarIndexPruneOutcome::KeepAll),
+            "non-nullable absent equality should keep zero-match bypass, got: {non_nullable:?}"
+        );
+
+        // With `track_nulls = true` (cross-crate `prune_scalar_index_expr_by_cost` used by
+        // NullableScalarIndexExec), NULL pages are budgeted and exceed the 64 KiB cap -> DropAll.
+        let nullable = super::prune_scalar_index_expr_by_cost(
+            &absent_expr,
+            dataset.as_ref(),
+            &gate,
+            &NoOpMetricsCollector,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(nullable, ScalarIndexPruneOutcome::DropAll),
+            "track_nulls=true absent equality on NULL-heavy BTree must DropAll, got: {nullable:?}"
+        );
+    }
+
+    #[test]
+    fn test_eval_leaf_cost_streaming_allow_list_bounds_range_memory() {
+        use super::ScalarIndexCostGate;
+        use lance_index::scalar::InternalScalarIndexCostEstimate;
+        // Simulates a compact 1.92 MiB 80%-selectivity Bitmap over 20M rows:
+        // without `has_after_filter_limit`, `FilteredReadExec` streams the AllowList
+        // via `physical_selection` / `PhysicalReadWindows`, so range memory is bounded
+        // to `STREAMING_ALLOW_LIST_WINDOW_RUNS` (4 MiB) instead of 16M * 64 = 1 GiB.
+        let est = InternalScalarIndexCostEstimate {
+            read_pages: 1,
+            total_pages: 1,
+            postings_to_merge: 1,
+            index_payload_bytes: 1_920_000,
+            search_peak_bytes: 3_840_000,
+            estimated_true_rows: 16_000_000,
+            estimated_unknown_rows: 0,
+            selectivity: 0.80,
+        };
+        let gate = ScalarIndexCostGate {
+            for_count_only: false,
+            has_after_filter_limit: false,
+            atomic_subtree: false,
+            under_not: false,
+            scope_rows: 20_000_000,
+            scope_fragments: 170,
+            scope_deletion_runs: 170,
+            uncovered_deletion_runs: 0,
+            max_frag_deletion_runs: 1,
+            estimated_scan_bytes: 20_000_000 * 40,
+            working_set_cap_bytes: 64 << 20,
+        };
+        let admitted = super::eval_leaf_cost(&est, &gate, false, false);
+        assert!(
+            admitted.is_some(),
+            "compact 80% Bitmap must be admitted when streaming AllowList without after-filter limit"
+        );
+
+        // With `has_after_filter_limit = true`, `plan_scan` expands ranges for limit
+        // pushdown, so the 16M-run range budget exceeds 64 MiB and still declines.
+        let mut limit_gate = gate.clone();
+        limit_gate.has_after_filter_limit = true;
+        assert!(
+            super::eval_leaf_cost(&est, &limit_gate, false, false).is_none(),
+            "with has_after_filter_limit=true, unstreamed AllowList must still decline"
+        );
+
+        // A heavy BTree whose `search_peak_bytes` itself exceeds 64 MiB must STILL decline.
+        let heavy_btree = InternalScalarIndexCostEstimate {
+            read_pages: 64,
+            total_pages: 128,
+            postings_to_merge: 64,
+            index_payload_bytes: 80_000_000,
+            search_peak_bytes: 160_000_000,
+            estimated_true_rows: 10_000_000,
+            estimated_unknown_rows: 0,
+            selectivity: 0.50,
+        };
+        assert!(
+            super::eval_leaf_cost(&heavy_btree, &gate, false, false).is_none(),
+            "heavy BTree exceeding working_set_cap_bytes must still decline"
+        );
+    }
+
+    #[test]
+    fn test_realized_mask_exceeds_cap_accounts_for_cumulative_deletion_splits() {
+        use lance_table::format::{DeletionFile, DeletionFileType, Fragment};
+
+        // 16 indexed fragments of 1,048,576 rows each; dense contiguous bitmap matching
+        // [0..524_288) per fragment; 262,144 scattered deletions per fragment under a
+        // 16 MiB working-set cap (128 MiB cgroup). Post-deletion intersection produces
+        // up to 4,194,304 disjoint live ranges across fragments (~128 MiB in two maps).
+        let cap_bytes = 16u64 << 20;
+        let mut frags_with_dels = Vec::with_capacity(16);
+        let mut frags_no_dels = Vec::with_capacity(16);
+        let mut applicable = RoaringBitmap::new();
+        let mut allowed = RowAddrTreeMap::new();
+        let half_frag: RoaringBitmap = (0u32..524_288).collect();
+        for fid in 0u32..16 {
+            applicable.insert(fid);
+            allowed.insert_bitmap(fid, half_frag.clone());
+            let mut f_del = Fragment::new(u64::from(fid));
+            f_del.physical_rows = Some(1_048_576);
+            f_del.deletion_file = Some(DeletionFile {
+                read_version: 1,
+                id: u64::from(fid),
+                file_type: DeletionFileType::Array,
+                num_deleted_rows: Some(262_144),
+                base_id: None,
+                path: None,
+                inline: None,
+            });
+            frags_with_dels.push(f_del);
+
+            let mut f_clean = Fragment::new(u64::from(fid));
+            f_clean.physical_rows = Some(1_048_576);
+            frags_no_dels.push(f_clean);
+        }
+        let mask = RowAddrMask::from_allowed(allowed);
+        assert!(
+            super::realized_mask_exceeds_working_set_cap(
+                &frags_with_dels,
+                &applicable,
+                &mask,
+                None,
+                false,
+                false,
+                false,
+                cap_bytes,
+            ),
+            "dense AllowList split by cumulative deletions must exceed 16 MiB cap and trigger streaming"
+        );
+        assert!(
+            !super::realized_mask_exceeds_working_set_cap(
+                &frags_no_dels,
+                &applicable,
+                &mask,
+                None,
+                false,
+                false,
+                false,
+                cap_bytes,
+            ),
+            "dense AllowList with zero deletions has only 16 contiguous runs and must stay under cap"
+        );
+
+        // Fragmented physical_row_addr_prefilter (alternating rows across 8 x 2M
+        // contiguous bitmap matches = 8,388,608 split runs) must also exceed a
+        // 64 MiB cap so plan_scan cannot materialize unbounded range maps.
+        let mut prefilter_frags = Vec::new();
+        let mut prefilter_applicable = RoaringBitmap::new();
+        let mut prefilter_allowed = RowAddrTreeMap::new();
+        let mut alternating_prefilter = RowAddrTreeMap::new();
+        for fid in 0..8u32 {
+            prefilter_applicable.insert(fid);
+            let mut bm = RoaringBitmap::new();
+            bm.insert_range(0..2_097_152);
+            prefilter_allowed.insert_bitmap(fid, bm);
+            let pbm: RoaringBitmap = (0..2_097_152u32).step_by(2).collect();
+            alternating_prefilter.insert_bitmap(fid, pbm);
+            let mut f = Fragment::new(u64::from(fid));
+            f.physical_rows = Some(2_097_152);
+            prefilter_frags.push(f);
+        }
+        let prefilter_mask = RowAddrMask::from_allowed(prefilter_allowed);
+        assert!(
+            super::realized_mask_exceeds_working_set_cap(
+                &prefilter_frags,
+                &prefilter_applicable,
+                &prefilter_mask,
+                Some(&alternating_prefilter),
+                false,
+                false,
+                false,
+                64 * 1024 * 1024,
+            ),
+            "contiguous AllowList intersected with alternating physical prefilter must exceed 64 MiB cap"
+        );
     }
 }

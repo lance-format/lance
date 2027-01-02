@@ -547,6 +547,8 @@ pub struct Storage {
     directory_backend: Option<Arc<dyn StorageBackend>>,
     // Whether local writes sync file data and directory entries before returning.
     local_fsync: bool,
+    // Whether local writers hand buffers to a dedicated thread (`local_writer_thread` option).
+    local_writer_thread: bool,
     direct_local_io: bool,
     local_io: LocalIo,
     is_local: bool,
@@ -600,6 +602,7 @@ impl std::fmt::Debug for Storage {
             .field("inner", &self.inner)
             .field("scheme", &self.scheme)
             .field("local_fsync", &self.local_fsync)
+            .field("local_writer_thread", &self.local_writer_thread)
             .field("block_size", &self.block_size)
             .field("max_iop_size", &self.max_iop_size)
             .field(
@@ -2517,11 +2520,12 @@ impl Storage {
             let (std_file, temp_path) = named_temp.into_parts();
             let file = tokio::fs::File::from_std(std_file);
             Ok(Box::new(
-                LocalWriter::new(
+                LocalWriter::new_with_thread(
                     file,
                     path.clone(),
                     temp_path,
                     Arc::new(self.io_tracker.clone()),
+                    self.local_writer_thread,
                 )
                 .with_fsync(local_fsync),
             ))
@@ -2730,6 +2734,13 @@ impl Storage {
         }
         self.inner.delete(path).await?;
         Ok(())
+    }
+
+    /// Whether callers must submit one key at a time to isolate delete failures.
+    /// OpenDAL reports one result for the entire batch, even on partial failure.
+    #[doc(hidden)]
+    pub fn requires_single_key_delete_for_isolation(&self) -> bool {
+        self.opendal_path_encoding
     }
 
     /// Delete every location in `locations`, using the backend's bulk delete when it

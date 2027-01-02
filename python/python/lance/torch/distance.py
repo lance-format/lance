@@ -73,8 +73,8 @@ def _cosine_distance(
 
 
 def _suggest_batch_size(tensor: torch.Tensor) -> int:
-    if torch.cuda.is_available():
-        (free_mem, _) = torch.cuda.mem_get_info()
+    if tensor.is_cuda:
+        free_mem, _ = torch.cuda.mem_get_info(tensor.device)
         return free_mem // tensor.shape[0] // 4  # TODO: support bf16/f16
     else:
         return 1024 * 128

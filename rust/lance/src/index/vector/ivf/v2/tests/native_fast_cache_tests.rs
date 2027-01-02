@@ -963,6 +963,18 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
     use lance_index::vector::storage::resident_store_is_live;
     use lance_linalg::distance::DistanceType;
 
+    async fn assert_store_released(file: &IndexFileKey) {
+        // Concurrent cache checks can briefly upgrade every weak reference
+        // in the process-wide resident store registry.
+        timeout(DEADLINE, async {
+            while resident_store_is_live(file) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("resident store must be released after dropping the index and cache");
+    }
+
     // search_partitions returns heap iteration order. Compare the complete
     // id/distance pairs, and separately check the scanner's ranked result.
     async fn check_results(
@@ -978,6 +990,7 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
             .nearest("vector", query.key.as_ref(), query.k)
             .unwrap()
             .nprobes(2)
+            .query_parallelism(query.query_parallelism)
             .with_row_id()
             .try_into_batch()
             .await
@@ -1035,10 +1048,16 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
     let store = dataset.storage_for_index(meta).await.unwrap();
     let index_dir = dataset.indice_files_dir(meta).unwrap();
     let aux = aux_file_key(&store, &index_dir, &uuid);
-    let path = index_dir.join(uuid.to_string()).join(INDEX_FILE_NAME);
+    let path = index_dir
+        .clone()
+        .join(uuid.to_string())
+        .join(INDEX_FILE_NAME);
     let state_key = IvfIndexStateCacheKey::new(&uuid, &store.store_prefix, path.as_ref());
     drop(dataset);
-    let query = lazy_test_query(vectors.value(17), 10, 2);
+    let mut query = lazy_test_query(vectors.value(17), 10, 2);
+    // Use single-threaded sequential partition search on both comparison paths so
+    // concurrent `shared_bound` tightening cannot drop a borderline row across runs.
+    query.query_parallelism = 1;
     let mut reference = None;
     let mut portable = None;
     let backend = Arc::new(QuickCacheBackend::with_shard_policy(
@@ -1049,8 +1068,8 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
     use RabitCacheLayout::{Partition, Planes};
     use ResidentColumnsSetting::{Auto, Off, On};
     for (layout, origin, setting, resident) in [
-        (None, High, Auto, true),
-        (Some(Partition), High, Auto, true),
+        (None, High, Auto, false),
+        (Some(Partition), High, Auto, false),
         (Some(Planes), Low, Auto, true),
         (Some(Planes), High, On, true),
         (Some(Planes), High, Auto, false),
@@ -1099,7 +1118,7 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
         (64 << 10, Auto, false),
         (64 << 10, On, true),
     ] {
-        assert!(!resident_store_is_live(&aux));
+        assert_store_released(&aux).await;
         let backend = Arc::new(QuickCacheBackend::with_shard_policy(
             capacity,
             QuickCacheShardPolicy::Single,
@@ -1126,5 +1145,751 @@ async fn auto_residency_for_aligned_remote_planes_survives_reconstruction() {
             reference
         );
     }
-    assert!(!resident_store_is_live(&aux));
+    assert_store_released(&aux).await;
+}
+
+#[tokio::test]
+async fn auto_residency_preserves_matrix_rotation_cache_budget() {
+    use super::super::IVFPartitionKey;
+    use super::native_storage_tests::search_global;
+    use super::{
+        Dimension, Float32Type, IndexType, IvfBuildParams, RQBuildParams, RQRotationType,
+        RecordBatchIterator, RowCount, Seed, VectorIndexParams, array, gen_batch,
+    };
+    use lance_core::cache::CacheBackend;
+    use lance_index::vector::bq::builder::RabitQuantizer;
+    use lance_index::vector::bq::partition_codes::PartitionCodesKey;
+    use lance_index::vector::bq::planes::EntryColumns;
+    use lance_index::vector::flat::index::FlatIndex;
+    use lance_linalg::distance::DistanceType;
+
+    const DIM: usize = 256;
+    const NLIST: usize = 8;
+    const ROWS: usize = 8192;
+    const PROBE_CACHE_BYTES: usize = 64 << 20;
+
+    let batch = gen_batch()
+        .with_seed(Seed::from(2519))
+        .col(
+            "vector",
+            array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+        )
+        .into_batch_rows(RowCount::from(ROWS as u64))
+        .unwrap();
+    let vectors = batch["vector"].as_fixed_size_list();
+    let centroids = Arc::new(vectors.slice(0, NLIST));
+
+    async fn build_dataset(
+        uri: &str,
+        batch: &RecordBatch,
+        centroids: Arc<arrow_array::FixedSizeListArray>,
+        rotation: RQRotationType,
+    ) -> Uuid {
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            uri,
+            None,
+        )
+        .await
+        .unwrap();
+        let params = VectorIndexParams::with_ivf_rq_params(
+            DistanceType::L2,
+            IvfBuildParams::try_with_centroids(NLIST, centroids).unwrap(),
+            RQBuildParams::with_rotation_type(5, rotation),
+        );
+        dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await
+            .unwrap();
+        dataset.load_indices().await.unwrap()[0].uuid
+    }
+
+    let dir_fast = TempStrDir::default();
+    let uuid_fast = build_dataset(
+        dir_fast.as_str(),
+        &batch,
+        centroids.clone(),
+        RQRotationType::Fast,
+    )
+    .await;
+    let dir_matrix = TempStrDir::default();
+    let uuid_matrix = build_dataset(
+        dir_matrix.as_str(),
+        &batch,
+        centroids,
+        RQRotationType::Matrix,
+    )
+    .await;
+
+    // Confirm the physical layout is fragmented enough that `Fast` rotation
+    // defers small columns under `High` + `Auto`.
+    let fast_session = Session::with_index_cache_backend(
+        Arc::new(QuickCacheBackend::with_shard_policy(
+            PROBE_CACHE_BYTES,
+            QuickCacheShardPolicy::Single,
+        )),
+        4 << 20,
+        Arc::default(),
+    )
+    .with_index_origin_latency(Some(OriginLatencyClass::High))
+    .with_index_resident_columns(ResidentColumnsSetting::Auto);
+    let (_fast_ds, fast_index) = open(dir_fast.as_str(), uuid_fast, fast_session).await;
+    assert!(
+        !rabit_index(&fast_index).resident_columns_enabled(),
+        "companion Fast index must be fragmented and defer under High + Auto"
+    );
+
+    // Under `High` + `Auto`, `Matrix` rotation preserves resident small columns
+    // across `None`, `Partition`, and `Planes` layouts.
+    for layout in [
+        None,
+        Some(RabitCacheLayout::Partition),
+        Some(RabitCacheLayout::Planes),
+    ] {
+        let mut s = Session::with_index_cache_backend(
+            Arc::new(QuickCacheBackend::with_shard_policy(
+                PROBE_CACHE_BYTES,
+                QuickCacheShardPolicy::Single,
+            )),
+            4 << 20,
+            Arc::default(),
+        )
+        .with_index_origin_latency(Some(OriginLatencyClass::High))
+        .with_index_resident_columns(ResidentColumnsSetting::Auto);
+        if let Some(layout) = layout {
+            s = s.with_rabit_scan_factory(Arc::new(DeclineScan::new(layout)));
+        }
+        let (_ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let native = rabit_index(&index);
+        assert!(
+            native.resident_columns_enabled(),
+            "Matrix rotation must preserve residency under High + Auto ({layout:?})"
+        );
+        assert_eq!(native.entry_columns(), EntryColumns::Codes);
+        assert!(native.caches_partition_codes());
+        assert_eq!(
+            native.uses_rabit_plane_cache(),
+            layout == Some(RabitCacheLayout::Planes)
+        );
+    }
+
+    let mut query = lazy_test_query(vectors.value(17), 10, NLIST);
+    query.query_parallelism = 1;
+    let sorted_pairs = |batch: &RecordBatch| {
+        let (ids, distances) = result_bits(batch);
+        let mut pairs: Vec<_> = ids.into_iter().zip(distances).collect();
+        pairs.sort_unstable();
+        pairs
+    };
+
+    // Measure the actual warm cache weight of `Auto` (`PartitionCodes` +
+    // `ResidentColumnStore` + `IvfIndexState`) versus `Off` (8 full
+    // `PartitionEntry` items + `IvfIndexState`). Choosing the midpoint keeps the
+    // regression budget independent of process-wide `LANCE_CPU_THREADS`
+    // scratch-pool accounting inside `IvfIndexState`.
+    let auto_warm_bytes = {
+        let probe_backend = Arc::new(QuickCacheBackend::with_shard_policy(
+            PROBE_CACHE_BYTES,
+            QuickCacheShardPolicy::Single,
+        ));
+        let s = Session::with_index_cache_backend(probe_backend.clone(), 4 << 20, Arc::default())
+            .with_index_origin_latency(Some(OriginLatencyClass::High))
+            .with_index_resident_columns(ResidentColumnsSetting::Auto);
+        let (_ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let _ = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let native = rabit_index(&index);
+        for pid in 0..NLIST {
+            assert_eq!(
+                native
+                    .raw_cache
+                    .peek_tier_with_key(&PartitionCodesKey { partition: pid })
+                    .await,
+                CacheTier::Resident
+            );
+        }
+        probe_backend.size_bytes().await
+    };
+    let off_warm_bytes = {
+        let probe_backend = Arc::new(QuickCacheBackend::with_shard_policy(
+            PROBE_CACHE_BYTES,
+            QuickCacheShardPolicy::Single,
+        ));
+        let s = Session::with_index_cache_backend(probe_backend.clone(), 4 << 20, Arc::default())
+            .with_index_origin_latency(Some(OriginLatencyClass::High))
+            .with_index_resident_columns(ResidentColumnsSetting::Off);
+        let (_ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let _ = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let native = rabit_index(&index);
+        for pid in 0..NLIST {
+            assert_eq!(
+                native
+                    .index_cache
+                    .peek_tier_with_key(&IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(pid))
+                    .await,
+                CacheTier::Resident
+            );
+        }
+        probe_backend.size_bytes().await
+    };
+    let expected_matrix_overhead = NLIST * DIM * DIM * std::mem::size_of::<f32>();
+    assert!(
+        off_warm_bytes >= auto_warm_bytes + expected_matrix_overhead / 2,
+        "full PartitionEntry must carry per-partition rotate_mat overhead \
+         (auto={auto_warm_bytes}, off={off_warm_bytes}, matrix={expected_matrix_overhead})"
+    );
+    let cache_budget_bytes = auto_warm_bytes + (off_warm_bytes - auto_warm_bytes) / 2;
+
+    // With `Auto` (`PartitionCodes`), all 8 partitions stay warm inside the
+    // midpoint cache budget across `scan = None` and `RabitCacheLayout::Partition`,
+    // serving repeat queries with zero storage reads.
+    let mut expected_pairs = None;
+    for layout in [None, Some(RabitCacheLayout::Partition)] {
+        let mut s = Session::with_index_cache_backend(
+            Arc::new(QuickCacheBackend::with_shard_policy(
+                cache_budget_bytes,
+                QuickCacheShardPolicy::Single,
+            )),
+            4 << 20,
+            Arc::default(),
+        )
+        .with_index_origin_latency(Some(OriginLatencyClass::High))
+        .with_index_resident_columns(ResidentColumnsSetting::Auto);
+        if let Some(layout) = layout {
+            s = s.with_rabit_scan_factory(Arc::new(DeclineScan::new(layout)));
+        }
+        let (ds, index) = open(dir_matrix.as_str(), uuid_matrix, s).await;
+        let native = rabit_index(&index);
+        let store = &ds.table_state.storage;
+
+        let first = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let pairs = sorted_pairs(&first);
+        assert_eq!(pairs.len(), query.k);
+        assert_eq!(&pairs, expected_pairs.get_or_insert_with(|| pairs.clone()));
+
+        for pid in 0..NLIST {
+            assert_eq!(
+                native
+                    .raw_cache
+                    .peek_tier_with_key(&PartitionCodesKey { partition: pid })
+                    .await,
+                CacheTier::Resident,
+                "partition {pid} PartitionCodes must stay warm under Auto ({layout:?})"
+            );
+        }
+
+        store.io_stats_incremental();
+        let second = search_global(&index, &query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        assert_eq!(sorted_pairs(&second), pairs);
+        assert_eq!(
+            store.io_stats_incremental().read_bytes,
+            0,
+            "warm repeat search under Auto must issue zero storage reads ({layout:?})"
+        );
+    }
+
+    // Contrast: forcing `Off` caches full `PartitionEntry` items that duplicate
+    // the 256 KiB `rotate_mat` charge per partition, overflowing the same
+    // midpoint cache budget and forcing repeat storage reads.
+    let off_session = Session::with_index_cache_backend(
+        Arc::new(QuickCacheBackend::with_shard_policy(
+            cache_budget_bytes,
+            QuickCacheShardPolicy::Single,
+        )),
+        4 << 20,
+        Arc::default(),
+    )
+    .with_index_origin_latency(Some(OriginLatencyClass::High))
+    .with_index_resident_columns(ResidentColumnsSetting::Off);
+    let (ds_off, index_off) = open(dir_matrix.as_str(), uuid_matrix, off_session).await;
+    let native_off = rabit_index(&index_off);
+    assert!(!native_off.resident_columns_enabled());
+    assert!(!native_off.caches_partition_codes());
+
+    let first_off = search_global(&index_off, &query, Arc::new(NoFilter))
+        .await
+        .unwrap();
+    assert_eq!(Some(sorted_pairs(&first_off)), expected_pairs);
+
+    let mut resident_entries = 0usize;
+    for pid in 0..NLIST {
+        if native_off
+            .index_cache
+            .peek_tier_with_key(&IVFPartitionKey::<FlatIndex, RabitQuantizer>::new(pid))
+            .await
+            == CacheTier::Resident
+        {
+            resident_entries += 1;
+        }
+    }
+    assert!(
+        resident_entries < NLIST,
+        "full PartitionEntry with per-partition rotate_mat must overflow the midpoint budget \
+         (got {resident_entries}/{NLIST} resident, budget={cache_budget_bytes})"
+    );
+
+    ds_off.table_state.storage.io_stats_incremental();
+    let second_off = search_global(&index_off, &query, Arc::new(NoFilter))
+        .await
+        .unwrap();
+    assert_eq!(Some(sorted_pairs(&second_off)), expected_pairs);
+    assert!(
+        ds_off.table_state.storage.io_stats_incremental().read_bytes > 0,
+        "overflowed PartitionEntry cache must repeat remote reads"
+    );
+}
+
+#[tokio::test]
+async fn auto_residency_defers_colocated_ivf_rq_with_constant_layout_singleton_partition() {
+    use super::super::aux_file_key;
+    use super::native_storage_tests::search_global;
+    use super::{
+        Dimension, Float32Type, IndexType, IvfBuildParams, RQBuildParams, RecordBatchIterator,
+        RowCount, Seed, VectorIndexParams, array, gen_batch,
+    };
+    use crate::index::loading::IvfIndexStateCacheKey;
+    use arrow_array::{FixedSizeListArray, Float32Array};
+    use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
+    use lance_core::cache::CacheBackend;
+    use lance_encoding::decoder::PageEncoding;
+    use lance_encoding::format::metadata::page_layout::Layout;
+    use lance_file::version::ConcreteFileVersion;
+    use lance_file::writer::FileWriterOptions;
+    use lance_index::INDEX_FILE_NAME;
+    use lance_index::vector::bq::planes::EntryColumns;
+    use lance_index::vector::storage::resident_store_is_live;
+    use lance_linalg::distance::DistanceType;
+
+    const DIM: usize = 128;
+    const BASE_ROWS: usize = 16_384;
+    const CACHE_BYTES: usize = 32 << 20;
+
+    // Build 16,384 ordinary vectors in [-1, 1]^DIM plus 1 isolated outlier vector
+    // at [+100.0; DIM] matched to an explicit centroid at [+100.0; DIM].
+    // This deterministically produces 2 large multi-row partitions (~8,192 rows each,
+    // with > 64 KiB ex_code gaps) plus a 1-row singleton partition whose `_rowid`
+    // and factor pages encode as v2.2 inline `Layout::ConstantLayout` (0 buffers).
+    let base_batch = gen_batch()
+        .with_seed(Seed::from(3381))
+        .col(
+            "vector",
+            array::rand_vec::<Float32Type>(Dimension::from(DIM as u32)),
+        )
+        .into_batch_rows(RowCount::from(BASE_ROWS as u64))
+        .unwrap();
+    let base_vecs = base_batch["vector"].as_fixed_size_list();
+    let base_vals = base_vecs
+        .values()
+        .as_any()
+        .downcast_ref::<Float32Array>()
+        .unwrap();
+
+    let mut all_vals = Vec::with_capacity((BASE_ROWS + 1) * DIM);
+    all_vals.extend_from_slice(base_vals.values());
+    all_vals.extend(std::iter::repeat_n(100.0f32, DIM));
+    let item_field = Arc::new(ArrowField::new("item", DataType::Float32, false));
+    let all_fsl = FixedSizeListArray::try_new(
+        item_field.clone(),
+        DIM as i32,
+        Arc::new(Float32Array::from(all_vals)),
+        None,
+    )
+    .unwrap();
+    let arrow_schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "vector",
+        DataType::FixedSizeList(item_field.clone(), DIM as i32),
+        false,
+    )]));
+    let batch = RecordBatch::try_new(arrow_schema, vec![Arc::new(all_fsl)]).unwrap();
+    let vectors = batch["vector"].as_fixed_size_list();
+
+    // Centroids: [vec0, outlier_at_100, vec1] so the 1-row ConstantLayout partition
+    // sits directly BETWEEN two fragmented multi-row partitions!
+    let mut centroid_vals = Vec::with_capacity(3 * DIM);
+    centroid_vals.extend_from_slice(&base_vals.values()[0..DIM]);
+    centroid_vals.extend(std::iter::repeat_n(100.0f32, DIM));
+    centroid_vals.extend_from_slice(&base_vals.values()[DIM..2 * DIM]);
+    let centroids = Arc::new(
+        FixedSizeListArray::try_new(
+            item_field,
+            DIM as i32,
+            Arc::new(Float32Array::from(centroid_vals)),
+            None,
+        )
+        .unwrap(),
+    );
+
+    let dir = TempStrDir::default();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+        dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::try_with_centroids(3, centroids).unwrap(),
+        RQBuildParams::new(5),
+    );
+    dataset
+        .create_index(&["vector"], IndexType::Vector, None, &params, true)
+        .await
+        .unwrap();
+    let indices = dataset.load_indices().await.unwrap();
+    let meta = &indices[0];
+    let uuid = meta.uuid;
+    let store = dataset.storage_for_index(meta).await.unwrap();
+    let index_dir = dataset.indice_files_dir(meta).unwrap();
+    let aux = aux_file_key(&store, &index_dir, &uuid);
+    let path = index_dir
+        .clone()
+        .join(uuid.to_string())
+        .join(INDEX_FILE_NAME);
+    let state_key = IvfIndexStateCacheKey::new(&uuid, &store.store_prefix, path.as_ref());
+    drop(dataset);
+
+    let mut normal_query = lazy_test_query(vectors.value(17), 10, 3);
+    normal_query.query_parallelism = 1;
+    let mut singleton_query = lazy_test_query(vectors.value(BASE_ROWS), 10, 3);
+    singleton_query.query_parallelism = 1;
+    let sorted_pairs = |batch: &RecordBatch| {
+        let (ids, distances) = result_bits(batch);
+        let mut pairs: Vec<_> = ids.into_iter().zip(distances).collect();
+        pairs.sort_unstable();
+        pairs
+    };
+
+    // 1. Inspect on-disk `auxiliary.idx` and verify actual v2.2 `Layout::ConstantLayout`
+    //    with 0 disk buffers on partition 1 (`length == 1`), plus prove `Auto` admission
+    //    budget fits comfortably (`charge <= max_entry_bytes`).
+    let verify_backend = Arc::new(QuickCacheBackend::with_shard_policy(
+        CACHE_BYTES,
+        QuickCacheShardPolicy::Single,
+    ));
+    let on_session =
+        Session::with_index_cache_backend(verify_backend.clone(), 4 << 20, Arc::default())
+            .with_index_origin_latency(Some(OriginLatencyClass::High))
+            .with_index_resident_columns(ResidentColumnsSetting::On);
+    let (_ds_on, idx_on) = open(dir.as_str(), uuid, on_session).await;
+    let native_on = rabit_index(&idx_on);
+    assert_eq!(native_on.storage.ivf().lengths[1], 1);
+    let aux_meta = native_on.storage.reader().metadata();
+    let mut saw_inline_constant_page = false;
+    for col in &aux_meta.column_infos {
+        if col.page_infos.len() == 3
+            && matches!(
+                &col.page_infos[1].encoding,
+                PageEncoding::Structural(l) if matches!(l.layout, Some(Layout::ConstantLayout(_)))
+            )
+            && col.page_infos[1].buffer_offsets_and_sizes.is_empty()
+        {
+            saw_inline_constant_page = true;
+        }
+    }
+    assert!(
+        saw_inline_constant_page,
+        "expected on-disk auxiliary.idx partition 1 (1 row) to encode inline ConstantLayout with 0 buffers"
+    );
+    let store_size = native_on.resident_store_size().unwrap();
+    assert!(
+        store_size.charge <= verify_backend.max_entry_bytes().unwrap(),
+        "Auto admission budget proof: store charge ({}) must fit within cache max_entry_bytes ({})",
+        store_size.charge,
+        verify_backend.max_entry_bytes().unwrap()
+    );
+    let ref_normal = sorted_pairs(
+        &search_global(&idx_on, &normal_query, Arc::new(NoFilter))
+            .await
+            .unwrap(),
+    );
+    let ref_singleton = sorted_pairs(
+        &search_global(&idx_on, &singleton_query, Arc::new(NoFilter))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(ref_normal.len(), normal_query.k);
+    assert_eq!(ref_singleton.len(), singleton_query.k);
+    drop((_ds_on, idx_on, verify_backend));
+
+    // 2. Cold open + IvfIndexState reconstruction across `None`, `Partition`, `Planes`,
+    //    `Low`, `On`, `Off`, and `Session::with_read_memory_limit`, verifying bit-exact
+    //    parity on both multi-row and 1-row ConstantLayout queries.
+    let shared_backend = Arc::new(QuickCacheBackend::with_shard_policy(
+        CACHE_BYTES,
+        QuickCacheShardPolicy::Single,
+    ));
+    let mut portable = None;
+    use OriginLatencyClass::{High, Low};
+    use RabitCacheLayout::{Partition, Planes};
+    use ResidentColumnsSetting::{Auto, Off, On};
+    for (layout, origin, setting, mem_limit, expected_resident) in [
+        (None, High, Auto, None, false),
+        (Some(Partition), High, Auto, None, false),
+        (Some(Planes), High, Auto, None, false),
+        (Some(Planes), High, Auto, Some(64 << 20), false),
+        (Some(Planes), Low, Auto, None, true),
+        (Some(Planes), High, On, None, true),
+        (Some(Planes), High, Off, None, false),
+    ] {
+        let mut s =
+            Session::with_index_cache_backend(shared_backend.clone(), 4 << 20, Arc::default())
+                .with_index_origin_latency(Some(origin))
+                .with_index_resident_columns(setting);
+        if let Some(layout) = layout {
+            s = s.with_rabit_scan_factory(Arc::new(DeclineScan::new(layout)));
+        }
+        if let Some(limit) = mem_limit {
+            s = s.with_read_memory_limit(limit);
+        }
+        let (ds, idx) = open(dir.as_str(), uuid, s).await;
+        let native = rabit_index(&idx);
+        assert_eq!(
+            native.resident_columns_enabled(),
+            expected_resident,
+            "layout={layout:?} origin={origin:?} setting={setting:?} mem_limit={mem_limit:?}"
+        );
+        assert_eq!(
+            native.entry_columns(),
+            if expected_resident {
+                EntryColumns::Codes
+            } else {
+                EntryColumns::All
+            }
+        );
+        let cached = ds.index_cache.get_with_key(&state_key).await.unwrap();
+        if let Some(first) = &portable {
+            assert!(Arc::ptr_eq(first, &cached), "portable state replaced");
+        } else {
+            portable = Some(cached);
+        }
+        let got_normal = sorted_pairs(
+            &search_global(&idx, &normal_query, Arc::new(NoFilter))
+                .await
+                .unwrap(),
+        );
+        let got_singleton = sorted_pairs(
+            &search_global(&idx, &singleton_query, Arc::new(NoFilter))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(got_normal, ref_normal, "normal query parity mismatch");
+        assert_eq!(
+            got_singleton, ref_singleton,
+            "singleton query parity mismatch"
+        );
+    }
+    drop((portable, shared_backend));
+
+    // 3. Cold-open I/O, per-projected-read single-GET bound, warm reuse (0 GETs),
+    //    and explicit cache eviction + reopen + refill verification.
+    for layout in [None, Some(Partition), Some(Planes)] {
+        let backend = Arc::new(QuickCacheBackend::with_shard_policy(
+            CACHE_BYTES,
+            QuickCacheShardPolicy::Single,
+        ));
+        let make_session = |b: Arc<QuickCacheBackend>| {
+            let mut s = Session::with_index_cache_backend(b, 4 << 20, Arc::default())
+                .with_index_origin_latency(Some(High))
+                .with_index_resident_columns(Auto);
+            if let Some(layout) = layout {
+                s = s.with_rabit_scan_factory(Arc::new(DeclineScan::new(layout)));
+            }
+            s
+        };
+        let (ds, idx) = open(dir.as_str(), uuid, make_session(backend.clone())).await;
+        let native = rabit_index(&idx);
+        assert!(!native.resident_columns_enabled());
+        assert!(!resident_store_is_live(&aux));
+
+        // Probe ONLY the 1-row ConstantLayout singleton partition (nprobes = 1):
+        // Partition/None issues <= 1 GET (1 projected read); Planes issues <= 2 GETs
+        // (<= 1 GET per projected plane read across sign + ex per storage.rs:3114-3129).
+        let mut single_part_query = lazy_test_query(vectors.value(BASE_ROWS), 1, 1);
+        single_part_query.query_parallelism = 1;
+        ds.table_state.storage.io_stats_incremental();
+        let cold_hit = search_global(&idx, &single_part_query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let cold_iops = ds.table_state.storage.io_stats_incremental().read_iops;
+        let max_expected_iops = if layout == Some(Planes) { 2 } else { 1 };
+        assert!(
+            cold_iops <= max_expected_iops,
+            "layout={layout:?}: expected <= {max_expected_iops} GETs on cold 1-row ConstantLayout partition, got {cold_iops}"
+        );
+        assert_eq!(cold_hit.num_rows(), 1);
+
+        // Warm repeat query must issue 0 storage reads.
+        ds.table_state.storage.io_stats_incremental();
+        let warm_hit = search_global(&idx, &single_part_query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let warm_stats = ds.table_state.storage.io_stats_incremental();
+        assert_eq!(
+            warm_stats.read_iops, 0,
+            "layout={layout:?}: warm hit must do 0 IOPs"
+        );
+        assert_eq!(
+            warm_stats.read_bytes, 0,
+            "layout={layout:?}: warm hit must read 0 bytes"
+        );
+        assert_eq!(sorted_pairs(&warm_hit), sorted_pairs(&cold_hit));
+
+        // Actual cache eviction (clear cache) -> refill reads from storage again and matches.
+        backend.clear().await;
+        ds.table_state.storage.io_stats_incremental();
+        let refilled = search_global(&idx, &single_part_query, Arc::new(NoFilter))
+            .await
+            .unwrap();
+        let refill_iops = ds.table_state.storage.io_stats_incremental().read_iops;
+        assert!(
+            refill_iops > 0 && refill_iops <= max_expected_iops,
+            "layout={layout:?}: expected post-eviction refill in 1..={max_expected_iops} GETs, got {refill_iops}"
+        );
+        assert_eq!(sorted_pairs(&refilled), sorted_pairs(&cold_hit));
+    }
+
+    // 4. Layout-matched column-major negative control: clone `index.idx` from the
+    //    exact same index (preserving identical RQ rotation, centroids, and row
+    //    distribution including the 1-row partition) under a fresh UUID and rewrite
+    //    `auxiliary.idx` WITHOUT per-partition flush so small columns are physically
+    //    contiguous. `High + Auto` MUST keep `resident_columns_enabled() == true`
+    //    and match `ref_normal` / `ref_singleton` bit-for-bit.
+    let neg_uuid = Uuid::new_v4();
+    let src_idx_dir = std::path::Path::new(dir.as_str())
+        .join("_indices")
+        .join(uuid.to_string());
+    let dst_idx_dir = std::path::Path::new(dir.as_str())
+        .join("_indices")
+        .join(neg_uuid.to_string());
+    std::fs::create_dir_all(&dst_idx_dir).unwrap();
+    std::fs::copy(
+        src_idx_dir.join(INDEX_FILE_NAME),
+        dst_idx_dir.join(INDEX_FILE_NAME),
+    )
+    .unwrap();
+    let orig_aux_path = index_dir
+        .clone()
+        .join(uuid.to_string())
+        .join(lance_index::INDEX_AUXILIARY_FILE_NAME);
+    let neg_aux_path = index_dir
+        .clone()
+        .join(neg_uuid.to_string())
+        .join(lance_index::INDEX_AUXILIARY_FILE_NAME);
+    {
+        let sched = lance_io::scheduler::ScanScheduler::new(
+            store.clone(),
+            lance_io::scheduler::SchedulerConfig::max_bandwidth(&store),
+        );
+        let orig_size = store.size(&orig_aux_path).await.unwrap();
+        let orig_reader = lance_file::reader::FileReader::try_open(
+            sched
+                .open_file(
+                    &orig_aux_path,
+                    &lance_io::utils::CachedFileSize::new(orig_size),
+                )
+                .await
+                .unwrap(),
+            None,
+            Arc::default(),
+            &lance_core::cache::LanceCache::no_cache(),
+            lance_file::reader::FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let orig_schema = orig_reader.schema().as_ref().clone();
+        let orig_meta = orig_reader.metadata().file_schema.metadata.clone();
+        let mut extra_global_buffers = Vec::new();
+        for buf_idx in 1..orig_reader.metadata().file_buffers.len() {
+            extra_global_buffers.push(
+                orig_reader
+                    .read_global_buffer(buf_idx as u32)
+                    .await
+                    .unwrap(),
+            );
+        }
+        let all_batches: Vec<RecordBatch> = orig_reader
+            .read_stream(
+                lance_io::ReadBatchParams::RangeFull,
+                (BASE_ROWS + 1) as u32,
+                1,
+                lance_encoding::decoder::FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let merged =
+            arrow_select::concat::concat_batches(all_batches[0].schema_ref(), &all_batches)
+                .unwrap();
+        drop(orig_reader);
+
+        let mut writer = lance_file::versions::create_writer(
+            ConcreteFileVersion::V2_2,
+            store.create(&neg_aux_path).await.unwrap(),
+            orig_schema,
+            FileWriterOptions::default(),
+        )
+        .unwrap();
+        for (k, v) in orig_meta {
+            writer.add_schema_metadata(k, v);
+        }
+        for buf in extra_global_buffers {
+            writer.add_global_buffer(buf).await.unwrap();
+        }
+        writer.write_batch(&merged).await.unwrap();
+        writer.finish().await.unwrap();
+    }
+
+    let neg_backend = Arc::new(QuickCacheBackend::with_shard_policy(
+        CACHE_BYTES,
+        QuickCacheShardPolicy::Single,
+    ));
+    let neg_cache = lance_core::cache::LanceCache::with_backend(neg_backend);
+    let neg_idx = RabitIndex::try_new(
+        store.clone(),
+        index_dir.clone(),
+        neg_uuid,
+        None,
+        &lance_core::cache::LanceCache::no_cache(),
+        neg_cache.clone(),
+        std::collections::HashMap::new(),
+        super::super::IvfOpenContext {
+            origin_latency_hint: Some(High),
+            resident_columns: Auto,
+            file_cache: Some(neg_cache),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        neg_idx.resident_columns_enabled(),
+        "layout-matched column-major negative control must stay resident under High + Auto"
+    );
+    let neg_idx_dyn: Arc<dyn VectorIndex> = Arc::new(neg_idx);
+    assert_eq!(
+        sorted_pairs(
+            &search_global(&neg_idx_dyn, &normal_query, Arc::new(NoFilter))
+                .await
+                .unwrap()
+        ),
+        ref_normal
+    );
+    assert_eq!(
+        sorted_pairs(
+            &search_global(&neg_idx_dyn, &singleton_query, Arc::new(NoFilter))
+                .await
+                .unwrap()
+        ),
+        ref_singleton
+    );
 }

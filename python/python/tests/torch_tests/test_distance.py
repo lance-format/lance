@@ -1,12 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 
-from lance.torch.distance import pairwise_l2  # noqa: E402
+from lance.torch.distance import _suggest_batch_size, pairwise_l2  # noqa: E402
+
+
+def test_cpu_batch_size_ignores_cuda(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    mem_get_info = Mock(return_value=(0, 1024))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", mem_get_info)
+
+    assert _suggest_batch_size(torch.empty(4, 2, device="cpu")) == 128 * 1024
+    mem_get_info.assert_not_called()
+
+
+def test_cuda_batch_size_uses_tensor_device(monkeypatch):
+    centroids = Mock(is_cuda=True, device=torch.device("cuda:1"), shape=(4, 2))
+    mem_get_info = Mock(return_value=(8192, 16384))
+    monkeypatch.setattr(torch.cuda, "mem_get_info", mem_get_info)
+
+    assert _suggest_batch_size(centroids) == 512
+    mem_get_info.assert_called_once_with(centroids.device)
 
 
 def test_cosine_distance():

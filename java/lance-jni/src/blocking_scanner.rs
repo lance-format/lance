@@ -169,11 +169,15 @@ pub(crate) fn build_full_text_search_query<'a>(
             let query_text = env.get_string_from_method(&java_obj, "getQueryText")?;
             let column = env.get_string_from_method(&java_obj, "getColumn")?;
             let slop = env.get_u32_from_method(&java_obj, "getSlop")?;
+            let allow_text_fallback =
+                env.get_boolean_from_method(&java_obj, "isAllowTextFallback")?;
             let document_granularity = get_document_granularity(env, &java_obj)?;
 
             let mut query = FtsPhraseQuery::new(query_text);
             query = query.with_column(Some(column));
-            query = query.with_slop(slop);
+            query = query
+                .with_slop(slop)
+                .with_allow_text_fallback(allow_text_fallback);
             if let Some(document_granularity) = document_granularity {
                 query = query.with_document_granularity(document_granularity);
             }
@@ -426,17 +430,20 @@ pub(crate) fn build_scanner_with_options<'a>(
     // handle fragment_ids
     let fragment_ids_opt = env.get_ints_opt(&options.fragment_ids_obj)?;
     if let Some(fragment_ids) = fragment_ids_opt.as_ref() {
-        let mut fragments = Vec::with_capacity(fragment_ids.len());
-        for fragment_id in fragment_ids {
-            // Java ints carry u32 fragment IDs by bit pattern; IDs at or above
-            // 2^31 arrive as negative values.
-            let fragment_id = *fragment_id as u32;
-            let Some(fragment) = dataset.get_fragment(fragment_id as usize) else {
+        // Java ints carry u32 fragment IDs by bit pattern; IDs at or above
+        // 2^31 arrive as negative values.
+        let ids: Vec<u64> = fragment_ids
+            .iter()
+            .map(|&id| u64::from(id as u32))
+            .collect();
+        let mut fragments = Vec::with_capacity(ids.len());
+        for (fragment_id, fragment) in ids.iter().zip(block_on(dataset.load_fragments(&ids))?) {
+            let Some(fragment) = fragment else {
                 return Err(Error::input_error(format!(
                     "Fragment {fragment_id} not found"
                 )));
             };
-            fragments.push(fragment.metadata().clone());
+            fragments.push(fragment.into_owned());
         }
         scanner.with_fragments(fragments);
     }

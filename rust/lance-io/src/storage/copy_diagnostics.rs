@@ -9,11 +9,16 @@
 //! the read and write branches of a copy may share a task. Wakes are attributed to the waker
 //! registered at poll time. A later poll can register a different waker.
 //!
-//! HTTP events describe the Lance native connector boundary. One operation may dispatch several
-//! attempts. A response ID can be joined to service logs by the consumer. Client-side events
-//! alone cannot establish server receipt. Backoff and permit events cover Lance-owned waits.
-//! Credential lock events cover the AWS SDK credential adapter. External transports and
-//! credential providers can correlate their own observations with [`CopyOperationId::current`].
+//! HTTP events cover Lance native and standalone metering connectors. Each dispatch
+//! identifies one attempt, including retries. Server receipt remains unknown without
+//! a unique match in service logs. Missing events alone cannot establish what happened.
+//! Backoff and permit events cover Lance-owned waits.
+//!
+//! Credential events cover storage options refresh gates and the AWS SDK credential
+//! adapter. Each cache ID identifies an anonymous cache instance within the process.
+//! It carries no information about the cloud provider or the reason for refreshing.
+//! Nested caches have distinct IDs. External transports and credential providers can
+//! correlate their own observations with [`CopyOperationId::current`].
 
 use std::future::{Future, poll_fn};
 use std::pin::pin;
@@ -22,6 +27,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Wake, Waker};
 use std::time::Instant;
 
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+use object_store::client::{HttpClient, HttpError, HttpRequest, HttpResponse, HttpResponseBody};
 use tokio::task::Id;
 
 /// One Lance operation. Range ends are exclusive and part indices start at zero.
@@ -67,7 +74,106 @@ impl CopyOperationId {
 tokio::task_local! { static CURRENT: (Operation, CopyOperationObserver); }
 
 #[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
-pub(crate) fn start_http_attempt() -> Option<u64> {
+pub(super) async fn execute_http_attempt(
+    client: &HttpClient,
+    request: HttpRequest,
+) -> Result<HttpResponse, HttpError> {
+    let Some((attempt, operation, observer)) = start_http_attempt() else {
+        return client.execute(request).await;
+    };
+    let response = client.execute(request).await.inspect_err(|_| {
+        operation.report(
+            &observer,
+            CopyOperationEvent::HttpError { attempt },
+            tokio::task::try_id(),
+        );
+    })?;
+    operation.report(
+        &observer,
+        CopyOperationEvent::HttpResponse {
+            attempt,
+            status: response.status().as_u16(),
+            request_id: provider_request_id(response.headers()).map(str::to_owned),
+        },
+        tokio::task::try_id(),
+    );
+
+    // The caller may consume the body after the dispatching operation has returned.
+    Ok(response.map(|inner| {
+        HttpResponseBody::new(ObservedBody {
+            inner,
+            attempt,
+            operation,
+            observer: Some(observer),
+        })
+    }))
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+struct ObservedBody {
+    inner: HttpResponseBody,
+    attempt: u64,
+    operation: Operation,
+    observer: Option<CopyOperationObserver>,
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+impl http_body::Body for ObservedBody {
+    type Data = bytes::Bytes;
+    type Error = HttpError;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::task::Poll;
+
+        let frame = std::task::ready!(std::pin::Pin::new(&mut self.inner).poll_frame(cx));
+        if matches!(frame, None | Some(Err(_)))
+            && let Some(observer) = self.observer.take()
+        {
+            self.operation.report(
+                &observer,
+                CopyOperationEvent::HttpBodyReturned {
+                    attempt: self.attempt,
+                    success: frame.is_none(),
+                },
+                tokio::task::try_id(),
+            );
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn provider_request_id(headers: &http::HeaderMap) -> Option<&str> {
+    // Proxies can repeat or combine fields. Never pick one of several possible IDs.
+    let mut id = None;
+    for name in ["x-amz-request-id", "x-ms-request-id", "x-goog-request-id"] {
+        for value in headers.get_all(name) {
+            let value = value.to_str().ok()?;
+            if value.is_empty()
+                || value.bytes().any(|b| b.is_ascii_whitespace() || b == b',')
+                || id.is_some_and(|previous| previous != value)
+            {
+                return None;
+            }
+            id = Some(value);
+        }
+    }
+    id
+}
+
+#[cfg(any(feature = "aws", feature = "azure", feature = "gcp"))]
+fn start_http_attempt() -> Option<(u64, Operation, CopyOperationObserver)> {
     CURRENT
         .try_with(|(operation, observer)| {
             static NEXT_ATTEMPT: AtomicU64 = AtomicU64::new(1);
@@ -77,14 +183,18 @@ pub(crate) fn start_http_attempt() -> Option<u64> {
                 CopyOperationEvent::HttpDispatch { attempt },
                 tokio::task::try_id(),
             );
-            attempt
+            (attempt, *operation, observer.clone())
         })
         .ok()
 }
 
+pub(crate) fn next_credential_cache_id() -> u64 {
+    static NEXT_CACHE: AtomicU64 = AtomicU64::new(1);
+    NEXT_CACHE.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Captures the operation before suspension so dropping a guard on cancellation
 /// can report the resource release even outside the original task-local scope.
-#[cfg(feature = "aws")]
 pub(crate) fn credential_lock_acquired(cache: u64) -> impl Drop {
     struct Ownership(Option<(Operation, CopyOperationObserver)>, u64);
     impl Drop for Ownership {
@@ -137,11 +247,12 @@ pub enum CopyOperationEvent {
     Backoff {
         duration: std::time::Duration,
     },
-    /// Lance handed one request to its configured native HTTP transport.
+    /// Lance handed one request to its configured HTTP transport.
     HttpDispatch {
         attempt: u64,
     },
-    /// The transport returned response headers. Only a provider request ID is retained.
+    /// The transport returned response headers. The request ID is present only when
+    /// all recognized provider request ID values are usable and agree.
     HttpResponse {
         attempt: u64,
         status: u16,
@@ -150,26 +261,31 @@ pub enum CopyOperationEvent {
     HttpError {
         attempt: u64,
     },
-    /// The native multipart retry layer finished collecting this response body.
+    /// The response body reached EOF or returned a read error. Success refers to
+    /// the read, regardless of HTTP status. Dropping an unread or partial body emits no event.
+    /// This can follow the dispatching operation's return for streaming reads.
     HttpBodyReturned {
         attempt: u64,
         success: bool,
     },
-    /// A mandatory refresh is acquiring the AWS adapter's serialization lock.
+    /// A caller is acquiring a refresh lock. It may find fresh options after acquiring it.
     CredentialLockWaiting {
         cache: u64,
     },
+    /// The caller holds the refresh lock. A cache recheck can avoid a provider call.
     CredentialLockAcquired {
         cache: u64,
     },
-    /// The owner is releasing this adapter's refresh lock, including on cancellation.
+    /// The owner is releasing the refresh lock, including on cancellation.
     CredentialLockReleasing {
         cache: u64,
     },
+    /// The lock owner is calling the provider. Cancellation can release the lock
+    /// without a corresponding provider return.
     CredentialRefreshStarted {
         cache: u64,
     },
-    /// The credential provider returned while the adapter owned the refresh lock.
+    /// The provider returned under the refresh lock. Success describes the provider result.
     CredentialRefreshReturned {
         cache: u64,
         success: bool,
@@ -330,5 +446,94 @@ impl CopyDiagnostics {
                 }),
             )
             .await
+    }
+}
+
+#[cfg(all(test, any(feature = "aws", feature = "azure", feature = "gcp")))]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+    use object_store::client::{HttpErrorKind, HttpRequestBody, HttpResponseBody, HttpService};
+    use rstest::rstest;
+
+    const AWS: &str = "x-amz-request-id";
+    const AZURE: &str = "x-ms-request-id";
+    const GCS: &str = "x-goog-request-id";
+
+    #[derive(Debug)]
+    enum ResponseFixture {
+        Response(&'static [(&'static str, &'static [u8])]),
+        Interrupted,
+    }
+
+    #[lance_derive::async_trait]
+    impl HttpService for ResponseFixture {
+        async fn call(&self, _: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let Self::Response(fields) = *self else {
+                return Err(HttpError::new(
+                    HttpErrorKind::Interrupted,
+                    std::io::Error::other("injected failure"),
+                ));
+            };
+            let mut response = http::Response::builder().status(503);
+            for &(name, value) in fields {
+                response = response.header(name, value);
+            }
+            Ok(response.body(HttpResponseBody::from(Bytes::new())).unwrap())
+        }
+    }
+
+    #[rstest]
+    #[case::single(ResponseFixture::Response(&[(AZURE, b"abc")]), Some("abc"))]
+    #[case::identical(ResponseFixture::Response(&[(AWS, b"abc"), (AWS, b"abc"), (GCS, b"abc")]), Some("abc"))]
+    #[case::conflicting_duplicates(ResponseFixture::Response(&[(GCS, b"abc"), (GCS, b"def")]), None)]
+    #[case::conflicting_names(ResponseFixture::Response(&[(AWS, b"abc"), (AZURE, b"def")]), None)]
+    #[case::empty(ResponseFixture::Response(&[(GCS, b"")]), None)]
+    #[case::whitespace(ResponseFixture::Response(&[(GCS, b" \t")]), None)]
+    #[case::invalid_bytes(ResponseFixture::Response(&[(AWS, b"\xff"), (GCS, b"abc")]), None)]
+    #[case::mixed_empty(ResponseFixture::Response(&[(AWS, b"abc"), (AWS, b"")]), None)]
+    #[case::combined(ResponseFixture::Response(&[(AZURE, b"abc,def")]), None)]
+    #[case::upload_only(ResponseFixture::Response(&[("x-guploader-uploadid", b"abc")]), None)]
+    #[case::transport_error(ResponseFixture::Interrupted, None)]
+    #[tokio::test]
+    async fn observed_http_attempt(
+        #[case] fixture: ResponseFixture,
+        #[case] expected_id: Option<&str>,
+    ) {
+        let has_response = matches!(fixture, ResponseFixture::Response(_));
+        let client = HttpClient::new(fixture);
+        let (diagnostics, events) = CopyDiagnostics::recording();
+        let result = diagnostics
+            .run(
+                CopyOperation::SourceMetadata,
+                execute_http_attempt(&client, http::Request::new(HttpRequestBody::empty())),
+            )
+            .await;
+        let events = events.lock().unwrap();
+        let mut transport = events.iter().filter_map(|op| match &op.event {
+            CopyOperationEvent::HttpDispatch { .. }
+            | CopyOperationEvent::HttpResponse { .. }
+            | CopyOperationEvent::HttpError { .. } => Some(&op.event),
+            _ => None,
+        });
+        let Some(CopyOperationEvent::HttpDispatch { attempt }) = transport.next() else {
+            panic!("missing dispatch");
+        };
+        if has_response {
+            assert_eq!(result.unwrap().status(), 503);
+            assert!(
+                matches!(transport.next(), Some(CopyOperationEvent::HttpResponse {
+                attempt: returned, status: 503, request_id
+            }) if returned == attempt && request_id.as_deref() == expected_id)
+            );
+        } else {
+            assert!(
+                matches!(result, Err(error) if matches!(error.kind(), HttpErrorKind::Interrupted))
+            );
+            assert!(
+                matches!(transport.next(), Some(CopyOperationEvent::HttpError { attempt: failed }) if failed == attempt)
+            );
+        }
+        assert!(transport.next().is_none());
     }
 }

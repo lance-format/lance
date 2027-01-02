@@ -63,8 +63,10 @@ use log::warn;
 use roaring::RoaringBitmap;
 
 use super::count_from_mask::CountFromMaskExec;
-use super::filtered_read::{FilteredReadExec, FilteredReadOptions};
-use super::scalar_index::ScalarIndexExec;
+use super::filtered_read::{
+    FilteredReadExec, FilteredReadOptions, filter_read_columns, projected_column_names,
+};
+use super::scalar_index::{ScalarIndexCostGate, ScalarIndexExec};
 
 /// Physical optimizer rule that rewrites a `COUNT(*)`-style aggregate into
 /// [`CountFromMaskExec`], adding a scan branch when the index has partial
@@ -191,28 +193,34 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         return Ok(None);
     }
     let dataset = filtered_read.dataset().clone();
-    let dataset_fragments: RoaringBitmap =
-        dataset.fragments().iter().map(|f| f.id as u32).collect();
+    let view = dataset.table_view();
+    let dataset_fragments = view.current_fragment_bitmap();
     let fragment_scope = if let Some(fragments) = options.fragments.as_ref() {
-        let fragment_scope = fragments
-            .iter()
-            .map(|fragment| fragment.id as u32)
-            .collect::<RoaringBitmap>();
-        // A bitmap cannot preserve duplicate fragments, and CountFromMaskExec
-        // resolves fragment IDs against the current manifest instead of using
-        // the descriptors supplied to FilteredReadExec.
-        let has_duplicate_fragments = fragment_scope.len() != fragments.len() as u64;
-        let descriptors_are_current = fragments.iter().all(|fragment| {
+        // Legacy manifests with duplicate fragment IDs can resolve differently
+        // between TableView::find_fragments and CountFromMaskExec; keep scoped
+        // reads on the original scan path.
+        if dataset_fragments.len() != dataset.fragments().len() as u64 {
+            return Ok(None);
+        }
+        let mut fragment_scope = RoaringBitmap::new();
+        let mut ids = Vec::with_capacity(fragments.len());
+        for fragment in fragments.iter() {
             let Ok(fragment_id) = u32::try_from(fragment.id) else {
-                return false;
+                return Ok(None);
             };
-            if !dataset.fragment_bitmap().contains(fragment_id) {
-                return false;
+            if !fragment_scope.insert(fragment_id) {
+                // A bitmap cannot preserve duplicate fragments, and CountFromMaskExec
+                // resolves fragment IDs against the current manifest instead of using
+                // the descriptors supplied to FilteredReadExec.
+                return Ok(None);
             }
-            let fragment_index = dataset.fragment_bitmap().rank(fragment_id) as usize - 1;
-            dataset.fragments().get(fragment_index) == Some(fragment)
-        });
-        if has_duplicate_fragments || !descriptors_are_current {
+            ids.push(fragment_id);
+        }
+        let descriptors_are_current = view
+            .find_fragments(&ids)
+            .zip(fragments.iter())
+            .all(|(resolved, fragment)| resolved == Some(fragment));
+        if !descriptors_are_current {
             return Ok(None);
         }
         Some(fragment_scope)
@@ -221,7 +229,7 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
     };
     let target_fragments = fragment_scope
         .clone()
-        .unwrap_or_else(|| dataset_fragments.clone());
+        .unwrap_or_else(|| dataset_fragments.into_owned());
     let prefilter_input = filtered_read.index_input().cloned();
 
     // If there is a prefilter, inspect its ScalarIndexExpr leaves:
@@ -249,6 +257,50 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
 
     let aggr_exprs: Vec<Arc<AggregateFunctionExpr>> = agg.aggr_expr().to_vec();
 
+    type CountPrefilterAndFallback = (
+        Option<Arc<dyn ExecutionPlan>>,
+        Option<Arc<dyn ExecutionPlan>>,
+    );
+    let build_count_prefilter_and_fallback =
+        |covered: &RoaringBitmap| -> DFResult<CountPrefilterAndFallback> {
+            let Some(input) = &prefilter_input else {
+                return Ok((None, None));
+            };
+            let Some(scalar_exec) = input.downcast_ref::<ScalarIndexExec>() else {
+                return Ok((Some(input.clone()), None));
+            };
+            if options.only_indexed_fragments
+                || options.overlay_block.is_some()
+                || scalar_exec.cost_gate().is_none()
+            {
+                return Ok((Some(input.clone()), None));
+            }
+            let mut scan_cols = options
+                .full_filter
+                .as_ref()
+                .map(|f| filter_read_columns(f, &options.projection))
+                .unwrap_or_default();
+            if scan_cols.is_empty() {
+                scan_cols = projected_column_names(&options.projection);
+            }
+            let count_gate = ScalarIndexCostGate::for_dataset(
+                &dataset,
+                &scan_cols,
+                Some(covered),
+                Some(covered),
+                true,
+                false,
+                1,
+                false,
+                false,
+            );
+            let gated_prefilter: Arc<dyn ExecutionPlan> =
+                Arc::new(scalar_exec.with_cost_gate(Some(count_gate)));
+            let fallback_scan =
+                build_scan_branch(filtered_read, options, covered, aggr_exprs.clone())?;
+            Ok((Some(gated_prefilter), Some(fallback_scan)))
+        };
+
     // Decide on the plan shape. Three cases:
     //
     // 1. No prefilter (no filter at all): single pushdown branch over every
@@ -273,12 +325,17 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
         Some(coverage) if (&target_fragments - &coverage).is_empty() => {
             // Prefilter exists and the index covers every targeted fragment —
             // safe to push the whole count down.
-            let exec = CountFromMaskExec::try_new_restricted(
+            let (gated_prefilter, fallback_scan) =
+                build_count_prefilter_and_fallback(&target_fragments)?;
+            let mut exec = CountFromMaskExec::try_new_restricted(
                 dataset,
                 aggr_exprs.clone(),
-                prefilter_input,
+                gated_prefilter,
                 fragment_scope,
             )?;
+            if let Some(fallback) = fallback_scan {
+                exec = exec.with_replaced_fallback_scan(fallback)?;
+            }
             let schema = exec.schema();
             (Arc::new(exec), schema)
         }
@@ -289,12 +346,16 @@ fn try_rewrite(agg: &AggregateExec) -> DFResult<Option<Arc<dyn ExecutionPlan>>> 
             if covered.is_empty() {
                 return Ok(None);
             }
-            let pushdown_exec = CountFromMaskExec::try_new_restricted(
+            let (gated_prefilter, fallback_scan) = build_count_prefilter_and_fallback(&covered)?;
+            let mut pushdown_exec = CountFromMaskExec::try_new_restricted(
                 dataset,
                 aggr_exprs.clone(),
-                prefilter_input,
+                gated_prefilter,
                 Some(covered),
             )?;
+            if let Some(fallback) = fallback_scan {
+                pushdown_exec = pushdown_exec.with_replaced_fallback_scan(fallback)?;
+            }
             let partial_state_schema = pushdown_exec.schema();
             let pushdown_branch: Arc<dyn ExecutionPlan> = Arc::new(pushdown_exec);
             // A fast search skips the fragments the index does not cover.
@@ -692,6 +753,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rule_fires_for_out_of_order_fragments() {
+        let fixture = make_fixture().await;
+        let fragments = fixture.dataset.fragments();
+        let mut scanner = fixture.dataset.scan();
+        scanner.with_fragments(vec![fragments[2].clone(), fragments[0].clone()]);
+        scanner.filter("ordered < 25").unwrap();
+
+        let scanned_rows = scanner.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(scanned_rows, 15);
+        let (plan, count) = run_count(&mut scanner).await;
+        assert_eq!(count, scanned_rows as i64);
+        assert!(
+            plan_contains_pushdown(&plan),
+            "expected CountFromMaskExec for fragments [2, 0]: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+
+    #[tokio::test]
     async fn count_matches_scan_for_stale_fragment_descriptor() {
         let fixture = make_fixture().await;
         let mut dataset = fixture.dataset.as_ref().clone();
@@ -800,6 +880,100 @@ mod tests {
         count_scan.filter("ordered < 100").unwrap();
         let (_plan, count) = run_count(&mut count_scan).await;
         assert_eq!(count, scanned_rows);
+    }
+
+    #[tokio::test]
+    async fn scoped_count_sees_appended_fragment_after_manifest_replacement() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let mut old_ds = fixture.dataset.as_ref().clone();
+
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(3),
+                lance_datagen::BatchCount::from(1),
+            );
+        let new_ds = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        // Replacing the pub manifest field directly leaves table_state.fragment_bitmap stale.
+        old_ds.manifest = new_ds.manifest.clone();
+
+        let fragment = old_ds.fragments().last().unwrap().clone();
+        let mut scanner = old_ds.scan();
+        scanner.with_fragments(vec![fragment]);
+        let scanned_rows = scanner.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(scanned_rows, 3);
+
+        let (plan, count) = run_count(&mut scanner).await;
+        assert_eq!(
+            count,
+            scanned_rows as i64,
+            "scoped count after manifest replacement: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
+    }
+
+    #[tokio::test]
+    async fn scoped_count_falls_back_for_legacy_duplicate_fragment_ids() {
+        use crate::dataset::WriteParams;
+        let fixture = make_fixture().await;
+        let extra = gen_batch()
+            .col("ordered", lance_datagen::array::step::<UInt64Type>())
+            .into_reader_rows(
+                lance_datagen::RowCount::from(3),
+                lance_datagen::BatchCount::from(1),
+            );
+        let mut dataset = Dataset::write(
+            extra,
+            fixture.dataset.uri(),
+            Some(WriteParams {
+                mode: crate::dataset::WriteMode::Append,
+                max_rows_per_file: 10,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        let fragments = dataset.fragments().clone();
+        let mut duplicate = fragments[4].clone();
+        duplicate.id = fragments[0].id;
+        let manifest = Arc::make_mut(&mut dataset.manifest);
+        manifest.writer_version = None;
+        manifest.fragments = Arc::new(vec![
+            fragments[1].clone(),
+            fragments[0].clone(),
+            duplicate,
+            fragments[2].clone(),
+            fragments[3].clone(),
+        ]);
+        let table = dataset
+            .table_view()
+            .with_manifest_view(dataset.manifest.clone());
+        let dataset = Dataset::from_table(table, dataset.session.clone());
+        assert_eq!(dataset.fragment_bitmap().len(), 4);
+
+        let mut scanner = dataset.scan();
+        scanner.with_fragments(vec![fragments[0].clone()]);
+        let scanned_rows = scanner.try_into_batch().await.unwrap().num_rows();
+        assert_eq!(scanned_rows, 10);
+
+        let (plan, count) = run_count(&mut scanner).await;
+        assert_eq!(count, scanned_rows as i64);
+        assert!(
+            !plan_contains_pushdown(&plan),
+            "duplicate-ID manifest must stay on scan path: {}",
+            displayable(plan.as_ref()).indent(true)
+        );
     }
 
     #[tokio::test]

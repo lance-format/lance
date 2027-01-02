@@ -33,7 +33,7 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::address::RowAddress;
 use lance_core::utils::request_planner::RequestPlanner;
 use lance_core::utils::tokio::{get_num_compute_intensive_cpus, spawn_cpu};
-use lance_core::{Error, ROW_ADDR, ROW_ID, Result};
+use lance_core::{Error, ROW_ADDR, ROW_ID, ROW_ID_FIELD, Result};
 use lance_encoding::decoder::{FilterExpression, PageEncoding};
 use lance_encoding::format::metadata::{
     CompressiveEncoding, RepDefLayer, compressive_encoding::Compression, page_layout::Layout,
@@ -87,7 +87,7 @@ use super::graph::OrderedNode;
 use super::pairwise::{
     EncodedPartition, PairwisePartition, PairwiseScorer, PairwiseSpillWriter, list_values,
 };
-use super::quantizer::{Quantizer, QuantizerMetadata};
+use super::quantizer::{QuantizationType, Quantizer, QuantizerMetadata};
 use super::{ApproxMode, DISTANCE_TYPE_KEY, PART_ID_COLUMN};
 
 pub use crate::vector::bq::resident::{
@@ -973,6 +973,46 @@ impl<Q: Quantization> StorageBuilder<Q> {
     }
 
     pub fn build(&self, batches: Vec<RecordBatch>) -> Result<Q::Storage> {
+        let batches = if Q::quantization_type() == QuantizationType::Rabit
+            && !batches.is_empty()
+            && batches
+                .iter()
+                .all(|b| b.column_by_name(self.quantizer.column()).is_some())
+        {
+            let Quantizer::Rabit(rq) = self.quantizer.clone().into() else {
+                unreachable!("Rabit quantization type must convert to Quantizer::Rabit")
+            };
+            let mut fields = vec![(*ROW_ID_FIELD).clone(), self.quantizer.field()];
+            // Preserve optional `__error_factors` compatibility: omit it from
+            // the target schema unless every batch already carries it, so
+            // legacy batches load with pruning disabled instead of failing or
+            // fabricating error bounds.
+            let keep_error_factors = batches
+                .iter()
+                .all(|b| b.column_by_name(ERROR_FACTORS_COLUMN).is_some());
+            fields.extend(
+                self.quantizer
+                    .extra_fields()
+                    .into_iter()
+                    .filter(|f| keep_error_factors || f.name() != ERROR_FACTORS_COLUMN),
+            );
+            let target_schema = Arc::new(arrow_schema::Schema::new(fields));
+            let rotated_dim = rq.metadata_ref().rotated_dim();
+            let num_bits = rq.metadata_ref().num_bits;
+            batches
+                .into_iter()
+                .map(|batch| {
+                    crate::vector::shared::partition_writer::normalize_rq_batch_to_schema(
+                        batch,
+                        &target_schema,
+                        rotated_dim,
+                        num_bits,
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            batches
+        };
         let mut batch = concat_batches(batches[0].schema_ref(), batches.iter())?;
         drop(batches);
 

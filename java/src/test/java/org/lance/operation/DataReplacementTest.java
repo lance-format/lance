@@ -131,7 +131,10 @@ public class DataReplacementTest extends OperationTestBase {
                       .operation(DataReplacement.builder().replacements(replacementGroups).build())
                       .build()) {
                 try (Dataset datasetWithAddress =
-                    new CommitBuilder(initDataset).execute(replaceTxn)) {
+                        new CommitBuilder(initDataset).execute(replaceTxn);
+                    Transaction readBack = datasetWithAddress.readTransaction().orElseThrow()) {
+                  DataReplacement result = (DataReplacement) readBack.operation();
+                  assertEquals(replacementGroups, result.replacements());
                   assertEquals(4, datasetWithAddress.version());
                   assertEquals(rowCount, datasetWithAddress.countRows());
                   FragmentMetadata fragmentWithOverlay =

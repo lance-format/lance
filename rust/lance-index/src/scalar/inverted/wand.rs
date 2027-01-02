@@ -6,7 +6,7 @@ use std::cell::Cell;
 use std::cell::OnceCell;
 use std::collections::BinaryHeap;
 use std::fmt::Debug;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
 use datafusion_execution::memory_pool::MemoryReservation;
@@ -17,7 +17,7 @@ use smallvec::SmallVec;
 
 use crate::metrics::MetricsCollector;
 
-use super::PostingList;
+use super::QueryPosting;
 use super::builder::{BLOCK_SIZE, ScoredDoc};
 use super::encoding::MAX_POSTING_BLOCK_SIZE;
 use super::index::dequantize_doc_length;
@@ -46,6 +46,7 @@ pub(super) use bounds::{
 };
 pub(super) use cursor::{SingleTermCursor, WandCursor};
 pub use doc_source::DocCandidate;
+pub use phrase::PhraseTextMatcher;
 // The pre-split `wand::` paths for these two stay valid (issue #10060) even
 // though only `doc_source` itself and the tests name them, so a plain lib build
 // sees no use for the restricted re-export.
@@ -58,13 +59,19 @@ pub(super) use doc_source::{
 pub(super) use posting::MemberSplit;
 pub use posting::PostingIterator;
 pub(super) use posting::{
-    GroupedTermScorer, ModernPostingValidator, validate_modern_posting_doc_ids,
+    GroupedTermScorer, ModernPostingValidator, PostingSeed, validate_modern_posting_doc_ids,
+    validate_modern_query_posting_doc_ids,
 };
 
 use bounds::{ScoreContribution, score_contributions_in_query_order};
 use bulk_conjunction::MAX_WINDOW_GROUP_MEMBERS;
 pub use collector::SearchAfterConfig;
+#[cfg(test)]
+pub(super) use collector::SidecarOverflowReason;
 use collector::TopKCollector;
+pub(super) use collector::{
+    DeferredTieConfig, DeferredWandSummary, SPARSE_TIE_SIDECAR_MAX_ENTRIES, unboosted_floor,
+};
 
 const TERMINATED_DOC_ID: u64 = u64::MAX;
 
@@ -482,9 +489,18 @@ pub struct Wand<'a, S: Scorer, D: WandDocuments> {
     // k-th score (`atomic_store_max_f32`) and prunes against the running value
     // -- a lower bound on the global k-th, so it never drops a real top-k doc.
     shared_threshold: Option<Arc<AtomicU32>>,
+    initial_floor: Option<(f32, CompetitiveFloorMode)>,
     shared_norm_addends: Option<SharedNormAddends>,
     search_after: Option<SearchAfterConfig<'a>>,
+    deferred_tie: Option<DeferredTieConfig>,
+    deferred_summary: Option<DeferredWandSummary>,
     tiebreak_coordinates: &'a [arrow_array::UInt32Array],
+    min_doc_id: u64,
+    max_doc_id_exclusive: Option<u64>,
+    cursor_tie_kth_row_addr: Option<Arc<AtomicU64>>,
+    strict_prefix_of_cursor: bool,
+    partition_min_row_addr: Option<u64>,
+    local_cursor_tier_saturated: bool,
     memory: Option<&'a FtsSearchMemory>,
     candidate_memory: Option<&'a MemoryReservation>,
     scratch: Option<MemoryReservation>,
@@ -505,6 +521,23 @@ pub(in crate::scalar::inverted) fn atomic_store_max_f32(slot: &AtomicU32, val: f
     }
 }
 
+/// Exact upper bound on the transient heap allocations made inside `Wand::new`
+/// while consuming `num_postings` from an incoming `Vec<PostingIterator>`
+/// (before `Wand::with_memory_handoff` takes ownership and shrinks away the
+/// consumed `Vec` reservation).
+pub(in crate::scalar::inverted) fn wand_conversion_overlap_bytes(
+    operator: Operator,
+    num_postings: usize,
+) -> usize {
+    let boxed_iterators = num_postings.saturating_mul(size_of::<PostingIterator>());
+    let container_slots = match operator {
+        Operator::And => num_postings
+            .saturating_mul(size_of::<Box<PostingIterator>>().saturating_add(size_of::<f32>())),
+        Operator::Or => num_postings.saturating_mul(size_of::<HeadPosting>()),
+    };
+    boxed_iterators.saturating_add(container_slots)
+}
+
 // we were using row id as doc id in the past, which is u64,
 // but now we are using the index as doc id, which is u32.
 // so here WAND is a generic struct that can be used for both u32 and u64 doc ids.
@@ -515,8 +548,17 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         documents: &'a D,
         scorer: S,
     ) -> Self {
-        let mut head = BinaryHeap::new();
-        let mut lead = Vec::new();
+        let cap = postings.size_hint().0;
+        let mut head = if operator == Operator::Or {
+            BinaryHeap::with_capacity(cap)
+        } else {
+            BinaryHeap::new()
+        };
+        let mut lead = if operator == Operator::And {
+            Vec::with_capacity(cap)
+        } else {
+            Vec::new()
+        };
         let mut has_grouped_terms = false;
         for posting in postings {
             if posting.current_doc_id().is_none() {
@@ -563,12 +605,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                     && !posting.use_scorer_upper_bound
                     && posting.query_weight.is_finite()
                     && posting.query_weight >= 0.0
-                    && matches!(
-                        &posting.list,
-                        PostingList::Compressed(list)
-                            if list.block_size == MAX_POSTING_BLOCK_SIZE
-                                && list.impacts.is_some()
-                    )
+                    && match &posting.list {
+                        QueryPosting::Compressed(list) => {
+                            list.block_size == MAX_POSTING_BLOCK_SIZE && list.impacts.is_some()
+                        }
+                        QueryPosting::Singleton(singleton) => {
+                            singleton.block_size == MAX_POSTING_BLOCK_SIZE
+                                && singleton.impact_norm.is_some()
+                        }
+                        QueryPosting::Plain(_) => false,
+                    }
             })
             && scorer
                 .doc_norm(1)
@@ -631,29 +677,60 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             documents,
             scorer,
             shared_threshold: None,
+            initial_floor: None,
             shared_norm_addends: None,
             search_after: None,
+            deferred_tie: None,
+            deferred_summary: None,
             tiebreak_coordinates: &[],
+            min_doc_id: 0,
+            max_doc_id_exclusive: None,
+            cursor_tie_kth_row_addr: None,
+            strict_prefix_of_cursor: false,
+            partition_min_row_addr: None,
+            local_cursor_tier_saturated: false,
             memory: None,
             candidate_memory: None,
             scratch: None,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn with_memory(
-        mut self,
+        self,
         memory: Option<&'a FtsSearchMemory>,
         candidates: Option<&'a MemoryReservation>,
     ) -> Result<Self> {
+        self.with_memory_handoff(memory, candidates, None)
+    }
+
+    pub(super) fn with_memory_handoff(
+        mut self,
+        memory: Option<&'a FtsSearchMemory>,
+        candidates: Option<&'a MemoryReservation>,
+        handoff: Option<MemoryReservation>,
+    ) -> Result<Self> {
         if let Some(memory) = memory {
-            let scratch = memory.reservation();
-            reserve_bytes(
-                Some(&scratch),
-                self.head.capacity() * size_of::<HeadPosting>()
-                    + self.lead.capacity() * size_of::<Box<PostingIterator>>()
-                    + self.num_terms * size_of::<PostingIterator>()
-                    + self.and_clause_bounds.len() * size_of::<f32>(),
-            )?;
+            let actual_bytes = self.head.capacity() * size_of::<HeadPosting>()
+                + self.lead.capacity() * size_of::<Box<PostingIterator>>()
+                + self.num_terms * size_of::<PostingIterator>()
+                + self.and_clause_bounds.len() * size_of::<f32>();
+            let scratch = match handoff {
+                Some(reservation) => {
+                    let current = reservation.size();
+                    if actual_bytes > current {
+                        reserve_bytes(Some(&reservation), actual_bytes - current)?;
+                    } else if current > actual_bytes {
+                        reservation.shrink(current - actual_bytes);
+                    }
+                    reservation
+                }
+                None => {
+                    let scratch = memory.reservation();
+                    reserve_bytes(Some(&scratch), actual_bytes)?;
+                    scratch
+                }
+            };
             self.scratch = Some(scratch);
         }
         self.memory = memory;
@@ -783,6 +860,44 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self
     }
 
+    /// Configure deferred tie-preserving top-k collection with bounded sidecar
+    /// + local `Overflow-to-Exclusive` pruning, keeping sibling floors Inclusive.
+    pub(in crate::scalar::inverted) fn with_deferred_tie(
+        mut self,
+        config: DeferredTieConfig,
+    ) -> Self {
+        self.deferred_tie = Some(config);
+        self.floor_mode = CompetitiveFloorMode::Inclusive;
+        self.requested_floor_mode = CompetitiveFloorMode::Inclusive;
+        self
+    }
+
+    pub(in crate::scalar::inverted) fn take_deferred_summary(&mut self) -> DeferredWandSummary {
+        self.deferred_summary.take().unwrap_or_default()
+    }
+
+    fn new_collector(&self, limit: usize, initial_capacity: usize) -> TopKCollector<'a> {
+        TopKCollector::new_with_options(
+            limit,
+            initial_capacity,
+            self.search_after,
+            self.deferred_tie,
+            self.tiebreak_coordinates,
+            self.memory,
+            self.candidate_memory,
+        )
+    }
+
+    fn finish_collector(
+        &mut self,
+        candidates: TopKCollector<'a>,
+    ) -> Result<Vec<DocCandidate<D::Candidate>>> {
+        let (hits, summary) = candidates
+            .into_candidates_with_summary(|key| self.documents.candidate_from_key(key))?;
+        self.deferred_summary = summary;
+        Ok(hits)
+    }
+
     pub(crate) fn with_tiebreak_coordinates(
         mut self,
         coordinates: &'a [arrow_array::UInt32Array],
@@ -797,12 +912,130 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         self
     }
 
+    /// Seed an initial competitive floor `(floor, mode)` from previously
+    /// scanned monotonic runs in the same partition.
+    ///
+    /// Must be called after `with_search_after_monotonic` so `self.floor_mode`
+    /// starts at `mode`. Non-positive, subnormal, or non-finite floors are
+    /// ignored conservatively.
+    pub(crate) fn with_initial_floor(mut self, floor: f32, mode: CompetitiveFloorMode) -> Self {
+        if floor.is_finite() && floor > 0.0 && !floor.is_subnormal() {
+            self.initial_floor = Some((floor, mode));
+            self.threshold = floor;
+            self.floor_mode = mode;
+        }
+        self
+    }
+
     /// Share one norm addend table across a query's partitions. The caller
     /// must pass the same table only to searches whose scorers agree on
     /// [`Scorer::doc_norm`].
     pub(crate) fn with_shared_norm_addends(mut self, shared: SharedNormAddends) -> Self {
         self.shared_norm_addends = Some(shared);
         self
+    }
+
+    /// Restrict this search to local document IDs in `[min_doc_id, max_doc_id_exclusive)`.
+    ///
+    /// Callers setting `min_doc_id > 0` must have already sought all postings to
+    /// `min_doc_id` before constructing `Wand`. `max_doc_id_exclusive` is enforced
+    /// directly by every search kernel (`Wand::search`, `flat_search`,
+    /// `maxscore_search`, `and_bulk_search`, and `and_group_window_search`).
+    pub(crate) fn with_doc_id_range(
+        mut self,
+        min_doc_id: u64,
+        max_doc_id_exclusive: Option<u64>,
+    ) -> Self {
+        self.min_doc_id = min_doc_id;
+        self.max_doc_id_exclusive = max_doc_id_exclusive;
+        self
+    }
+
+    /// Attach cross-partition cursor-tie saturation pruning for monotonic
+    /// `_rowaddr`-domain search-after queries.
+    pub(crate) fn with_cursor_tie_pruning(
+        mut self,
+        shared_kth_row_addr: Arc<AtomicU64>,
+        strict_prefix_of_cursor: bool,
+        partition_min_row_addr: Option<u64>,
+    ) -> Self {
+        self.cursor_tie_kth_row_addr = Some(shared_kth_row_addr);
+        self.strict_prefix_of_cursor = strict_prefix_of_cursor;
+        self.partition_min_row_addr = partition_min_row_addr;
+        self
+    }
+
+    /// Whether this search filled its bounded top-k heap at the exact exclusive
+    /// cursor score tier under a strictly monotonic local `_rowaddr` order,
+    /// proving no later document in this partition (and no prefix document with
+    /// `_rowaddr <= cursor.row_addr`) can displace any collected candidate.
+    pub(crate) fn local_cursor_tier_saturated(&self) -> bool {
+        self.local_cursor_tier_saturated
+    }
+
+    /// Return `true` if a sibling partition has already saturated the bounded
+    /// top-k heap at the exact cursor score tier with `_rowaddr`s strictly
+    /// dominating every remaining document in this search.
+    #[inline]
+    pub(super) fn cursor_tie_prunes_remaining(&self) -> bool {
+        let Some(shared) = self.cursor_tie_kth_row_addr.as_ref() else {
+            return false;
+        };
+        let shared_kth = shared.load(Ordering::Acquire);
+        if shared_kth == u64::MAX {
+            return false;
+        }
+        self.strict_prefix_of_cursor
+            || self
+                .partition_min_row_addr
+                .is_some_and(|min_addr| min_addr > shared_kth)
+    }
+
+    /// Centralized post-insert threshold & cursor-tie saturation update shared
+    /// across all five search kernels.
+    ///
+    /// Returns `true` when the local search has provably saturated its bounded
+    /// top-k heap at the exact cursor score tier under a strictly monotonic
+    /// local rank-key order and should break out immediately.
+    #[inline]
+    fn on_candidate_inserted(&mut self, candidates: &TopKCollector<'_>, wand_factor: f32) -> bool {
+        if let Some(update) = candidates.threshold_update(self.requested_floor_mode) {
+            self.update_threshold_with_shared(
+                update.local_kth,
+                update.shared_kth,
+                update.local_mode,
+                wand_factor,
+            );
+        }
+        if self.requested_floor_mode == CompetitiveFloorMode::Exclusive
+            && let Some(kth_row_addr) = candidates.kth_cursor_tie_row_addr()
+        {
+            if let Some(shared) = self.cursor_tie_kth_row_addr.as_ref() {
+                shared.fetch_min(kth_row_addr, Ordering::AcqRel);
+            }
+            self.local_cursor_tier_saturated = true;
+            return true;
+        }
+        false
+    }
+
+    /// Whether a conjunction window upper bound is below the active floor.
+    ///
+    /// Ordinary queries preserve the historical `max_score < self.threshold`
+    /// check so wide-window and frequency-prune entry on exact equality stay
+    /// unchanged. Under `search_after` or `deferred_tie`, respect `self.floor_mode`
+    /// so monotonic/overflow exclusive pruning rejects equal-score windows once
+    /// `threshold` is set.
+    #[inline]
+    pub(super) fn and_window_upper_bound_rejected(&self, max_score: f32) -> bool {
+        if self.search_after.is_some() || self.deferred_tie.is_some() {
+            self.threshold > 0.0
+                && self
+                    .floor_mode
+                    .rejects_upper_bound(f64::from(max_score), self.threshold)
+        } else {
+            max_score < self.threshold
+        }
     }
 
     /// Per-search norm→BM25-denominator cache (Lucene's norm cache): the doc
@@ -835,11 +1068,35 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
     /// never gets the chance if the candidate is pruned before it is scored.
     /// So the floor goes inclusive for exactly as long as a sibling is holding
     /// it up, and reverts the moment the local cutoff overtakes it.
+    #[cfg(test)]
     fn update_threshold(&mut self, local_kth: f32, wand_factor: f32) {
+        self.update_threshold_with_shared(
+            local_kth,
+            local_kth,
+            self.requested_floor_mode,
+            wand_factor,
+        );
+    }
+
+    fn update_threshold_with_shared(
+        &mut self,
+        local_kth: f32,
+        shared_kth: f32,
+        local_mode: CompetitiveFloorMode,
+        wand_factor: f32,
+    ) {
         let mut t = local_kth * wand_factor;
-        self.floor_mode = self.requested_floor_mode;
+        self.floor_mode = local_mode;
+        if let Some((init_t, init_mode)) = self.initial_floor {
+            if init_t > t {
+                t = init_t;
+                self.floor_mode = init_mode;
+            } else if init_t == t && init_mode == CompetitiveFloorMode::Exclusive {
+                self.floor_mode = CompetitiveFloorMode::Exclusive;
+            }
+        }
         if let Some(shared) = self.shared_threshold.as_ref() {
-            atomic_store_max_f32(shared, local_kth);
+            atomic_store_max_f32(shared, shared_kth);
             let g = f32::from_bits(shared.load(Ordering::Relaxed)) * wand_factor;
             if g > t {
                 t = g;
@@ -883,13 +1140,24 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         let limit = params.limit.unwrap_or(usize::MAX);
-        if limit == 0 {
+        if limit == 0 || self.max_doc_id_exclusive == Some(0) || self.cursor_tie_prunes_remaining()
+        {
             return Ok(vec![]);
         }
 
         if params.phrase_slop.is_some() {
             self.invalidate_score_first_and_window();
             self.score_first_and_enabled = false;
+        }
+
+        if self.operator == Operator::Or
+            && let Some((num_docs_selected, documents)) = self
+                .documents
+                .sorted_flat_documents_in_range(self.min_doc_id, self.max_doc_id_exclusive)
+            && num_docs_selected.saturating_mul(100)
+                <= (*FLAT_SEARCH_PERCENT_THRESHOLD as usize).saturating_mul(self.documents.len())
+        {
+            return self.flat_search_sorted(params, documents, metrics);
         }
 
         if self.operator == Operator::Or
@@ -974,20 +1242,22 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
 
         self.prepare_disjunction()?;
-        let mut candidates = TopKCollector::new_with_search_after(
-            limit,
-            std::cmp::min(limit, BLOCK_SIZE * 10),
-            self.search_after,
-            self.tiebreak_coordinates,
-            self.memory,
-            self.candidate_memory,
-        );
+        let mut candidates = self.new_collector(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
         let mut num_comparisons = 0;
         loop {
             self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
             let Some((doc, and_score)) = self.next()? else {
                 break;
             };
+            if self
+                .max_doc_id_exclusive
+                .is_some_and(|max| doc.doc_id() >= max)
+            {
+                break;
+            }
             num_comparisons += 1;
 
             let posting_doc_id = doc.doc_id();
@@ -1064,9 +1334,9 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 posting_doc_id,
-            )? && let Some(kth) = candidates.kth_score_if_full()
+            )? && self.on_candidate_inserted(&candidates, params.wand_factor)
             {
-                self.update_threshold(kth, params.wand_factor);
+                break;
             }
             if self.operator == Operator::Or {
                 self.push_back_leads(doc.doc_id() + 1);
@@ -1074,7 +1344,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         }
         metrics.record_comparisons(num_comparisons);
 
-        candidates.into_candidates(|key| self.documents.candidate_from_key(key))
+        self.finish_collector(candidates)
     }
 
     fn flat_search(
@@ -1084,46 +1354,80 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         metrics: &dyn MetricsCollector,
     ) -> Result<Vec<DocCandidate<D::Candidate>>> {
         let limit = params.limit.unwrap_or(usize::MAX);
-        if limit == 0 {
+        if limit == 0 || self.max_doc_id_exclusive == Some(0) || self.cursor_tie_prunes_remaining()
+        {
             return Ok(vec![]);
         }
 
         // Posting iterators are forward-only, so selected DocIds are sorted
         // before driving the sparse executor.
-        self.prepare_disjunction()?;
+        let min_doc_id = self.min_doc_id;
+        let max_doc_id_exclusive = self.max_doc_id_exclusive;
+        let in_range = |doc_id: u64| {
+            doc_id >= min_doc_id && max_doc_id_exclusive.is_none_or(|max| doc_id < max)
+        };
         let selected_memory = self.memory.map(FtsSearchMemory::reservation);
         let documents = if selected_memory.is_some() {
             let mut selected = Vec::new();
             for document in documents {
+                if !in_range(document.0) {
+                    continue;
+                }
                 reserve_vec(&mut selected, 1, selected_memory.as_ref())?;
                 selected.push(document);
             }
             selected.sort_unstable();
             selected
         } else {
-            documents.sorted_unstable().collect::<Vec<_>>()
+            documents
+                .filter(|(doc_id, _)| in_range(*doc_id))
+                .sorted_unstable()
+                .collect::<Vec<_>>()
         };
+        self.flat_search_sorted(params, documents, metrics)
+    }
+
+    fn flat_search_sorted(
+        &mut self,
+        params: &FtsSearchParams,
+        documents: impl IntoIterator<Item = (u64, u64)>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<Vec<DocCandidate<D::Candidate>>> {
+        let limit = params.limit.unwrap_or(usize::MAX);
+        if limit == 0 || self.max_doc_id_exclusive == Some(0) || self.cursor_tie_prunes_remaining()
+        {
+            return Ok(vec![]);
+        }
+
+        self.prepare_disjunction()?;
         let is_compressed = self
             .head
             .peek()
-            .map(|posting| matches!(posting.posting.list, PostingList::Compressed(_)))
+            .map(|posting| {
+                matches!(
+                    posting.posting.list,
+                    QueryPosting::Compressed(_) | QueryPosting::Singleton(_)
+                )
+            })
             .or_else(|| {
-                self.lead
-                    .first()
-                    .map(|posting| matches!(posting.list, PostingList::Compressed(_)))
+                self.lead.first().map(|posting| {
+                    matches!(
+                        posting.list,
+                        QueryPosting::Compressed(_) | QueryPosting::Singleton(_)
+                    )
+                })
             })
             .unwrap_or(false);
 
         let mut num_comparisons = 0;
-        let mut candidates = TopKCollector::new_with_search_after(
-            limit,
-            0,
-            self.search_after,
-            self.tiebreak_coordinates,
-            self.memory,
-            self.candidate_memory,
-        );
+        let mut candidates = self.new_collector(limit, 0);
         for (doc_id, document_key) in documents {
+            if self.search_after.is_some() || self.deferred_tie.is_some() {
+                self.raise_to_shared_floor(params.wand_factor);
+                if self.cursor_tie_prunes_remaining() {
+                    break;
+                }
+            }
             num_comparisons += 1;
             self.move_head_before_target_to_tail(doc_id);
             self.move_head_doc_to_lead(doc_id);
@@ -1180,16 +1484,16 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                 ScoredDoc::new(document_key, score),
                 doc_length,
                 doc_id,
-            )? && let Some(kth) = candidates.kth_score_if_full()
+            )? && self.on_candidate_inserted(&candidates, params.wand_factor)
             {
-                self.update_threshold(kth, params.wand_factor);
+                break;
             }
 
             self.advance_lead_to_head(doc_id + 1);
         }
         metrics.record_comparisons(num_comparisons);
 
-        candidates.into_candidates(|key| self.documents.candidate_from_key(key))
+        self.finish_collector(candidates)
     }
 
     /// Exclusive top-k floor: a finite complete score at or below `threshold`

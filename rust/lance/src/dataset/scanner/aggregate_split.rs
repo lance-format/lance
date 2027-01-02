@@ -214,7 +214,7 @@ impl Scanner {
     ) -> Result<AggregateSplitPlan> {
         policy.validate(options)?;
         let aggregate = self.split_aggregate()?;
-        self.validate_options()?;
+        self.validate_options().await?;
         let projection = self.source_projection()?;
         let partial = self.aggregate_exec(
             Arc::new(EmptyExec::new(Arc::new(projection.to_arrow_schema()))),

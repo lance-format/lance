@@ -8,8 +8,12 @@ use std::fmt::Display;
 use crate::Error;
 use crate::blocking_scanner::get_ordered_index_mode;
 use crate::error::Result;
+use crate::traits::{JNI_COLLECTIONS, NUMERIC_BATCH_SIZE, NumericElement};
 use crate::utils::{get_query, get_vector_index_params};
-use jni::objects::{JByteArray, JByteBuffer, JFloatArray, JObjectArray, JString, JValue};
+use jni::objects::{
+    JByteArray, JByteBuffer, JFloatArray, JObjectArray, JPrimitiveArray, JString, JValue,
+};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jlong, jobjectArray};
 use jni::{JNIEnv, objects::JObject};
 use lance_index::scalar::inverted::query::{Occur, Operator};
@@ -193,29 +197,106 @@ where
     })
 }
 
+/// Preserve strict boxed types except where the old JNI loop called Number methods.
+pub(crate) enum NumericList {
+    Exact,
+    Number,
+}
+
+impl NumericList {
+    fn read<'local, T: NumericElement>(
+        self,
+        env: &mut JNIEnv<'local>,
+        list: &JObject,
+        new_array: impl FnOnce(&JNIEnv<'local>, i32) -> jni::errors::Result<JPrimitiveArray<'local, T>>,
+        copy: impl Fn(&JNIEnv<'local>, &JPrimitiveArray<'local, T>, &mut [T]) -> jni::errors::Result<()>,
+    ) -> Result<Vec<T>> {
+        if list.is_null() {
+            return Err(jni::errors::Error::NullPtr("get_list obj argument").into());
+        }
+        let class = env.auto_local(env.get_object_class(list)?);
+        let size = env.get_method_id(&class, "size", "()I")?;
+        let iterator = env.get_method_id(&class, "iterator", "()Ljava/util/Iterator;")?;
+        // SAFETY: both no-argument methods were resolved on this list's live class.
+        let (size, iter) = unsafe {
+            let size = env
+                .call_method_unchecked(list, size, ReturnType::Primitive(Primitive::Int), &[])?
+                .i()?;
+            let iter = env
+                .call_method_unchecked(list, iterator, ReturnType::Object, &[])?
+                .l()?;
+            (size, iter)
+        };
+        let len =
+            usize::try_from(size).map_err(|_| Error::input_error("Negative list size".into()))?;
+        let iter = env.auto_local(iter);
+        let array = new_array(env, len.min(NUMERIC_BATCH_SIZE) as i32)?;
+        let array = env.auto_local(array);
+        let bridge = env.find_class(JNI_COLLECTIONS)?;
+        let bridge = env.auto_local(bridge);
+        let (method, signature) = T::UNBOX;
+        let unbox = env.get_static_method_id(&bridge, method, signature)?;
+        let mut buffer = vec![T::default(); len.min(NUMERIC_BATCH_SIZE)];
+        let mut result = Vec::new();
+        if len > NUMERIC_BATCH_SIZE {
+            result.try_reserve_exact(len).map_err(|e| {
+                Error::runtime_error(format!("Cannot allocate {len} numeric elements: {e}"))
+            })?;
+        }
+        // An empty list also needs the iterator length check.
+        loop {
+            let remaining = len - result.len();
+            // SAFETY: NumericElement pairs the array with its exact unbox
+            // signature (Iterator, primitive array, int, boolean) -> boolean.
+            let valid = unsafe {
+                env.call_static_method_unchecked(
+                    &bridge,
+                    unbox,
+                    ReturnType::Primitive(Primitive::Boolean),
+                    &[
+                        JValue::Object(&iter).as_jni(),
+                        JValue::Object(&array).as_jni(),
+                        JValue::Int(remaining as i32).as_jni(),
+                        JValue::Bool(matches!(self, Self::Number).into()).as_jni(),
+                    ],
+                )?
+                .z()?
+            };
+            if !valid {
+                return Err(jni::errors::Error::NullPtr("call_method obj argument").into());
+            }
+            let count = remaining.min(NUMERIC_BATCH_SIZE);
+            copy(env, &array, &mut buffer[..count])?;
+            if len <= NUMERIC_BATCH_SIZE {
+                return Ok(buffer);
+            }
+            result.extend_from_slice(&buffer[..count]);
+            if result.len() == len {
+                return Ok(result);
+            }
+        }
+    }
+
+    pub(crate) fn integers(self, env: &mut JNIEnv, obj: &JObject) -> Result<Vec<i32>> {
+        self.read(env, obj, JNIEnv::new_int_array, |env, array, dst| {
+            env.get_int_array_region(array, 0, dst)
+        })
+    }
+
+    pub(crate) fn longs(self, env: &mut JNIEnv, obj: &JObject) -> Result<Vec<i64>> {
+        self.read(env, obj, JNIEnv::new_long_array, |env, array, dst| {
+            env.get_long_array_region(array, 0, dst)
+        })
+    }
+}
+
 impl JNIEnvExt for JNIEnv<'_> {
     fn get_integers(&mut self, obj: &JObject) -> Result<Vec<i32>> {
-        let list = self.get_list(obj)?;
-        let mut iter = list.iter(self)?;
-        let mut results = Vec::with_capacity(list.size(self)? as usize);
-        while let Some(elem) = iter.next(self)? {
-            let int_obj = self.call_method(elem, "intValue", "()I", &[])?;
-            let int_value = int_obj.i()?;
-            results.push(int_value);
-        }
-        Ok(results)
+        NumericList::Exact.integers(self, obj)
     }
 
     fn get_longs(&mut self, obj: &JObject) -> Result<Vec<i64>> {
-        let list = self.get_list(obj)?;
-        let mut iter = list.iter(self)?;
-        let mut results = Vec::with_capacity(list.size(self)? as usize);
-        while let Some(elem) = iter.next(self)? {
-            let long_obj = self.call_method(elem, "longValue", "()J", &[])?;
-            let long_value = long_obj.j()?;
-            results.push(long_value);
-        }
-        Ok(results)
+        NumericList::Exact.longs(self, obj)
     }
 
     fn get_strings(&mut self, obj: &JObject) -> Result<Vec<String>> {

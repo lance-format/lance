@@ -792,7 +792,7 @@ pub(super) fn col_32bit_offset_row_bytes(array: &dyn Array, row: usize) -> u64 {
     }
 }
 
-pub(super) fn array_range_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
+pub(in crate::dataset) fn array_range_bytes(array: &dyn Array, start: usize, len: usize) -> usize {
     if len == 0 || start >= array.len() {
         return 0;
     }

@@ -10,6 +10,7 @@ on:
       - release/**
     paths:
       - ".github/workflows/rust-benchmark.yml"
+      - "rust/lance-index/benches/fts_prewarm_cache_size.rs"
 
 permissions:
   # deployments permission to deploy GitHub pages website
@@ -68,3 +69,42 @@ jobs:
           # Push and deploy GitHub pages branch automatically
           auto-push: true
           gh-repository: "github.com/lancedb/lance-benchmark-results"
+
+  # 10M-scale no-position rare-token FTS prewarm cache-size regression check.
+  # Runs independently from the Criterion `Benchmark` job so cache-byte and
+  # ratio reports never interfere with `github-action-benchmark`'s bencher parser.
+  # See `benchmarks/fts-prewarm-cache/README.md` for baseline and threshold rules.
+  FTSPrewarmCacheSize:
+    defaults:
+      run:
+        shell: bash
+    runs-on: warp-ubuntu-latest-arm64-8x
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Install protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # protoc
+        with:
+          tool: protoc
+      - name: Checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2
+      - name: Run 10M FTS prewarm cache-size check
+        working-directory: ./rust/lance-index
+        run: |
+          cargo bench --bench fts_prewarm_cache_size -- \
+            --tokens 10000000 \
+            --partitions 10 \
+            --format v3 \
+            --check \
+            --json ../../fts-prewarm-cache-size-10m.json \
+            --markdown-summary "$GITHUB_STEP_SUMMARY"
+      - name: Upload 10M FTS prewarm cache-size report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fts-prewarm-cache-size-10m
+          path: fts-prewarm-cache-size-10m.json
+          if-no-files-found: warn

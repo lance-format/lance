@@ -393,7 +393,7 @@ fn encode_capacity(cap: Option<usize>) -> u64 {
 
 #[derive(Debug, Clone)]
 pub(super) struct LazyBloomFilterData {
-    store: Arc<dyn IndexStore>,
+    store: Option<Arc<dyn IndexStore>>,
     weak_cache: WeakLanceCache,
     scope: BloomCacheScope,
     store_guard: StoreGuard,
@@ -407,7 +407,9 @@ pub(super) struct LazyBloomFilterData {
 
 impl DeepSizeOf for LazyBloomFilterData {
     fn deep_size_of_children(&self, context: &mut lance_core::deepsize::Context) -> usize {
-        self.store.deep_size_of_children(context)
+        self.store
+            .as_ref()
+            .map_or(0, |store| store.deep_size_of_children(context))
             + match &self.scope {
                 BloomCacheScope::LanceStore { index_dir, .. } => index_dir.capacity(),
                 BloomCacheScope::CustomInstance(_) => 0,
@@ -429,7 +431,7 @@ impl LazyBloomFilterData {
         let (scope, store_guard) = BloomCacheScope::from_store(store.as_ref());
         let admission = Arc::new(AdmissionState::new(index_cache));
         Self {
-            store,
+            store: Some(store),
             weak_cache: WeakLanceCache::from(index_cache),
             scope,
             store_guard,
@@ -442,12 +444,37 @@ impl LazyBloomFilterData {
         }
     }
 
+    fn store(&self) -> Result<&Arc<dyn IndexStore>> {
+        self.store.as_ref().ok_or_else(|| {
+            Error::internal("detached BloomFilter cache snapshot must be rebound before reading")
+        })
+    }
+
     pub(super) fn num_zones(&self) -> usize {
         self.num_zones
     }
 
     pub(super) fn io_parallelism(&self) -> usize {
-        self.store.io_parallelism()
+        self.store
+            .as_ref()
+            .map_or(1, |store| store.io_parallelism())
+    }
+
+    /// Drop the request store before storing a snapshot in the index cache so
+    /// cached entries never retain a request scheduler or caller metadata cache.
+    pub(super) fn detach_store(&self) -> Self {
+        Self {
+            store: None,
+            weak_cache: self.weak_cache.clone(),
+            scope: self.scope.clone(),
+            store_guard: self.store_guard.clone(),
+            admission: self.admission.clone(),
+            null_bitmap_buf_idx: self.null_bitmap_buf_idx,
+            num_zones: self.num_zones,
+            expected_filter_bytes: self.expected_filter_bytes,
+            read_batch_size: self.read_batch_size,
+            max_array_length: self.max_array_length,
+        }
     }
 
     /// Read through `store` from now on. The scope and guard stay those of the
@@ -462,7 +489,7 @@ impl LazyBloomFilterData {
             None => (self.weak_cache.clone(), self.admission.clone()),
         };
         Self {
-            store,
+            store: Some(store),
             weak_cache,
             scope: self.scope.clone(),
             store_guard: self.store_guard.clone(),
@@ -487,7 +514,10 @@ impl LazyBloomFilterData {
 
     #[cfg(test)]
     pub(super) fn store_for_test(&self) -> Arc<dyn IndexStore> {
-        self.store.clone()
+        self.store
+            .as_ref()
+            .expect("detached BloomFilter cache snapshot has no bound store")
+            .clone()
     }
 
     #[cfg(test)]
@@ -574,7 +604,7 @@ impl LazyBloomFilterData {
             return Ok(Some(Arc::clone(&hit.rows)));
         }
 
-        let store = self.store.clone();
+        let store = self.store()?.clone();
         let guard = self.store_guard.clone();
         let loader = || async move {
             let file = store.open_index_file(BLOOMFILTER_FILENAME).await?;
@@ -616,7 +646,7 @@ impl LazyBloomFilterData {
     }
 
     async fn load_null_bitmap_uncached(&self, buffer_index: u32) -> Result<CachedBloomNullBitmap> {
-        let file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let file = self.store()?.open_index_file(BLOOMFILTER_FILENAME).await?;
         let bytes = file.read_global_buffer(buffer_index).await?;
         let rows = Arc::new(RowAddrTreeMap::deserialize_from(bytes.as_ref())?);
         Ok(CachedBloomNullBitmap {
@@ -653,7 +683,7 @@ impl LazyBloomFilterData {
             return Ok(Arc::new(self.read_zone_meta_uncached().await?));
         }
 
-        let store = self.store.clone();
+        let store = self.store()?.clone();
         let guard = self.store_guard.clone();
         let entry = self
             .weak_cache
@@ -672,7 +702,7 @@ impl LazyBloomFilterData {
     }
 
     async fn read_zone_meta_uncached(&self) -> Result<CachedBloomZoneMeta> {
-        read_zone_meta_from_store(self.store.as_ref(), self.store_guard.clone()).await
+        read_zone_meta_from_store(self.store()?.as_ref(), self.store_guard.clone()).await
     }
 
     // -----------------------------------------------------------------------
@@ -700,7 +730,7 @@ impl LazyBloomFilterData {
             return Ok(None);
         }
 
-        let store = self.store.clone();
+        let store = self.store()?.clone();
         let guard = self.store_guard.clone();
         let weak_cache = self.weak_cache.clone();
         let admission = self.admission.clone();
@@ -733,7 +763,7 @@ impl LazyBloomFilterData {
             Ok(_) => {
                 // Defensive overwrite if guard mismatched.
                 let fresh = match stream_and_transpose_slab(
-                    self.store.as_ref(),
+                    self.store()?.as_ref(),
                     self.store_guard.clone(),
                     &self.weak_cache,
                     &self.admission,
@@ -897,7 +927,7 @@ impl LazyBloomFilterData {
         query: &BloomFilterQuery,
         metrics: &dyn MetricsCollector,
     ) -> Result<SearchResult> {
-        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let index_file = self.store()?.open_index_file(BLOOMFILTER_FILENAME).await?;
         let total_rows = index_file.num_rows();
         let stream_rows = self.stream_batch_rows();
         let mut probe = BloomFilterProbe::new(query);
@@ -937,7 +967,7 @@ impl LazyBloomFilterData {
         query: &BloomFilterQuery,
         metrics: &dyn MetricsCollector,
     ) -> Result<RoaringBitmap> {
-        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let index_file = self.store()?.open_index_file(BLOOMFILTER_FILENAME).await?;
         let total_rows = index_file.num_rows();
         let stream_rows = self.stream_batch_rows();
         let mut probe = BloomFilterProbe::new(query);
@@ -986,7 +1016,7 @@ impl LazyBloomFilterData {
         writer: &mut super::BloomFilterBatchWriter,
         target_batch_bytes: usize,
     ) -> Result<()> {
-        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let index_file = self.store()?.open_index_file(BLOOMFILTER_FILENAME).await?;
         let total_rows = index_file.num_rows();
         let stream_rows = self.stream_batch_rows();
         for start in (0..total_rows).step_by(self.read_batch_size) {
@@ -1009,7 +1039,7 @@ impl LazyBloomFilterData {
     }
 
     pub(super) async fn has_no_values(&self) -> Result<bool> {
-        let file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let file = self.store()?.open_index_file(BLOOMFILTER_FILENAME).await?;
         for start in (0..self.num_zones).step_by(self.read_batch_size) {
             let end = (start + self.read_batch_size).min(self.num_zones);
             let mut batches = file
@@ -1040,7 +1070,7 @@ impl LazyBloomFilterData {
             return Ok((zones, null_rows));
         }
 
-        let index_file = self.store.open_index_file(BLOOMFILTER_FILENAME).await?;
+        let index_file = self.store()?.open_index_file(BLOOMFILTER_FILENAME).await?;
         let total_rows = index_file.num_rows();
         let stream_rows = self.stream_batch_rows();
         let mut zones = Vec::with_capacity(total_rows);

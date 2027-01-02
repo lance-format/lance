@@ -17,8 +17,8 @@ use quote::{format_ident, quote};
 use syn::visit::Visit;
 use syn::visit_mut::VisitMut;
 use syn::{
-    FnArg, ImplItem, ImplItemFn, Item, ItemImpl, Lifetime, Pat, ReturnType, Type, TypeImplTrait,
-    TypeReference, parse_quote,
+    Attribute, FnArg, ImplItem, ImplItemFn, Item, ItemImpl, Lifetime, Meta, Pat, ReturnType, Type,
+    TypeImplTrait, TypeReference, parse_quote,
 };
 
 const LIFETIME: &str = "'__shim";
@@ -155,6 +155,47 @@ fn names_associated_item(tokens: TokenStream2) -> bool {
     false
 }
 
+/// True for `#[instrument]` from `tracing`, also when written `#[tracing::instrument]`.
+fn is_instrument(attr: &Attribute) -> bool {
+    attr.path()
+        .segments
+        .last()
+        .is_some_and(|segment| segment.ident == "instrument")
+}
+
+/// True if `#[instrument]` arguments set the span's name: `name = ...` or a bare literal.
+fn names_span(args: TokenStream2) -> bool {
+    let mut starts_argument = true;
+    for token in args {
+        let is_name = match &token {
+            proc_macro2::TokenTree::Ident(ident) => ident == "name",
+            proc_macro2::TokenTree::Literal(_) => true,
+            _ => false,
+        };
+        if starts_argument && is_name {
+            return true;
+        }
+        starts_argument =
+            matches!(&token, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == ',');
+    }
+    false
+}
+
+/// Pins the span name of an `#[instrument]` to `method`, since the attribute moves to the
+/// helper and would otherwise name the span after that.
+fn name_span(attr: &Attribute, method: &syn::Ident) -> Attribute {
+    let path = attr.path();
+    let name = method.to_string();
+    match &attr.meta {
+        Meta::Path(_) => parse_quote!(#[#path(name = #name)]),
+        Meta::List(list) if !names_span(list.tokens.clone()) => {
+            let args = &list.tokens;
+            parse_quote!(#[#path(name = #name, #args)])
+        }
+        _ => attr.clone(),
+    }
+}
+
 fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shimmed> {
     let sig = &method.sig;
     if names_associated_item(quote!(#method)) {
@@ -166,6 +207,7 @@ fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shim
     {
         return None;
     }
+    let instrumented = method.attrs.iter().any(is_instrument);
     let mut inputs = sig.inputs.iter();
     let receiver = match inputs.next()? {
         FnArg::Receiver(receiver)
@@ -195,6 +237,8 @@ fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shim
             Pat::Ident(pattern) if pattern.by_ref.is_none() && pattern.subpat.is_none() => {
                 (pattern.ident.clone(), pattern.mutability)
             }
+            // `#[instrument]` records named arguments, so a made-up name would be a new field.
+            Pat::Wild(_) if instrumented => return None,
             Pat::Wild(_) => (format_ident!("__arg{}", names.len()), None),
             _ => return None,
         };
@@ -231,12 +275,15 @@ fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shim
     // The outer method must be async_trait's own signature expansion, or a call
     // allocates twice. That needs an output that borrows nothing, since the helper gives
     // all its references one lifetime, and no attribute that wraps an `async fn`.
+    // `#[instrument]` is fine: it moves to the helper, whose `Box::pin(async move { .. })`
+    // body it recognizes and instruments in place.
     let mut output_borrows = Borrows::default();
     output_borrows.visit_type(&output);
     let plain = method.attrs.iter().all(|attr| {
-        ["doc", "allow", "expect", "warn", "deny", "forbid", "cfg"]
-            .iter()
-            .any(|name| attr.path().is_ident(name))
+        is_instrument(attr)
+            || ["doc", "allow", "expect", "warn", "deny", "forbid", "cfg"]
+                .iter()
+                .any(|name| attr.path().is_ident(name))
     });
     if output_borrows.0 || !plain {
         return None;
@@ -265,6 +312,11 @@ fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shim
         .iter()
         .filter(|attr| attr.path().is_ident("cfg"))
         .collect();
+    let spans = method
+        .attrs
+        .iter()
+        .filter(|attr| is_instrument(attr))
+        .map(|attr| name_span(attr, &sig.ident));
     let body = &method.block;
     let future = quote! {
         ::core::pin::Pin<::std::boxed::Box<
@@ -279,6 +331,7 @@ fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shim
     };
     let definition = quote! {
         #(#carried)*
+        #(#spans)*
         #[allow(
             clippy::too_many_arguments,
             clippy::type_complexity,
@@ -308,11 +361,12 @@ fn shim(method: &ImplItemFn, ty_generics: &syn::TypeGenerics<'_>) -> Option<Shim
     };
 
     let mut forwarder = method.clone();
+    forwarder.attrs.retain(|attr| !is_instrument(attr));
     // The body, where the lint fires, moved to the helper; an `expect` left here would be
     // unfulfilled.
     for attr in &mut forwarder.attrs {
         if attr.path().is_ident("expect")
-            && let syn::Meta::List(list) = &mut attr.meta
+            && let Meta::List(list) = &mut attr.meta
         {
             list.path = parse_quote!(allow);
         }

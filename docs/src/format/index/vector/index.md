@@ -59,6 +59,188 @@ address (`fragment_id << 32 | offset`) of each vector in `_rowaddr` instead of t
 dataset's logical row id in `_rowid`. A segment persisted below version 4 stores
 row ids throughout, and merging never combines segments of differing domain.
 
+## IVF Coarse Quantizer Fingerprint
+
+### Overview
+
+In an IVF index, the coarse quantizer selects partitions to search based
+on the distance from the query vector to each partition centroid. Segments
+can share this **partition selection** step if they use the same distance
+metric and each partition ID maps to the same centroid.
+
+An optional fingerprint in the manifest lets the reader group segments
+before opening any index files. For example, suppose an index has four
+segments with valid fingerprints.
+
+| Segment | Fingerprint | Coarse quantizer |
+| --- | --- | --- |
+| A | `f1` | M1 |
+| B | `f1` | M1 |
+| C | `f2` | M2 |
+| D | `f1` | M1 |
+
+For each query, the reader can run partition selection once for M1 and
+once for M2. A, B, and D share the partition IDs and query-to-centroid
+distances computed for M1. C uses the results for M2. The reader searches
+each segment's own partitions.
+
+### Metadata
+
+Field 10 of `VectorIndexDetails` in the manifest pairs the fingerprint
+with the UUID of the physical segment.
+
+```protobuf
+message VectorIndexDetails {
+  // ...
+  CoarseRoutingIdentity coarse_routing_identity = 10;
+}
+
+message CoarseRoutingIdentity {
+  bytes segment_uuid = 1;
+  bytes fingerprint = 2;
+}
+```
+
+| Field | Type | Size | Meaning |
+| --- | --- | --- | --- |
+| `segment_uuid` | `bytes` | 16 bytes | Raw UUID of the physical segment at write time |
+| `fingerprint` | `bytes` | 32 bytes | Raw BLAKE3 digest of the coarse quantizer |
+
+`segment_uuid` stores a copy of `IndexMetadata.uuid.uuid`. An older
+writer may copy `index_details` unchanged when it rebalances partitions.
+The copied UUID then differs from the new segment's UUID, so the reader
+can discard the stale fingerprint. The UUID itself is excluded from the
+hash.
+
+The optional field adds 54 bytes per segment to the serialized
+`VectorIndexDetails` when present and zero bytes when omitted. This
+excludes any growth in the length prefixes of enclosing messages.
+
+### Fingerprint Encoding
+
+The v1 fingerprint is the raw 32-byte output of unkeyed BLAKE3. Hash the
+concatenation of the following inputs in order, with no padding, extra
+length prefixes, or trailing terminator.
+
+| Order | Input | Encoding | Size |
+| --- | --- | --- | --- |
+| 1 | Hash domain | ASCII `lance.coarse_quantizer.v1` | 25 bytes |
+| 2 | Distance metric | `uint8` | 1 byte |
+| 3 | Number of centroids | Little-endian `uint64` | 8 bytes |
+| 4 | Centroid dimension | Little-endian `uint64` | 8 bytes |
+| 5 | Centroid scalar type | `uint8` | 1 byte |
+| 6 | Centroid data | Raw scalar values in partition ID order | Variable |
+
+#### Distance Metric
+
+| Metric | Tag |
+| --- | --- |
+| L2 | 1 |
+| Cosine | 2 |
+| Dot product | 3 |
+| Hamming | 4 |
+
+These tags are independent of the protobuf enum values. Use the metric
+declared by the index. Cosine retains tag 2 even when the implementation
+computes L2 distances on normalized vectors.
+
+#### Centroid Scalar Type
+
+| Scalar type | Tag | Representation |
+| --- | --- | --- |
+| Float16 | 1 | IEEE-754 binary16 |
+| Float32 | 2 | IEEE-754 binary32 |
+| Float64 | 3 | IEEE-754 binary64 |
+| UInt8 | 4 | Unsigned byte |
+| Int8 | 5 | Two's complement byte |
+
+#### Centroid Data
+
+Write the centroids in ascending partition ID order. Within each centroid,
+keep the coordinates in their stored order. An IVF segment with `N` partitions
+and dimension `D` contributes exactly `N × D` scalar values.
+
+```text
+Centroid 0       x[0], x[1], ..., x[D-1]
+Centroid 1       x[0], x[1], ..., x[D-1]
+...
+Centroid N-1     x[0], x[1], ..., x[D-1]
+```
+
+All multibyte scalars use little-endian byte order. Preserve the raw bits
+of floating-point values, including the sign of zero and distinct NaN
+payloads. Do not round, cast, reorder, or normalize values when hashing.
+
+The hash excludes Arrow metadata and storage layout, partition contents
+and vector counts, training loss and parameters, and the state and
+codebooks of quantizers such as PQ, SQ, and RQ.
+
+### Writer Requirements
+
+Writers must assign a new physical segment UUID whenever they rewrite
+the state used for partition selection. The UUID check cannot detect an
+in-place change under the same UUID.
+
+Writers may omit `coarse_routing_identity` for any operation. If present,
+`segment_uuid` must match the output segment's UUID and `fingerprint`
+must describe the final coarse quantizer stored in that segment. If the
+state used for partition selection changes, writers must recompute the
+fingerprint or omit the field. They may reuse a valid input fingerprint
+if they verify that this state is unchanged.
+
+| Operation | Fingerprint when present |
+| --- | --- |
+| Create | Compute it from the final trained coarse quantizer. |
+| Append | Reuse a valid fingerprint if the new segment uses the same coarse quantizer. |
+| Remap row addresses | Keep the valid fingerprint and bind it to the new segment UUID. |
+| Merge segments | Reuse a common valid fingerprint if the output coarse quantizer is unchanged. |
+| Retrain | Compute it from the newly trained coarse quantizer. |
+| Rebalance partitions | Recompute it using the final centroids in their new partition ID order. |
+
+Writers must omit the v1 identity if they cannot establish a valid
+fingerprint for the output segment. This includes the following cases.
+
+- Centroids are missing.
+- A centroid row or an individual coordinate is null.
+- The centroid scalar type has no tag in the v1 encoding.
+- Partition selection depends on additional state outside the encoding,
+  such as a query pre-transform or a coarse search graph.
+
+### Reader Requirements
+
+Before using a fingerprint, readers must validate each segment independently.
+
+1. Decode `VectorIndexDetails` and check that `coarse_routing_identity` is present.
+2. Verify that `segment_uuid` is exactly 16 bytes and matches the segment's
+   UUID in the manifest.
+3. Verify that `fingerprint` is exactly 32 bytes.
+
+For a given query, only segments that pass all three checks and have
+identical fingerprints may share the selected partition IDs and
+query-to-centroid distances. If any check fails, the reader must select
+partitions independently for that segment.
+
+In the [four-segment example](#overview), if D's stored UUID no longer
+matches its manifest UUID, the reader must select partitions separately
+for D even though its fingerprint is still `f1`. A and B can still share
+partition selection.
+
+Readers must search each segment's own partitions. Matching fingerprints
+do not establish index integrity, quantization codebook compatibility,
+or eligibility for a physical merge.
+
+### Compatibility
+
+Older readers can ignore field 10. Existing indices need no rewrite or
+rebuild. A v1 reader ignores unknown fields and selects partitions
+independently for each segment that lacks field 10.
+
+Field 10 is reserved for v1 and must never be repurposed. The digest
+contains neither a version byte nor a readable domain identifier, so a
+reader cannot detect a change in the hash domain from the digest alone.
+Future schemes must use a separate optional field and a distinct hash
+domain. Writers that also populate field 10 must meet all v1 requirements.
+
 ## PCA Pre-transform
 
 !!! warning "Experimental"

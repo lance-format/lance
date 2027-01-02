@@ -62,7 +62,7 @@ use crate::ffi::JNIEnvExt;
 use crate::traits::{
     FromJString, IntoJava, export_vec, import_vec, import_vec_from_method, import_vec_to_rust,
 };
-use crate::utils::to_rust_map;
+use crate::utils::{to_java_int_list, to_rust_map};
 use crate::{RT, block_on};
 
 const NATIVE_SHARD_WRITER: &str = "nativeShardWriterHandle";
@@ -1599,7 +1599,7 @@ fn sharding_spec_to_java<'a>(env: &mut JNIEnv<'a>, spec: &ShardingSpec) -> Resul
 
 fn sharding_field_to_java<'a>(env: &mut JNIEnv<'a>, field: &ShardingField) -> Result<JObject<'a>> {
     let field_id: JObject = env.new_string(&field.field_id)?.into();
-    let source_ids = int_list_to_java(env, &field.source_ids)?;
+    let source_ids = to_java_int_list(env, field.source_ids.iter().copied().map(Ok))?;
     let transform: JObject = match &field.transform {
         Some(t) => env.new_string(t)?.into(),
         None => JObject::null(),
@@ -1698,18 +1698,4 @@ fn string_from_method(env: &mut JNIEnv, obj: &JObject, method: &str) -> Result<S
         .l()?;
     let value = JString::from(value);
     Ok(env.get_string(&value)?.into())
-}
-
-fn int_list_to_java<'a>(env: &mut JNIEnv<'a>, ints: &[i32]) -> Result<JObject<'a>> {
-    let list = env.new_object("java/util/ArrayList", "()V", &[])?;
-    for &value in ints {
-        let integer = env.new_object("java/lang/Integer", "(I)V", &[JValueGen::Int(value)])?;
-        env.call_method(
-            &list,
-            "add",
-            "(Ljava/lang/Object;)Z",
-            &[JValueGen::Object(&integer)],
-        )?;
-    }
-    Ok(list)
 }

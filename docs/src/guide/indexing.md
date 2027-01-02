@@ -127,7 +127,7 @@ for index in dataset.describe_indices():
         print(f"{index.name} does not store row addresses")
 ```
 
-Even if every segment passes, JSON, FM and MinHash LSH indices still block deferred compaction on these datasets. See [FRI support for tables with stable row IDs](performance.md#tables-with-stable-row-ids).
+Even if every segment passes, custom or legacy index plugins without fragment reuse index support (or JSON indices over unsupported target indices) still block deferred compaction on these datasets. See [FRI support for tables with stable row IDs](performance.md#tables-with-stable-row-ids).
 
 To verify that a query uses a scalar index, inspect the execution plan. Scalar-index acceleration appears as `ScalarIndexQuery` or `MaterializeIndex`:
 
@@ -147,6 +147,30 @@ dataset.optimize.optimize_indices(index_names=["text_idx", "vector_idx"])
 ```
 
 Omit `index_names` to optimize all indexes.
+
+To see which fragments still need indexing, check `coverage.uncovered_fragment_ids` before and after optimization. This example creates one fragment and then appends a second.
+
+```python
+import lance
+import pyarrow as pa
+
+ds = lance.write_dataset(pa.table({"id": [1, 2]}), "memory://index-coverage")
+ds.create_scalar_index("id", "BTREE", name="id_idx")
+ds.insert(pa.table({"id": [3, 4]}))
+
+coverage = ds.index_scan_statistics("id_idx").coverage
+assert coverage is not None
+assert list(coverage.uncovered_fragment_ids) == [1]
+
+ds.optimize.optimize_indices(index_names=["id_idx"])
+coverage = ds.index_scan_statistics("id_idx").coverage
+assert coverage is not None
+assert list(coverage.uncovered_fragment_ids) == []
+```
+
+If `coverage` is `None`, coverage is unknown. Try `include_segment_stats=True` to resolve cases such as fragment reuse after compaction. This can read index files. An empty `uncovered_fragment_ids` means every fragment is covered, but does not verify individual row membership.
+
+Avoid inferring coverage from `describe_indices()` alone. Its segment `fragment_ids` bitmap is empty when the bitmap is missing.
 
 By default, a scalar or full-text index writes its newest segment again to add the new rows, and a vector index adds one more segment. If you append and optimize often, set `segment_size_ratio` to merge only the small segments. Large segments are then rarely written again, and the number of segments stays small:
 

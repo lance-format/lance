@@ -687,6 +687,26 @@ tokio::task_local! {
     static NON_ADMITTING_CACHE: Arc<dyn CacheBackend>;
 }
 
+/// Wraps `future` so it keeps the current task's admission policies
+/// ([`LanceCache::without_admission`], scoped prewarm) when spawned elsewhere.
+#[doc(hidden)]
+pub fn with_current_admission<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    let non_admitting = NON_ADMITTING_CACHE.try_with(Arc::clone).ok();
+    let prewarm = PREWARM.try_with(Arc::clone).ok();
+    async move {
+        let future = async move {
+            match prewarm {
+                Some(prewarm) => PREWARM.scope(prewarm, future).await,
+                None => future.await,
+            }
+        };
+        match non_admitting {
+            Some(backend) => NON_ADMITTING_CACHE.scope(backend, future).await,
+            None => future.await,
+        }
+    }
+}
+
 /// Result of a synchronous in-memory cache probe.
 #[derive(Debug)]
 pub enum ImmediateCacheLookup<T> {
@@ -700,7 +720,8 @@ pub enum ImmediateCacheLookup<T> {
 
 impl LanceCache {
     /// Reuse existing hits and load misses without admitting new entries to this backend.
-    /// The operation must await its cache work in the current task.
+    /// The operation must await its cache work in the current task, or carry
+    /// this policy into a spawned task with [`with_current_admission`].
     pub async fn without_admission<T>(&self, operation: impl Future<Output = T>) -> T {
         NON_ADMITTING_CACHE
             .scope(self.state.backend.clone(), operation)

@@ -20,6 +20,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SortOptions};
 use bytes::Bytes;
 use datafusion_common::{DataFusionError, ScalarValue};
+use datafusion_execution::memory_pool::MemoryPool;
 use datafusion_physical_expr::{PhysicalSortExpr, expressions::Column};
 use datafusion_physical_plan::{
     ExecutionPlan, SendableRecordBatchStream, sorts::sort::SortExec,
@@ -27,6 +28,7 @@ use datafusion_physical_plan::{
 };
 use futures::{StreamExt, TryStream, TryStreamExt, future::Either, stream::BoxStream};
 use lance_arrow::deepcopy::deep_copy_array_sliced;
+use lance_arrow::memory::byte_view_descriptor_bytes;
 use lance_core::cache::{
     CacheCodec, CacheCodecImpl, CacheEntryReader, CacheEntryWriter, CacheKey, CacheKeySchema,
     KeyBuilder, LanceCache,
@@ -36,7 +38,8 @@ use lance_core::error::LanceOptionExt;
 use lance_core::memory::cgroup_memory_limit_bytes;
 use lance_core::{Error, ROW_ADDR, Result};
 use lance_datafusion_exec::exec::{
-    LanceExecutionOptions, OneShotExec, execute_plan, new_session_config,
+    LanceExecutionOptions, OneShotExec, execute_plan, execute_plan_with_pool, new_session_config,
+    new_tracked_memory_pool,
 };
 use lance_derive::async_trait;
 use lance_select::{NullableRowAddrSet, RowAddrTreeMap, RowSetOps};
@@ -58,9 +61,10 @@ use crate::progress::{IndexBuildProgress, NoopIndexBuildProgress};
 use crate::scalar::bitmap::new_bitmap_batch_writer;
 use crate::scalar::bitmap::{
     BitmapIndexState, OldSegment, PostingRemap, build_index_map, merge_index_maps,
-    merge_source_entry_count, new_bounded_bitmap_batch_writer, remap_index_map,
+    merge_source_entry_count, new_bounded_bitmap_batch_writer_with_pool, remap_index_map,
 };
 use crate::scalar::expression::{LabelListQueryParser, ScalarQueryParser};
+use crate::scalar::memory_pool::{ScalarMemoryStats, default_scalar_memory_pool, pool_limit_bytes};
 use crate::scalar::registry::{
     BasicTrainer, DefaultTrainingRequest, ScalarIndexLoad, ScalarIndexPlugin, TrainingCriteria,
     TrainingOrdering, TrainingRequest, VALUE_COLUMN_NAME, single_flight_open,
@@ -206,6 +210,8 @@ impl LabelListIndex {
             index_cache,
             results_are_row_addresses,
         )
+        .await?
+        .into_eager_null_map()
         .await?;
         let list_nulls = read_list_nulls(store, frag_reuse_index).await?;
         Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
@@ -226,6 +232,8 @@ impl LabelListIndex {
             index_cache,
             results_are_row_addresses,
         )
+        .await?
+        .into_eager_null_map()
         .await?;
         let list_nulls = read_list_nulls_with_remapping(store, remapping).await?;
         Ok(Arc::new(Self::new(values_index, Arc::new(list_nulls))))
@@ -473,11 +481,13 @@ impl LabelListIndex {
         crate::resources::admission::check_unscoped_index_build("LabelList remap")?;
         let mut mapping = PostingRemap::new(mapping);
         let remapped_nulls = mapping.apply(&self.list_nulls).await?;
-        let mut writer = new_bounded_bitmap_batch_writer(
+        let mut writer = new_bounded_bitmap_batch_writer_with_pool(
             dest_store,
             BITMAP_LOOKUP_NAME,
             self.values_index.value_type(),
             cgroup_memory_limit_bytes(),
+            default_scalar_memory_pool(),
+            Arc::new(ScalarMemoryStats::default()),
         )
         .await?;
         writer
@@ -545,6 +555,26 @@ impl LabelListIndex {
         old_data_filters: &[Option<OldIndexDataFilter>],
         progress: &dyn IndexBuildProgress,
     ) -> Result<CreatedIndex> {
+        Self::merge_segments_with_memory_pool(
+            segments,
+            new_data,
+            dest_store,
+            old_data_filters,
+            progress,
+            default_scalar_memory_pool(),
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    pub async fn merge_segments_with_memory_pool(
+        segments: &[&Self],
+        new_data: Option<SendableRecordBatchStream>,
+        dest_store: &dyn IndexStore,
+        old_data_filters: &[Option<OldIndexDataFilter>],
+        progress: &dyn IndexBuildProgress,
+        memory_pool: Arc<dyn MemoryPool>,
+    ) -> Result<CreatedIndex> {
         crate::resources::admission::check_unscoped_index_build("label list segment merge")?;
         let Some(first) = segments.first() else {
             return Err(Error::invalid_input(
@@ -606,8 +636,13 @@ impl LabelListIndex {
 
             let memory_limit = cgroup_memory_limit_bytes();
             let new_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
-            let (sorted, _sort_plan) =
-                sort_labels_by_value(new_data, new_nulls.clone(), None, memory_limit)?;
+            let (sorted, _sort_plan) = sort_labels_by_value_with_pool(
+                new_data,
+                new_nulls.clone(),
+                None,
+                memory_limit,
+                Some(Arc::clone(&memory_pool)),
+            )?;
             let new_value_type = sorted.schema().field(0).data_type().clone();
             if &new_value_type != value_type {
                 return Err(Error::invalid_input(format!(
@@ -615,12 +650,13 @@ impl LabelListIndex {
                      from new data whose list items are {new_value_type}"
                 )));
             }
-            write_label_list_index(
+            write_label_list_index_with_pool(
                 dest_store,
                 value_type,
                 sorted,
                 old_segments,
                 memory_limit,
+                memory_pool,
                 || {
                     list_nulls |= &*new_nulls.lock().unwrap();
                     list_nulls
@@ -634,11 +670,13 @@ impl LabelListIndex {
                 .stage_start("merge_label_list_segments", Some(entry_count), "entries")
                 .await?;
 
-            let mut writer = new_bounded_bitmap_batch_writer(
+            let mut writer = new_bounded_bitmap_batch_writer_with_pool(
                 dest_store,
                 BITMAP_LOOKUP_NAME,
                 value_type,
                 cgroup_memory_limit_bytes(),
+                memory_pool,
+                Arc::new(ScalarMemoryStats::default()),
             )
             .await?;
             writer
@@ -760,15 +798,14 @@ impl ScalarIndex for LabelListIndex {
 
 /// Return the byte size of an unnested label slice plus its paired row addresses.
 fn label_slice_bytes(slice: &dyn Array) -> Result<usize> {
-    let view_bytes = match slice.data_type() {
-        DataType::Utf8View => slice.as_string_view().total_buffer_bytes_used(),
-        DataType::BinaryView => slice.as_binary_view().total_buffer_bytes_used(),
-        _ => 0,
+    let bytes = match slice.data_type() {
+        DataType::Utf8View => byte_view_descriptor_bytes(slice)
+            .saturating_add(slice.as_string_view().total_buffer_bytes_used()),
+        DataType::BinaryView => byte_view_descriptor_bytes(slice)
+            .saturating_add(slice.as_binary_view().total_buffer_bytes_used()),
+        _ => slice.to_data().get_slice_memory_size()?,
     };
-    let bytes = slice.to_data().get_slice_memory_size()?;
-    Ok(bytes
-        .saturating_add(view_bytes)
-        .saturating_add(slice.len().saturating_mul(size_of::<u64>())))
+    Ok(bytes.saturating_add(slice.len().saturating_mul(size_of::<u64>())))
 }
 
 /// Return the largest prefix of this contiguous child window that fits `max_bytes`,
@@ -1197,19 +1234,36 @@ fn serialize_list_nulls(null_map: &RowAddrTreeMap) -> Result<Bytes> {
 /// fully drained. Production call sites have no use for it and bind it as
 /// `_`; the spilling-equivalence test uses it to confirm a forced-spill build
 /// actually spilled, rather than trusting the pool-size math alone.
+#[cfg(test)]
 fn sort_labels_by_value(
     data: SendableRecordBatchStream,
     list_nulls: Arc<Mutex<RowAddrTreeMap>>,
     mem_pool_size: Option<u64>,
     memory_limit: Option<u64>,
 ) -> Result<(SendableRecordBatchStream, Arc<dyn ExecutionPlan>)> {
+    sort_labels_by_value_with_pool(data, list_nulls, mem_pool_size, memory_limit, None)
+}
+
+fn sort_labels_by_value_with_pool(
+    data: SendableRecordBatchStream,
+    list_nulls: Arc<Mutex<RowAddrTreeMap>>,
+    mem_pool_size: Option<u64>,
+    memory_limit: Option<u64>,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
+) -> Result<(SendableRecordBatchStream, Arc<dyn ExecutionPlan>)> {
+    let explicit_pool_size = mem_pool_size.or_else(|| {
+        memory_pool
+            .as_deref()
+            .and_then(pool_limit_bytes)
+            .map(|limit| limit as u64)
+    });
     let mut options = LanceExecutionOptions {
         use_spilling: true,
-        mem_pool_size,
+        mem_pool_size: explicit_pool_size,
         ..Default::default()
     };
     if let Some(limit) = memory_limit
-        && mem_pool_size.is_none()
+        && explicit_pool_size.is_none()
         && !std::env::var("LANCE_MEM_POOL_SIZE").is_ok_and(|bytes| bytes.parse::<u64>().is_ok())
         && options.use_spilling()
     {
@@ -1253,7 +1307,11 @@ fn sort_labels_by_value(
     };
 
     let sorted: Arc<dyn ExecutionPlan> = Arc::new(SortExec::new([sort_expr].into(), input));
-    let stream = execute_plan(sorted.clone(), options)?;
+    let stream = if let Some(pool) = memory_pool {
+        execute_plan_with_pool(sorted.clone(), options, pool)?
+    } else {
+        execute_plan(sorted.clone(), options)?
+    };
     Ok((stream, sorted))
 }
 
@@ -1266,6 +1324,7 @@ fn sort_labels_by_value(
 /// input row has passed it. The buffer is attached after the data pages for the
 /// same reason; `add_global_buffer` records its index in the file metadata, so
 /// position does not matter to readers.
+#[cfg(test)]
 async fn write_label_list_index(
     store: &dyn IndexStore,
     value_type: &DataType,
@@ -1274,11 +1333,38 @@ async fn write_label_list_index(
     memory_limit: Option<u64>,
     list_nulls: impl FnOnce() -> RowAddrTreeMap,
 ) -> Result<IndexFile> {
+    write_label_list_index_with_pool(
+        store,
+        value_type,
+        sorted_labels,
+        old_segments,
+        memory_limit,
+        default_scalar_memory_pool(),
+        list_nulls,
+    )
+    .await
+}
+
+async fn write_label_list_index_with_pool(
+    store: &dyn IndexStore,
+    value_type: &DataType,
+    sorted_labels: SendableRecordBatchStream,
+    old_segments: Vec<OldSegment<'_>>,
+    memory_limit: Option<u64>,
+    memory_pool: Arc<dyn MemoryPool>,
+    list_nulls: impl FnOnce() -> RowAddrTreeMap,
+) -> Result<IndexFile> {
     // The sort is still streaming when postings start to accumulate. Tightening
     // writer staging and encoder cache under small cgroups avoids overlapping peaks.
-    let mut writer =
-        new_bounded_bitmap_batch_writer(store, BITMAP_LOOKUP_NAME, value_type, memory_limit)
-            .await?;
+    let mut writer = new_bounded_bitmap_batch_writer_with_pool(
+        store,
+        BITMAP_LOOKUP_NAME,
+        value_type,
+        memory_limit,
+        memory_pool,
+        Arc::new(ScalarMemoryStats::default()),
+    )
+    .await?;
     build_index_map(sorted_labels, old_segments, &mut writer, ROW_ADDR).await?;
     writer
         .add_global_buffer(
@@ -1303,28 +1389,54 @@ async fn write_label_list_index(
 /// on `spill_count` while still running the exact sequence production does,
 /// rather than a hand-maintained copy of it that could quietly drift out of
 /// step.
+#[cfg(test)]
 async fn train_label_list_index_with_plan(
     data: SendableRecordBatchStream,
     index_store: &dyn IndexStore,
     mem_pool_size: Option<u64>,
     progress: &dyn crate::progress::IndexBuildProgress,
 ) -> Result<(IndexFile, Arc<dyn ExecutionPlan>)> {
+    train_label_list_index_with_plan_and_pool(data, index_store, mem_pool_size, progress, None)
+        .await
+}
+
+async fn train_label_list_index_with_plan_and_pool(
+    data: SendableRecordBatchStream,
+    index_store: &dyn IndexStore,
+    mem_pool_size: Option<u64>,
+    progress: &dyn crate::progress::IndexBuildProgress,
+    memory_pool: Option<Arc<dyn MemoryPool>>,
+) -> Result<(IndexFile, Arc<dyn ExecutionPlan>)> {
     let list_nulls = Arc::new(Mutex::new(RowAddrTreeMap::new()));
     let memory_limit = cgroup_memory_limit_bytes();
-    let (sorted, sort_plan) =
-        sort_labels_by_value(data, list_nulls.clone(), mem_pool_size, memory_limit)?;
+    let shared_pool: Arc<dyn MemoryPool> = match (memory_pool, mem_pool_size) {
+        (Some(pool), _) => pool,
+        (None, Some(pool_size)) => {
+            let pool_bytes = usize::try_from(pool_size).unwrap_or(usize::MAX).max(1);
+            new_tracked_memory_pool(pool_bytes) as Arc<dyn MemoryPool>
+        }
+        (None, None) => default_scalar_memory_pool(),
+    };
+    let (sorted, sort_plan) = sort_labels_by_value_with_pool(
+        data,
+        list_nulls.clone(),
+        mem_pool_size,
+        memory_limit,
+        Some(Arc::clone(&shared_pool)),
+    )?;
     let value_type = sorted.schema().field(0).data_type().clone();
     let sorted = crate::progress::stage_until_first_batch(progress, "sort_values", sorted).await?;
 
     progress
         .stage_start("write_label_list_index", None, "files")
         .await?;
-    let file = write_label_list_index(
+    let file = write_label_list_index_with_pool(
         index_store,
         &value_type,
         sorted,
         Vec::new(),
         memory_limit,
+        shared_pool,
         || list_nulls.lock().unwrap().clone(),
     )
     .await?;
@@ -1333,12 +1445,13 @@ async fn train_label_list_index_with_plan(
 }
 
 /// Build a LabelList index from a `(list column, row_addr)` stream.
+#[cfg(test)]
 async fn train_label_list_index(
     data: SendableRecordBatchStream,
     index_store: &dyn IndexStore,
     progress: &dyn crate::progress::IndexBuildProgress,
 ) -> Result<IndexFile> {
-    train_label_list_index_with_plan(data, index_store, None, progress)
+    train_label_list_index_with_plan_and_pool(data, index_store, None, progress, None)
         .await
         .map(|(file, _sort_plan)| file)
 }
@@ -1408,11 +1521,11 @@ impl DeepSizeOf for LabelListIndexState {
 }
 
 impl LabelListIndexState {
-    fn from_index(index: &LabelListIndex) -> Self {
-        Self {
-            bitmap_state: BitmapIndexState::from_index(&index.values_index),
+    fn from_index(index: &LabelListIndex) -> Result<Self> {
+        Ok(Self {
+            bitmap_state: BitmapIndexState::from_index(&index.values_index)?,
             list_nulls: index.list_nulls.clone(),
-        }
+        })
     }
 
     fn from_scalar_index(index: &dyn ScalarIndex) -> Result<Self> {
@@ -1424,7 +1537,7 @@ impl LabelListIndexState {
                     "LabelListIndexState::from_scalar_index called with a non-label-list index",
                 )
             })?;
-        Ok(Self::from_index(label_list))
+        Self::from_index(label_list)
     }
 
     fn into_label_list_index(
@@ -1556,7 +1669,7 @@ impl BasicTrainer for LabelListIndexPlugin {
         &self,
         data: SendableRecordBatchStream,
         index_store: &dyn IndexStore,
-        _request: Box<dyn TrainingRequest>,
+        request: Box<dyn TrainingRequest>,
         // Training over a fragment subset is supported for distributed builds: the
         // provided `data` stream is already scoped to those fragments, so a partial
         // index covering exactly those rows is produced. Segments are recombined by
@@ -1579,7 +1692,18 @@ impl BasicTrainer for LabelListIndexPlugin {
 
         validate_label_list_data_type(field.data_type())?;
 
-        let file = train_label_list_index(data, index_store, progress.as_ref()).await?;
+        let memory_pool = request
+            .as_any()
+            .downcast_ref::<DefaultTrainingRequest>()
+            .and_then(DefaultTrainingRequest::memory_pool);
+        let (file, _) = train_label_list_index_with_plan_and_pool(
+            data,
+            index_store,
+            None,
+            progress.as_ref(),
+            memory_pool,
+        )
+        .await?;
         Ok(CreatedIndex {
             index_details: prost_types::Any::from_msg(&pbold::LabelListIndexDetails::default())
                 .unwrap(),
@@ -1758,6 +1882,35 @@ mod tests {
     use crate::scalar::bitmap::test_util::{self, row_addrs};
     use crate::scalar::{IndexReader, budget_test_util::budgeted};
     use lance_core::utils::tempfile::TempObjDir;
+
+    #[rstest]
+    #[case::utf8_view(DataType::Utf8View)]
+    #[case::binary_view(DataType::BinaryView)]
+    fn test_label_slice_bytes_counts_only_used_view_payload(#[case] data_type: DataType) {
+        let long = ["x".repeat(100), "y".repeat(20), "z".repeat(30)];
+        // "short" is stored inline, so it adds no payload.
+        let labels = arrow_array::StringArray::from(vec![
+            Some(long[0].as_str()),
+            Some(long[1].as_str()),
+            None,
+            Some("short"),
+            Some(long[2].as_str()),
+        ]);
+        let labels = arrow::compute::cast(&labels, &data_type).unwrap();
+        // Each row costs a 16-byte view and an 8-byte row address.
+        for (offset, len, expected) in [
+            (1, 4, 4 * 24 + 1 + 50),
+            (0, 2, 2 * 24 + 120),
+            (3, 1, 24),
+            (0, 0, 0),
+        ] {
+            assert_eq!(
+                label_slice_bytes(labels.slice(offset, len).as_ref()).unwrap(),
+                expected,
+                "[{offset}, {len}]"
+            );
+        }
+    }
 
     #[rstest]
     #[case::list(DataType::List(Arc::new(Field::new(
@@ -3814,5 +3967,75 @@ mod tests {
             ]
         );
         assert_eq!(contents.list_nulls, vec![1]);
+    }
+
+    #[tokio::test]
+    async fn test_label_list_threads_shared_memory_pool_through_train_and_merge() {
+        use datafusion_execution::memory_pool::{FairSpillPool, PeakRecordingPool};
+
+        let plugin = LabelListIndexPlugin;
+        let field = Field::new(
+            VALUE_COLUMN_NAME,
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        );
+        let mut req = plugin.new_training_request("{}", &field).unwrap();
+        let train_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            16 * 1024 * 1024,
+        ))));
+        req.set_memory_pool(Arc::clone(&train_pool) as Arc<dyn MemoryPool>);
+
+        let rows_a: Vec<SampleRow> = (0..64u64)
+            .map(|i| (i, Some(vec![Some(format!("lbl_{}", i % 16))])))
+            .collect();
+        let (_dir_a, store_a) = test_util::index_store();
+        plugin
+            .train_index(
+                sample_rows_to_stream(&rows_a),
+                store_a.as_ref(),
+                req,
+                None,
+                Arc::new(NoopIndexBuildProgress),
+            )
+            .await
+            .unwrap();
+        assert!(train_pool.peak_reserved() > 0);
+        assert_eq!(train_pool.reserved(), 0);
+
+        let seg_a = LabelListIndex::load(store_a, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        let rows_b: Vec<SampleRow> = (64..128u64)
+            .map(|i| (i, Some(vec![Some(format!("lbl_{}", i % 16))])))
+            .collect();
+        let merge_pool = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            16 * 1024 * 1024,
+        ))));
+        let (_dest_dir, dest_store) = test_util::index_store();
+        LabelListIndex::merge_segments_with_memory_pool(
+            &[seg_a.as_ref()],
+            Some(sample_rows_to_stream(&rows_b)),
+            dest_store.as_ref(),
+            &[None],
+            &NoopIndexBuildProgress,
+            Arc::clone(&merge_pool) as Arc<dyn MemoryPool>,
+        )
+        .await
+        .unwrap();
+        assert!(merge_pool.peak_reserved() > 0);
+        assert_eq!(merge_pool.reserved(), 0);
+
+        let merged = LabelListIndex::load(dest_store, None, &LanceCache::no_cache(), true)
+            .await
+            .unwrap();
+        let query = LabelListQuery::HasAnyLabel(vec![ScalarValue::Utf8(Some("lbl_0".into()))]);
+        let result = merged
+            .search(&query, &crate::metrics::NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert_eq!(
+            result,
+            SearchResult::exact(RowAddrTreeMap::from_iter((0..128u64).step_by(16)))
+        );
     }
 }

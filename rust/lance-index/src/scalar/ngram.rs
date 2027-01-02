@@ -397,16 +397,26 @@ impl NGramPostingList {
             .map_err(|e| Error::internal(format!("Error deserializing ngram list: {}", e)))
     }
 
-    fn intersect<'a>(lists: impl IntoIterator<Item = &'a Self>) -> RoaringTreemap {
-        let mut iter = lists.into_iter();
-        let mut result = iter
-            .next()
-            .map(|list| list.bitmap.clone())
-            .unwrap_or_default();
-        for list in iter {
+    async fn intersect(
+        lists: impl Stream<Item = Result<Arc<Self>>>,
+        metrics: &dyn MetricsCollector,
+    ) -> Result<RoaringTreemap> {
+        futures::pin_mut!(lists);
+        let mut result = match lists.try_next().await? {
+            Some(list) => list.bitmap.clone(),
+            None => return Ok(RoaringTreemap::new()),
+        };
+        let mut num_comparisons = 1;
+        // No remaining posting list can add rows back into an intersection.
+        while !result.is_empty() {
+            let Some(list) = lists.try_next().await? else {
+                break;
+            };
             result &= &list.bitmap;
+            num_comparisons += 1;
         }
-        result
+        metrics.record_comparisons(num_comparisons);
+        Ok(result)
     }
 }
 
@@ -900,12 +910,8 @@ impl ScalarIndex for NGramIndex {
                         .into_iter()
                         .map(|row_offset| self.list_reader.ngram_list(row_offset, metrics)),
                 )
-                .buffer_unordered(self.io_parallelism)
-                .try_collect::<Vec<_>>()
-                .await?;
-                metrics.record_comparisons(posting_lists.len());
-                let list_refs = posting_lists.iter().map(|list| list.as_ref());
-                let row_ids = NGramPostingList::intersect(list_refs);
+                .buffer_unordered(self.io_parallelism);
+                let row_ids = NGramPostingList::intersect(posting_lists, metrics).await?;
                 Ok(SearchResult::at_most(RowAddrTreeMap::from(row_ids)))
             }
             TextQuery::Regex(pattern) => {
@@ -2524,7 +2530,8 @@ mod tests {
     #[case::empty(vec![])]
     #[case::sparse(vec![0, 7, u32::MAX as u64, 1_u64 << 32, u64::MAX])]
     #[case::dense((0..8192).collect())]
-    fn test_posting_list_cache_codec(#[case] row_ids: Vec<u64>) {
+    #[tokio::test]
+    async fn test_posting_list_cache_codec(#[case] row_ids: Vec<u64>) {
         let codec = NGramPostingListKey::codec().expect("posting lists must support disk caching");
         let expected = RoaringTreemap::from_iter(row_ids);
         let entry: CacheEntry = Arc::new(NGramPostingList {
@@ -2539,15 +2546,18 @@ mod tests {
 
         let bytes = bytes::Bytes::from(std::fs::read(path).unwrap());
         let restored = codec.deserialize(&bytes).hit().unwrap();
-        let restored = restored.downcast_ref::<NGramPostingList>().unwrap();
+        let restored = restored.downcast::<NGramPostingList>().unwrap();
         assert_eq!(restored.bitmap, expected);
+        let lists = stream::iter([
+            Ok(restored),
+            Ok(Arc::new(NGramPostingList {
+                bitmap: RoaringTreemap::from_iter([7, u64::MAX]),
+            })),
+        ]);
         assert_eq!(
-            NGramPostingList::intersect([
-                restored,
-                &NGramPostingList {
-                    bitmap: RoaringTreemap::from_iter([7, u64::MAX]),
-                }
-            ]),
+            NGramPostingList::intersect(lists, &NoOpMetricsCollector)
+                .await
+                .unwrap(),
             &expected & RoaringTreemap::from_iter([7, u64::MAX])
         );
         for len in 0..bytes.len() {
@@ -2913,6 +2923,49 @@ mod tests {
         }
         fn record_index_loads(&self, _num_indexes: usize) {}
         fn record_comparisons(&self, _num_comparisons: usize) {}
+    }
+
+    #[rstest]
+    #[case::disjoint(false, 2)]
+    #[case::matching(true, 6)]
+    #[tokio::test]
+    async fn test_contains_intersection_loads(
+        #[case] has_match: bool,
+        #[case] expected_loads: usize,
+    ) {
+        let mut values = vec!["abc", "bcd", "cde", "def", "efg", "fgh"];
+        if has_match {
+            values.push("abcdefgh");
+        }
+        let row_ids = (0..values.len() as u64).collect::<Vec<_>>();
+        let data = arrow_array::record_batch!(
+            (VALUE_COLUMN_NAME, Utf8, values),
+            (ROW_ADDR, UInt64, row_ids)
+        )
+        .unwrap();
+        let data = Box::pin(RecordBatchStreamAdapter::new(
+            data.schema(),
+            stream::once(std::future::ready(Ok(data))),
+        ));
+        let builder = NGramIndexBuilder::try_new(NGramIndexBuilderOptions::default()).unwrap();
+        let (mut index, _merges, _tmpdir) = do_train(builder, data).await;
+        assert_eq!(index.tokens.len(), 6);
+        // With one in-flight read we can deterministically count the loads
+        // started before the first empty intersection.
+        index.io_parallelism = 1;
+
+        let loads = PartLoads::default();
+        let result = index
+            .search(&TextQuery::StringContains("abcdefgh".to_string()), &loads)
+            .await
+            .unwrap();
+        let expected = if has_match {
+            RowAddrTreeMap::from_iter([6])
+        } else {
+            RowAddrTreeMap::new()
+        };
+        assert_eq!(result, SearchResult::at_most(expected));
+        assert_eq!(loads.0.load(Ordering::Relaxed), expected_loads);
     }
 
     /// Prewarm caches every posting list in one sequential pass over the
