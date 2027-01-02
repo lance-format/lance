@@ -724,6 +724,7 @@ async fn test_planar_dictionary_encode_repeated_float64(#[case] nullable: bool) 
         &field,
         DictionaryEncodingPolicy::Planar,
     )
+    .unwrap()
     .expect("repeated values should reach dictionary construction");
     assert_eq!(budget.max_dict_entries, 100_000);
 
@@ -1153,7 +1154,8 @@ fn test_should_dictionary_encode() {
         &block,
         &field,
         DictionaryEncodingPolicy::LegacyU16,
-    );
+    )
+    .unwrap();
 
     assert!(
         result.is_some(),
@@ -1187,17 +1189,73 @@ async fn test_encode_skips_dictionary_above_max_dict_size() {
     );
 }
 
-#[tokio::test]
-#[should_panic(expected = "dict-max-size is 8MiB")]
-async fn test_encode_rejects_unparsable_max_dict_size() {
-    use crate::constants::DICT_MAX_SIZE_META_KEY;
+#[rstest::rstest]
+#[case::max_size_unit("lance-encoding:dict-max-size", "8MiB")]
+#[case::max_size_negative("lance-encoding:dict-max-size", "-1")]
+#[case::ratio_zero("lance-encoding:dict-size-ratio", "0.0")]
+#[case::ratio_negative("lance-encoding:dict-size-ratio", "-0.5")]
+#[case::ratio_above_one("lance-encoding:dict-size-ratio", "1.5")]
+fn test_invalid_dictionary_metadata_returns_error(#[case] key: &str, #[case] value: &str) {
+    let metadata = HashMap::from([(key.to_string(), value.to_string())]);
 
-    let array = Arc::new(StringArray::from_iter_values(
-        (0..2000).map(|i| format!("{:064}", i % 500)),
-    )) as ArrayRef;
-    let metadata = HashMap::from([(DICT_MAX_SIZE_META_KEY.to_string(), "8MiB".to_string())]);
-    let field = arrow_schema::Field::new("test", DataType::Utf8, false).with_metadata(metadata);
-    encode_first_page(field, array, TestEncoding::StructuralU32).await;
+    let block = create_test_variable_width_block(2000, 500);
+    let arrow_field =
+        ArrowField::new("page", DataType::Utf8, false).with_metadata(metadata.clone());
+    let field = Field::try_from(&arrow_field).unwrap();
+    let page_error = PrimitiveStructuralEncoder::try_dictionary_encode(
+        &block,
+        &field,
+        DictionaryEncodingPolicy::LegacyU32,
+        2000,
+        &mut None,
+    )
+    .unwrap_err();
+
+    let strategy = test_compression_strategy(TestEncoding::StructuralU32, Default::default());
+    let arrow_field =
+        ArrowField::new("stream", DataType::LargeBinary, false).with_metadata(metadata.clone());
+    let options = EncodingOptions {
+        cache_bytes_per_column: 1 << 20,
+        max_page_bytes: 16 << 20,
+        keep_original_array: false,
+        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+    };
+    let mut encoder = PrimitiveStructuralEncoder::try_new(
+        &options,
+        Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
+        0,
+        Field::try_from(&arrow_field).unwrap(),
+        Arc::new(metadata),
+    )
+    .unwrap();
+    let blob = pseudo_random_bytes(81, 128 * 1024);
+    let chunk: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
+        (0..16).map(|_| blob.as_slice()),
+    ));
+    let mut external_buffers = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+    let Err(stream_error) = encoder.maybe_encode(
+        chunk,
+        &mut external_buffers,
+        RepDefBuilder::default(),
+        0,
+        16,
+    ) else {
+        panic!("streaming accumulation must reject {key}={value}");
+    };
+
+    for (error, name) in [(page_error, "page"), (stream_error, "stream")] {
+        assert!(
+            matches!(error, lance_core::Error::InvalidInput { .. }),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(&format!("Field '{name}'"))
+                && message.contains(key)
+                && message.contains(value.trim_end_matches(".0")),
+            "{message}"
+        );
+    }
 }
 
 #[test]
@@ -1239,7 +1297,8 @@ fn test_should_dictionary_encode_sorted_low_cardinality() {
         &block,
         &field,
         DictionaryEncodingPolicy::LegacyU32,
-    );
+    )
+    .unwrap();
 
     assert!(
         result.is_some(),
@@ -1266,7 +1325,8 @@ fn test_should_not_dictionary_encode_sorted_high_cardinality_short_runs() {
         &block,
         &field,
         DictionaryEncodingPolicy::LegacyU32,
-    );
+    )
+    .unwrap();
 
     assert!(
         result.is_none(),
@@ -1304,7 +1364,8 @@ fn test_should_not_dictionary_encode_unsupported_bits() {
         &block,
         &field,
         DictionaryEncodingPolicy::LegacyU16,
-    );
+    )
+    .unwrap();
 
     assert!(
         result.is_none(),
@@ -1319,6 +1380,7 @@ fn test_should_not_dictionary_encode_unsupported_bits() {
     ] {
         assert!(
             PrimitiveStructuralEncoder::should_dictionary_encode(&low_card_32, &field, policy)
+                .unwrap()
                 .is_some(),
             "Should allow 32-bit dictionary encoding under {policy:?}"
         );
@@ -1335,6 +1397,7 @@ fn test_should_not_dictionary_encode_unsupported_bits() {
     ] {
         assert!(
             PrimitiveStructuralEncoder::should_dictionary_encode(&block_16, &field_16, policy)
+                .unwrap()
                 .is_none(),
             "Should not use dictionary encode for 16-bit values under {policy:?}"
         );
@@ -1359,7 +1422,8 @@ fn test_should_not_dictionary_encode_near_unique_sample(#[case] policy: Dictiona
         arrow_schema::Field::new("test", DataType::Utf8, false).with_metadata(metadata);
     let field = LanceField::try_from(&arrow_field).unwrap();
 
-    let result = PrimitiveStructuralEncoder::should_dictionary_encode(&block, &field, policy);
+    let result =
+        PrimitiveStructuralEncoder::should_dictionary_encode(&block, &field, policy).unwrap();
 
     assert!(
         result.is_none(),
@@ -1383,6 +1447,7 @@ fn test_planar_dictionary_probe_preserves_budgets(#[case] divisor: u64, #[case] 
         &field,
         DictionaryEncodingPolicy::Planar,
     )
+    .unwrap()
     .expect("a repeated sample should reach bounded dictionary construction");
     assert_eq!(budget.max_dict_entries, (4096 / divisor) as u32);
     assert_eq!(
@@ -1418,6 +1483,7 @@ fn bounded_dictionary_rechecks_interleaved_values_with_original_limits() {
             &field,
             DictionaryEncodingPolicy::LegacyU32
         )
+        .unwrap()
         .is_none()
     );
     let mut permit = None;
@@ -1478,6 +1544,7 @@ fn bounded_dictionary_aborts_on_deceptive_short_string_runs() {
         &field,
         DictionaryEncodingPolicy::BoundedU32,
     )
+    .unwrap()
     .expect("short repeated runs should reach the bounded probe");
     assert!(budget.probe_permit.is_some());
     assert_eq!(budget.max_dict_entries, 16_384);
@@ -4495,38 +4562,6 @@ fn test_should_encode_inline_counts_pre_encoded_dictionary() {
         !PrimitiveStructuralEncoder::should_encode_inline(&page),
         "PreEncodedDictionary >= 16 KiB must NOT encode inline"
     );
-}
-
-#[test]
-#[should_panic(expected = "Invalid parameter: dict-max-size")]
-fn test_streaming_dict_malformed_dict_max_size_panics_for_parity() {
-    use crate::constants::DICT_MAX_SIZE_META_KEY;
-
-    let strategy = test_compression_strategy(TestEncoding::StructuralU32, Default::default());
-    let metadata = HashMap::from([(DICT_MAX_SIZE_META_KEY.to_string(), "8MiB".to_string())]);
-    let arrow_field =
-        ArrowField::new("payload", DataType::LargeBinary, false).with_metadata(metadata.clone());
-    let field = Field::try_from(&arrow_field).unwrap();
-    let options = EncodingOptions {
-        cache_bytes_per_column: 1 << 20,
-        max_page_bytes: 16 << 20,
-        keep_original_array: false,
-        buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
-    };
-    let mut encoder = PrimitiveStructuralEncoder::try_new(
-        &options,
-        Arc::from([PrimitivePageEncoding::dense_u32(strategy)]),
-        0,
-        field,
-        Arc::new(metadata),
-    )
-    .unwrap();
-    let blob = pseudo_random_bytes(81, 128 * 1024);
-    let chunk: ArrayRef = Arc::new(LargeBinaryArray::from_iter_values(
-        (0..16).map(|_| blob.as_slice()),
-    ));
-    let mut ext = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
-    let _ = encoder.maybe_encode(chunk, &mut ext, RepDefBuilder::default(), 0, 16);
 }
 
 #[tokio::test]
