@@ -73,7 +73,9 @@ use crate::datatypes::Schema;
 use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::io::exec::filtered_read::FilteredReadThreadingMode;
-use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount, ThrottledStoreWrapper};
+use crate::utils::test::{
+    DatagenExt, FragmentCount, FragmentRowCount, ThrottledStoreWrapper, copy_test_data_to_tmp,
+};
 use crate::{Error, Result};
 
 #[rstest]
@@ -5435,6 +5437,30 @@ async fn test_filter_with_registered_udf() {
             .map(|value| value.unwrap().to_string())
             .collect::<Vec<_>>(),
         vec!["high".to_string(), "high".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn test_full_scan_preserves_unnamed_column() {
+    // Older writers allowed empty names, which cannot be resolved as field paths.
+    let dir = copy_test_data_to_tmp("v14.0.3/empty_column_name/data.lance").unwrap();
+    let dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    let batch = dataset.scan().try_into_batch().await.unwrap();
+    assert_eq!(batch.schema().field(0).name(), "id");
+    assert_eq!(batch.schema().field(1).name(), "");
+    let mut rows = batch["id"]
+        .as_primitive::<Int32Type>()
+        .iter()
+        .zip(batch[""].as_primitive::<Int32Type>().iter())
+        .collect::<Vec<_>>();
+    rows.sort_unstable();
+    assert_eq!(
+        rows,
+        [
+            (Some(2), Some(202)),
+            (Some(3), Some(303)),
+            (Some(11), Some(101))
+        ]
     );
 }
 

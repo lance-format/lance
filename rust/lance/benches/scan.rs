@@ -27,7 +27,9 @@ use lance_testing::pprof::{Output, PProfProfiler};
 use std::sync::Arc;
 
 use lance::dataset::{Dataset, WriteMode, WriteParams};
+use lance_core::datatypes::Schema;
 use lance_core::utils::tempfile::TempStrDir;
+use lance_datafusion::projection::ProjectionPlan;
 
 fn bench_scan(c: &mut Criterion) {
     // default tokio runtime
@@ -101,6 +103,23 @@ fn bench_scan_many_fragments(c: &mut Criterion) {
                     .unwrap();
                 assert!(batch.num_rows() > 0);
             })
+        });
+    }
+    group.finish();
+}
+
+/// Isolate the default projection built by every scanner, before any data is read.
+fn bench_full_projection(c: &mut Criterion) {
+    let mut group = c.benchmark_group("full_projection");
+    for width in [10, 100, 1_000, 10_000] {
+        let arrow_schema = ArrowSchema::new(
+            (0..width)
+                .map(|i| Field::new(format!("c{i}"), DataType::Int32, true))
+                .collect::<Vec<_>>(),
+        );
+        let schema = Arc::new(Schema::try_from(&arrow_schema).unwrap());
+        group.bench_function(BenchmarkId::from_parameter(width), |b| {
+            b.iter(|| ProjectionPlan::full(schema.clone()).unwrap())
         });
     }
     group.finish();
@@ -234,10 +253,10 @@ criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10)
         .with_profiler(PProfProfiler::new(100, Output::Flamegraph(None)));
-    targets = bench_scan, bench_scan_many_fragments, bench_narrow_scan_of_wide_table);
+    targets = bench_scan, bench_scan_many_fragments, bench_narrow_scan_of_wide_table, bench_full_projection);
 #[cfg(not(target_os = "linux"))]
 criterion_group!(
     name=benches;
     config = Criterion::default().significance_level(0.1).sample_size(10);
-    targets = bench_scan, bench_scan_many_fragments, bench_narrow_scan_of_wide_table);
+    targets = bench_scan, bench_scan_many_fragments, bench_narrow_scan_of_wide_table, bench_full_projection);
 criterion_main!(benches);
