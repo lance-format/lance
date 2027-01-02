@@ -376,6 +376,145 @@ async fn test_cancelled_shared_blob_pack_rollover_cannot_ack_missing_payload() {
     assert!(blob_sidecars(store.as_ref(), &base_path).await.is_empty());
 }
 
+#[tokio::test]
+async fn test_failed_shared_blob_pack_prepare_poisons_writer() {
+    let (store, base_path, controls) = failing_memory_store().await;
+    let shard_id = Uuid::new_v4();
+    let first = create_blob_v2_batch(0, &[BlobTestValue::Bytes(b"first".to_vec())]);
+    // Above the test fixture's dedicated threshold so preprocessing uploads a
+    // blob object immediately while the shared pack is open.
+    let failing = create_blob_v2_batch(1, &[BlobTestValue::Bytes(vec![7; 9])]);
+    let after_recovery = create_blob_v2_batch(2, &[BlobTestValue::Bytes(b"after".to_vec())]);
+    let writer = ShardWriter::open(
+        store.clone(),
+        base_path.clone(),
+        "memory://".to_string(),
+        ShardWriterConfig {
+            shard_id,
+            durable_write: true,
+            max_wal_buffer_size: usize::MAX,
+            max_wal_flush_interval: Some(Duration::from_secs(60)),
+            ..Default::default()
+        },
+        first.schema(),
+        vec![],
+    )
+    .await
+    .unwrap();
+
+    let (_, first_watcher) = writer.put_no_wait(vec![first]).await.unwrap();
+    controls.fail_blob_puts(1);
+    let error = writer.put_no_wait(vec![failing]).await.unwrap_err();
+    assert_eq!(
+        error.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected PersistenceFailure fence reason, got: {error}"
+    );
+    assert!(
+        error.to_string().contains("abandoning the shared pack"),
+        "unexpected error: {error}"
+    );
+
+    let poisoned = writer.wal_flusher.check_poisoned().unwrap_err();
+    assert_eq!(
+        poisoned.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected poisoned flusher to preserve PersistenceFailure, got: {poisoned}"
+    );
+
+    let watcher_err = first_watcher.unwrap().wait().await.unwrap_err();
+    assert_eq!(
+        watcher_err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected earlier watcher to observe PersistenceFailure, got: {watcher_err}"
+    );
+
+    // Even after object-store writes recover, subsequent writes must see a
+    // typed PersistenceFailure poison rather than an untyped I/O error.
+    let followup_err = writer.put_no_wait(vec![after_recovery]).await.unwrap_err();
+    assert_eq!(
+        followup_err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected follow-up write to see PersistenceFailure, got: {followup_err}"
+    );
+    assert!(
+        followup_err.to_string().matches("Writer fenced").count() <= 1,
+        "poison message should not double-nest 'Writer fenced': {followup_err}"
+    );
+
+    // Finalizing the abandoned pack (the WAL flush / close path) must also
+    // surface a single-nested PersistenceFailure error.
+    let active_store = writer
+        .memtable_state_lock()
+        .unwrap()
+        .read()
+        .await
+        .memtable
+        .batch_store();
+    let finish_err = active_store.finish_blob_pack().await.unwrap_err();
+    assert_eq!(
+        finish_err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected finish_blob_pack to surface PersistenceFailure, got: {finish_err}"
+    );
+    assert_eq!(
+        finish_err.to_string().matches("Writer fenced").count(),
+        1,
+        "finish_blob_pack should not double-nest 'Writer fenced': {finish_err}"
+    );
+}
+
+#[test]
+fn test_writer_poison_for_preserves_fence_reason_without_double_nesting() {
+    use crate::dataset::mem_wal::wal::WalFlushFailure;
+
+    // Untyped errors become PersistenceFailure; existing fenced errors preserve
+    // their original FenceReason and inner message without double-nesting.
+    let io_poison = writer_poison_for("ctx", &Error::io("disk full"));
+    assert_eq!(
+        io_poison.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure)
+    );
+    assert_eq!(io_poison.to_string().matches("Writer fenced").count(), 1);
+
+    let peer_err = Error::fenced_by_peer("epoch 2 claimed");
+    let peer_poison = writer_poison_for("ctx", &peer_err);
+    assert_eq!(
+        peer_poison.fence_reason(),
+        Some(lance_core::FenceReason::PeerClaimedEpoch)
+    );
+    assert_eq!(peer_poison.to_string().matches("Writer fenced").count(), 1);
+
+    // Round-tripping through WalFlushFailure keeps `message` intact while
+    // avoiding a duplicate `"Writer fenced"` prefix on `into_error()`.
+    let flush_failure = WalFlushFailure::from_error(&io_poison);
+    assert!(flush_failure.message.starts_with("Writer fenced"));
+    let roundtripped = flush_failure.into_error();
+    assert_eq!(
+        roundtripped.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure)
+    );
+    assert_eq!(
+        roundtripped.to_string().matches("Writer fenced").count(),
+        1,
+        "WalFlushFailure round-trip double-nested 'Writer fenced': {roundtripped}"
+    );
+
+    let peer_roundtripped = WalFlushFailure::from_error(&peer_poison).into_error();
+    assert_eq!(
+        peer_roundtripped.fence_reason(),
+        Some(lance_core::FenceReason::PeerClaimedEpoch)
+    );
+    assert_eq!(
+        peer_roundtripped
+            .to_string()
+            .matches("Writer fenced")
+            .count(),
+        1,
+        "WalFlushFailure round-trip double-nested 'Writer fenced': {peer_roundtripped}"
+    );
+}
+
 /// A writer schema whose fields carry their ids, a blob's children
 /// included: a blob write is accepted, and the flushed generation keeps the
 /// ids the schema gives the blob's children, so it reads back as the same
