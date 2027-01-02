@@ -11,7 +11,7 @@
 //!
 //! - **Cache Key**: SHA-256 of the table location and the full api_key / auth_token
 //! - **TTL**: Half of the credential's remaining lifetime, capped at 30 minutes
-//! - **Eviction**: Credentials are evicted when TTL expires or when explicitly cleared
+//! - **Eviction**: Stale entries are removed on every cache miss, or when explicitly cleared
 //!
 //! ## Example
 //!
@@ -236,6 +236,10 @@ impl CredentialVendor for CachingCredentialVendor {
             };
 
             let mut cache = self.cache.write().await;
+            // Keys include the full auth token, so rotated tokens never hit their
+            // old entries again. Sweep on every miss so the map stays bounded by
+            // the live entries; a miss already pays for a vending call.
+            cache.retain(|_, entry| !entry.is_stale());
             cache.insert(cache_key, entry);
 
             debug!(
@@ -507,6 +511,38 @@ mod tests {
             assert_eq!(&vended_for(&cached, first).await, first);
             assert_eq!(cached.cache_size().await, 2);
         }
+    }
+
+    #[tokio::test]
+    async fn test_stale_entries_evicted_on_insert() {
+        const ROTATED_TOKENS: usize = 100;
+        let cached = CachingCredentialVendor::new(Box::new(MockVendor::new(3600 * 1000)));
+        for token_index in 0..ROTATED_TOKENS {
+            let identity = Identity {
+                api_key: None,
+                auth_token: Some(format!("token-{token_index}")),
+            };
+            cached
+                .vend_credentials("s3://bucket/table", Some(&identity))
+                .await
+                .unwrap();
+        }
+        assert_eq!(cached.cache_size().await, ROTATED_TOKENS);
+
+        // Age every entry past its TTL, as happens when per-user tokens rotate.
+        for entry in cached.cache.write().await.values_mut() {
+            entry.cached_until = Instant::now();
+        }
+
+        let fresh = Identity {
+            api_key: None,
+            auth_token: Some("token-fresh".to_string()),
+        };
+        cached
+            .vend_credentials("s3://bucket/table", Some(&fresh))
+            .await
+            .unwrap();
+        assert_eq!(cached.cache_size().await, 1);
     }
 
     #[tokio::test]
