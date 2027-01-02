@@ -544,7 +544,9 @@ def _check_float_range(values, dtype, path):
     # Use a NumPy double so comparison with float16/32 does not narrow the limit.
     limit = np.float64(np.finfo(dtype.to_pandas_dtype()).max)
     # math.isfinite would narrow a finite longdouble to an infinite double.
-    if any(limit < abs(x) < math.inf for x in values):
+    # abs() can overflow on the minimum value of a signed NumPy integer.
+    lower = -limit
+    if any((x < lower or limit < x) and -math.inf < x < math.inf for x in values):
         raise ValueError(f"Floating-point overflow at {path} for {dtype}")
 
 
