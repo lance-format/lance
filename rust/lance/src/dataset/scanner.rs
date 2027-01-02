@@ -54,8 +54,11 @@ pub use pagination::{
     compute_query_fingerprint, decode_page_token, decode_page_token_snapshot_version,
     encode_page_token,
 };
+#[cfg(feature = "substrait")]
+pub use partial_state::execute_partial_aggregate_split;
 pub use partial_state::{
-    LateMaterialization, PartialScanOptions, scan_partial_state, scan_partial_state_with_options,
+    LateMaterialization, PartialScanOptions, execute_aggregate_split_from_partial_state,
+    scan_partial_state, scan_partial_state_with_options,
 };
 pub use source::TakeOperation;
 pub use split::{IndexSplitPolicy, SplitOptions};

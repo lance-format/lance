@@ -41,6 +41,8 @@ pub struct AggregateSplitPlan {
     // Built on an empty input so the coordinator need not plan a data read.
     partial: AggregateExec,
     options: LanceExecutionOptions,
+    #[cfg(feature = "substrait")]
+    pub(super) partial_state: Option<Box<super::partial_state::PartialAggregateContext>>,
 }
 
 impl AggregateSplitPlan {
@@ -228,6 +230,8 @@ impl Scanner {
             splits,
             partial,
             options: self.execution_options(),
+            #[cfg(feature = "substrait")]
+            partial_state: None,
         })
     }
 

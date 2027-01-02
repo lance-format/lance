@@ -206,15 +206,15 @@ impl DatasetBuilder {
         Ok(self)
     }
 
-    /// See [`TableBuilder::with_serialized_manifest_naming_scheme`].
-    pub(crate) fn with_serialized_manifest_naming_scheme(
+    /// See [`TableBuilder::with_pinned_serialized_manifest`].
+    pub(crate) fn with_pinned_serialized_manifest(
         mut self,
         manifest: &[u8],
         naming_scheme: ManifestNamingScheme,
     ) -> Result<Self> {
         self.table = self
             .table
-            .with_serialized_manifest_naming_scheme(manifest, naming_scheme)?;
+            .with_pinned_serialized_manifest(manifest, naming_scheme)?;
         Ok(self)
     }
 
