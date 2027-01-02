@@ -860,6 +860,15 @@ class FullScanSampler(FragmentSampler):
         yield from _sampler_fragments(dataset)
 
 
+def _validate_shard(rank: int, world_size: int) -> None:
+    if world_size <= 0:
+        raise ValueError(f"world_size must be positive, got {world_size}")
+    if not 0 <= rank < world_size:
+        raise ValueError(
+            f"rank must satisfy 0 <= rank < world_size ({world_size}), got {rank}"
+        )
+
+
 class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     """Sharded fragments by rank and world_size.
 
@@ -892,6 +901,7 @@ class ShardedFragmentSampler(FragmentSampler, _SharedEpoch):
     def __init__(
         self, rank: int, world_size: int, randomize: bool = False, seed: int = 0
     ):
+        _validate_shard(rank, world_size)
         super().__init__()
 
         self._rank = rank
@@ -1001,6 +1011,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         materialize_row_ids: bool = False,
         even_batches: bool = True,
     ):
+        _validate_shard(rank, world_size)
         self._materialize_row_ids = materialize_row_ids
         self._even_batches = even_batches
         self._rank = rank
@@ -1245,6 +1256,8 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         with_row_id: Optional[bool] = None,
         **kwargs,
     ) -> Generator[pa.RecordBatch, None, None]:
+        if batch_size <= 0:
+            raise ValueError(f"batch_size must be positive, got {batch_size}")
         if filter is not None and not self._even_batches:
             raise ValueError(
                 "even_batches=False is not supported with a filter, "
@@ -1317,12 +1330,7 @@ class ShardedFixedBatchSampler(ShardedBatchSampler):
         batch_size: int = 0,
         total_num_rows: int = 0,
     ):
-        if world_size <= 0:
-            raise ValueError(f"world_size must be positive, got {world_size}")
-        if not 0 <= rank < world_size:
-            raise ValueError(
-                f"rank must satisfy 0 <= rank < world_size ({world_size}), got {rank}"
-            )
+        super().__init__(rank, world_size, randomize, seed)
         if total_num_rows < 0:
             raise ValueError(
                 f"total_num_rows must be non-negative, got {total_num_rows}"
@@ -1333,7 +1341,6 @@ class ShardedFixedBatchSampler(ShardedBatchSampler):
                 f"otherwise, got batch_size={batch_size}, "
                 f"total_num_rows={total_num_rows}"
             )
-        super().__init__(rank, world_size, randomize, seed)
         self._total_num_rows = total_num_rows
         self._batch_size = batch_size
         per_rank = (total_num_rows + world_size - 1) // world_size

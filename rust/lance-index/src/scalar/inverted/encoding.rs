@@ -311,6 +311,114 @@ pub fn encode_remainder_posting_block_into(
     Ok(())
 }
 
+/// Maximum encoded size of a canonical singleton (`df = 1`) posting block:
+/// optional 4-byte V2 max-score prefix + two canonical u32 varints (up to 10 B)
+/// or two u32 Fixed32 values (8 B) <= 14 bytes.
+pub const MAX_SINGLETON_POSTING_BLOCK_BYTES: usize = 16;
+
+/// Encode a canonical singleton (`df = 1`) posting block into a stack buffer,
+/// writing the explicit V2 `max_score` prefix when `block_size` carries one.
+#[inline]
+pub fn encode_singleton_posting_block_into(
+    doc_id: u32,
+    frequency: u32,
+    max_score: f32,
+    codec: PostingTailCodec,
+    block_size: usize,
+    out: &mut [u8; MAX_SINGLETON_POSTING_BLOCK_BYTES],
+) -> usize {
+    let mut len = 0usize;
+    if posting_block_score_prefix_len(block_size) > 0 {
+        out[..4].copy_from_slice(&max_score.to_le_bytes());
+        len = 4;
+    }
+    match codec {
+        PostingTailCodec::Fixed32 => {
+            out[len..len + 4].copy_from_slice(&doc_id.to_le_bytes());
+            len += 4;
+            out[len..len + 4].copy_from_slice(&frequency.to_le_bytes());
+            len += 4;
+        }
+        PostingTailCodec::VarintDelta => {
+            len += write_varint_u32_to_buf(doc_id, &mut out[len..]);
+            len += write_varint_u32_to_buf(frequency, &mut out[len..]);
+        }
+    }
+    len
+}
+
+/// Decode a single-document posting block only if it is byte-for-byte identical
+/// to its canonical singleton encoding (rejecting overlong varints, 5th-byte
+/// high-bit overflow, V2 block-score mismatches, `doc_id == u32::MAX`, and
+/// `frequency == 0`).
+#[inline]
+pub fn decode_canonical_singleton_posting_block(
+    block: &[u8],
+    expected_max_score: f32,
+    codec: PostingTailCodec,
+    block_size: usize,
+) -> Option<(u32, u32)> {
+    let prefix = posting_block_score_prefix_len(block_size);
+    if block.len() < prefix || block.len() > MAX_SINGLETON_POSTING_BLOCK_BYTES {
+        return None;
+    }
+    if prefix > 0 {
+        let block_score = f32::from_le_bytes(block[..4].try_into().ok()?);
+        if block_score.to_bits() != expected_max_score.to_bits() {
+            return None;
+        }
+    }
+    let payload = &block[prefix..];
+    let (doc_id, frequency) = match codec {
+        PostingTailCodec::Fixed32 => {
+            if payload.len() != 8 {
+                return None;
+            }
+            (
+                u32::from_le_bytes(payload[0..4].try_into().ok()?),
+                u32::from_le_bytes(payload[4..8].try_into().ok()?),
+            )
+        }
+        PostingTailCodec::VarintDelta => {
+            let mut offset = 0usize;
+            let doc_id = decode_varint_u32(payload, &mut offset).ok()?;
+            let frequency = decode_varint_u32(payload, &mut offset).ok()?;
+            if offset != payload.len() {
+                return None;
+            }
+            (doc_id, frequency)
+        }
+    };
+    if doc_id == u32::MAX || frequency == 0 {
+        return None;
+    }
+    let mut reencoded = [0u8; MAX_SINGLETON_POSTING_BLOCK_BYTES];
+    let reencoded_len = encode_singleton_posting_block_into(
+        doc_id,
+        frequency,
+        expected_max_score,
+        codec,
+        block_size,
+        &mut reencoded,
+    );
+    if &reencoded[..reencoded_len] != block {
+        return None;
+    }
+    Some((doc_id, frequency))
+}
+
+#[inline]
+fn write_varint_u32_to_buf(mut value: u32, dst: &mut [u8]) -> usize {
+    let mut len = 0usize;
+    while value >= 0x80 {
+        dst[len] = (value as u8) | 0x80;
+        value >>= 7;
+        len += 1;
+    }
+    dst[len] = value as u8;
+    len + 1
+}
+
 #[inline]
 fn compress_sorted_block(data: &[u32], buffer: &mut [u8], builder: &mut impl Write) -> Result<()> {
     compress_sorted_block_with::<BitPacker4x>(data, buffer, builder)
@@ -473,6 +581,131 @@ impl PositionBlockBuilder {
 
     pub(super) fn size(&self) -> usize {
         self.encoded_bytes.capacity() + self.pending_deltas.capacity() * std::mem::size_of::<u32>()
+    }
+
+    pub(super) fn encoded_bytes_len(&self) -> usize {
+        self.encoded_bytes.len()
+    }
+
+    pub(super) fn encoded_bytes_capacity(&self) -> usize {
+        self.encoded_bytes.capacity()
+    }
+
+    pub(super) fn first_append_growth_bound() -> usize {
+        // Initial `pending_deltas` Vec growth (4 u32s) + worst-case varint bytes.
+        super::builder::memory_pool::vec_growth_bound_bytes::<u32>(0, 0, 1).max(
+            super::builder::memory_pool::vec_growth_bound_bytes::<u8>(0, 0, 5),
+        )
+    }
+
+    /// Worst-case heap byte growth when appending one position delta via
+    /// `append_position` / `push_delta`, including `encoded_bytes` capacity
+    /// doubling when the `BLOCK_SIZE`-th pending delta flushes a packed block.
+    pub(super) fn next_append_growth_bound(&self) -> usize {
+        match self.codec {
+            PositionStreamCodec::VarintDocDelta => {
+                super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                    self.encoded_bytes.len(),
+                    self.encoded_bytes.capacity(),
+                    5,
+                )
+            }
+            PositionStreamCodec::PackedDelta => {
+                let pending_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                    self.pending_deltas.len(),
+                    self.pending_deltas.capacity(),
+                    1,
+                );
+                let encoded_growth = if self.pending_deltas.len() + 1 >= BLOCK_SIZE {
+                    super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                        self.encoded_bytes.len(),
+                        self.encoded_bytes.capacity(),
+                        BLOCK_SIZE * 4 + 1,
+                    )
+                } else {
+                    0
+                };
+                pending_growth.saturating_add(encoded_growth)
+            }
+        }
+    }
+
+    /// Worst-case heap byte growth when `finish()` varint-encodes any remaining
+    /// `pending_deltas` into `encoded_bytes`.
+    pub(super) fn finish_growth_bound(&self) -> usize {
+        super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+            self.encoded_bytes.len(),
+            self.encoded_bytes.capacity(),
+            self.pending_deltas.len().saturating_mul(5),
+        )
+    }
+
+    /// Worst-case heap byte growth on `self` when merging `other` via
+    /// `append_from_builder`.
+    pub(super) fn merge_growth_bound(&self, other: &Self) -> usize {
+        if other.is_empty() || self.is_empty() {
+            return 0;
+        }
+        match self.codec {
+            PositionStreamCodec::VarintDocDelta => {
+                super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                    self.encoded_bytes.len(),
+                    self.encoded_bytes.capacity(),
+                    other.encoded_bytes.len(),
+                )
+            }
+            PositionStreamCodec::PackedDelta => {
+                if self.pending_deltas.is_empty() {
+                    super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                        self.encoded_bytes.len(),
+                        self.encoded_bytes.capacity(),
+                        other.encoded_bytes.len(),
+                    )
+                } else if other.encoded_bytes.is_empty()
+                    && self.pending_deltas.len() + other.pending_deltas.len() < BLOCK_SIZE
+                {
+                    // Neither side has packed blocks and combined pending deltas
+                    // stay below `BLOCK_SIZE`, so `append_from_builder` only
+                    // pushes into `self.pending_deltas` without flushing.
+                    super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                        self.pending_deltas.len(),
+                        self.pending_deltas.capacity(),
+                        other.pending_deltas.len(),
+                    )
+                } else {
+                    // Each shifted block spans at most 2 adjacent blocks from
+                    // `other`, so total recompressed encoded bytes is bounded by
+                    // `2 * other.encoded_bytes.len() + 2 * (BLOCK_SIZE * 4 + 1)`.
+                    let added_encoded = other
+                        .encoded_bytes
+                        .len()
+                        .saturating_mul(2)
+                        .saturating_add(2 * (BLOCK_SIZE * 4 + 1));
+                    let encoded_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u8>(
+                        self.encoded_bytes.len(),
+                        self.encoded_bytes.capacity(),
+                        added_encoded,
+                    );
+                    let pending_growth = super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+                        self.pending_deltas.len(),
+                        self.pending_deltas.capacity(),
+                        BLOCK_SIZE,
+                    );
+                    encoded_growth.saturating_add(pending_growth)
+                }
+            }
+        }
+    }
+
+    /// Capacity-only upper bound on single-occurrence packed-block flush growth
+    /// so fast-path callers only need to refresh `max_nested_bound` when buffer
+    /// capacity grows (`delta > 0`).
+    #[inline]
+    pub(super) fn capacity_based_flush_bound(&self) -> usize {
+        let encoded_bound = self.encoded_bytes.capacity().max(2048);
+        let pending_bound = (self.pending_deltas.capacity() * std::mem::size_of::<u32>())
+            .max(BLOCK_SIZE * std::mem::size_of::<u32>());
+        encoded_bound.saturating_add(pending_bound)
     }
 
     pub(super) fn is_empty(&self) -> bool {

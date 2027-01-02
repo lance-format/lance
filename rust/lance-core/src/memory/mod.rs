@@ -86,6 +86,101 @@ pub fn cgroup_memory_limit_bytes() -> Option<u64> {
     }
 }
 
+#[cfg(any(test, target_os = "linux"))]
+const CGROUP_LIMIT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[cfg(any(test, target_os = "linux"))]
+struct CgroupLimitCache(std::sync::Mutex<Option<(std::time::Instant, Option<u64>)>>);
+
+#[cfg(any(test, target_os = "linux"))]
+impl CgroupLimitCache {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(None))
+    }
+
+    fn get(
+        &self,
+        now: impl FnOnce() -> std::time::Instant,
+        read_limit: impl FnOnce() -> Option<u64>,
+    ) -> Option<u64> {
+        let mut guard = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sampled_now = now();
+        if let Some((sampled_at, limit)) = *guard
+            && sampled_now.saturating_duration_since(sampled_at) < CGROUP_LIMIT_CACHE_TTL
+        {
+            return limit;
+        }
+        let limit = read_limit();
+        *guard = Some((sampled_now, limit));
+        limit
+    }
+}
+
+#[cfg(any(test, target_os = "linux"))]
+struct ProcessLimitCache {
+    pid: u32,
+    cache: CgroupLimitCache,
+}
+
+#[cfg(target_os = "linux")]
+static PROCESS_CGROUP_LIMIT_CACHE: std::sync::atomic::AtomicPtr<ProcessLimitCache> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+/// Returns the cache owned by process `pid`, replacing any entry inherited from
+/// a parent across `fork()` so a child never blocks on a parent-locked mutex or
+/// inherits a stale cgroup limit.
+#[cfg(any(test, target_os = "linux"))]
+fn cache_for(
+    slot: &std::sync::atomic::AtomicPtr<ProcessLimitCache>,
+    pid: u32,
+) -> &'static CgroupLimitCache {
+    use std::sync::atomic::Ordering;
+    loop {
+        let current = slot.load(Ordering::Acquire);
+        // SAFETY: non-null values of `slot` come from `Box::into_raw` below
+        // and are never freed, so a loaded pointer stays valid.
+        if let Some(installed) = unsafe { current.as_ref() }
+            && installed.pid == pid
+        {
+            return &installed.cache;
+        }
+        let fresh = Box::into_raw(Box::new(ProcessLimitCache {
+            pid,
+            cache: CgroupLimitCache::new(),
+        }));
+        match slot.compare_exchange(current, fresh, Ordering::AcqRel, Ordering::Acquire) {
+            // SAFETY: `fresh` came from `Box::into_raw` above and the slot now
+            // owns it for the rest of the process.
+            Ok(_) => return &unsafe { &*fresh }.cache,
+            // SAFETY: another thread installed its cache first, so `fresh` was
+            // never shared and can be freed here.
+            Err(_) => drop(unsafe { Box::from_raw(fresh) }),
+        }
+    }
+}
+
+/// Cached variant of [`cgroup_memory_limit_bytes`] that reuses the most recent
+/// observation for up to 1 second.
+///
+/// Intended for internal hot paths (such as decode page sharding, compaction
+/// policy, I/O scheduler sizing, and statistics admission) that would otherwise
+/// re-read cgroupfs on every operation.
+#[doc(hidden)]
+pub fn cached_cgroup_memory_limit_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        cache_for(&PROCESS_CGROUP_LIMIT_CACHE, std::process::id())
+            .get(std::time::Instant::now, cgroup_memory_limit_bytes)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Process cgroup memory limits strictly below this threshold are treated as
 /// constrained by internal decode and vector-index memory bounds.
 const CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -180,9 +275,16 @@ static EMITTING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Barrier;
+    use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
     use rstest::rstest;
 
-    use super::{CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES, constrained_cgroup_limit_bytes};
+    use super::{
+        CGROUP_LIMIT_CACHE_TTL, CONSTRAINED_CGROUP_MEMORY_THRESHOLD_BYTES, CgroupLimitCache,
+        cache_for, constrained_cgroup_limit_bytes,
+    };
 
     #[rstest]
     #[case::uncapped(None, None)]
@@ -198,5 +300,105 @@ mod tests {
         #[case] expected: Option<u64>,
     ) {
         assert_eq!(constrained_cgroup_limit_bytes(memory_limit), expected);
+    }
+
+    #[test]
+    fn test_cgroup_limit_cache_reuses_within_ttl_and_refreshes_on_expiry() {
+        let origin = Instant::now();
+        let cache = CgroupLimitCache::new();
+        let mib = 1u64 << 20;
+        let mut reads = 0u64;
+        for (ms, raw_limit, expected_limit, expected_reads) in [
+            (0, None, None, 1),
+            (999, Some(512 * mib), None, 1),
+            (1000, Some(512 * mib), Some(512 * mib), 2),
+            (1999, Some(256 * mib), Some(512 * mib), 2),
+            (2000, Some(256 * mib), Some(256 * mib), 3),
+            (3000, None, None, 4),
+            (3500, Some(1024 * mib), None, 4),
+        ] {
+            let observed = cache.get(
+                || origin + Duration::from_millis(ms),
+                || {
+                    reads += 1;
+                    raw_limit
+                },
+            );
+            assert_eq!((observed, reads), (expected_limit, expected_reads));
+        }
+    }
+
+    #[test]
+    fn test_cgroup_limit_cache_coalesces_concurrent_refreshes() {
+        let origin = Instant::now();
+        let cache = CgroupLimitCache::new();
+        assert_eq!(cache.get(|| origin, || Some(4 << 30)), Some(4 << 30));
+
+        let start = Barrier::new(16);
+        let probes = AtomicU64::new(0);
+        let poll_time = origin + CGROUP_LIMIT_CACHE_TTL;
+        std::thread::scope(|scope| {
+            for _ in 0..16 {
+                scope.spawn(|| {
+                    start.wait();
+                    let limit = cache.get(
+                        || poll_time,
+                        || {
+                            probes.fetch_add(1, Ordering::Relaxed);
+                            Some(2 << 30)
+                        },
+                    );
+                    assert_eq!(limit, Some(2 << 30));
+                });
+            }
+        });
+        assert_eq!(probes.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn test_cgroup_limit_cache_recovers_from_poisoned_mutex() {
+        let origin = Instant::now();
+        let cache = CgroupLimitCache::new();
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = cache.get(|| origin, || panic!("simulated reader panic"));
+        }));
+        assert!(poisoned.is_err());
+
+        let mut reads = 0u64;
+        let first = cache.get(
+            || origin,
+            || {
+                reads += 1;
+                Some(512 << 20)
+            },
+        );
+        let second = cache.get(
+            || origin + Duration::from_millis(500),
+            || {
+                reads += 1;
+                Some(1024 << 20)
+            },
+        );
+        assert_eq!(first, Some(512 << 20));
+        assert_eq!(second, Some(512 << 20));
+        assert_eq!(reads, 1);
+    }
+
+    #[test]
+    fn test_process_limit_cache_isolates_forked_pid_while_parent_mutex_is_held() {
+        let slot = AtomicPtr::new(std::ptr::null_mut());
+        let parent = cache_for(&slot, 1);
+        assert!(std::ptr::eq(parent, cache_for(&slot, 1)));
+        let origin = Instant::now();
+        assert_eq!(parent.get(|| origin, || Some(256 << 20)), Some(256 << 20));
+
+        // Hold the parent cache's mutex while simulating a post-fork child PID:
+        // the child must install a fresh cache instead of blocking on the parent lock.
+        let _parent_lock = parent.0.lock().unwrap();
+        let child = cache_for(&slot, 2);
+        assert!(!std::ptr::eq(parent, child));
+        assert!(std::ptr::eq(child, cache_for(&slot, 2)));
+        assert_eq!(child.get(|| origin, || Some(512 << 20)), Some(512 << 20));
+        drop(_parent_lock);
     }
 }

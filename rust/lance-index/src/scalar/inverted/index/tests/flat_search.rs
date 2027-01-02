@@ -1443,3 +1443,66 @@ async fn flat_bm25_search_fuzzy_bounded_and_exact_parity() {
             .is_err()
     );
 }
+
+#[test]
+fn test_flat_bm25_query_weights() {
+    let scorer = MemBM25Scorer::new(
+        100,
+        10,
+        HashMap::from([("api".to_string(), 2), ("list".to_string(), 5)]),
+    );
+    let api_weight = scorer.query_weight("api");
+    let list_weight = scorer.query_weight("list");
+    assert!(api_weight > 0.0);
+    assert!(list_weight > 0.0);
+
+    // Empty tokens produce empty weights.
+    let empty = Tokens::new(Vec::new(), DocType::Text);
+    assert!(flat_bm25_query_weights(&empty, &scorer, false).is_empty());
+    assert!(flat_bm25_query_weights(&empty, &scorer, true).is_empty());
+
+    // Unique tokens (including an absent term whose query_weight is 0.0).
+    let unique = Tokens::new(
+        vec!["api".into(), "missing".into(), "list".into()],
+        DocType::Text,
+    );
+    let dyn_scorer: &dyn Scorer = &scorer;
+    assert_eq!(
+        flat_bm25_query_weights(&unique, dyn_scorer, false),
+        vec![api_weight, 0.0, list_weight]
+    );
+
+    // Duplicate at the same logical position is zeroed after its first slot,
+    // while a repeat at a distinct logical position keeps its weight.
+    let repeated_same_and_distinct = Tokens::with_positions(
+        vec!["api".into(), "api".into(), "list".into(), "api".into()],
+        vec![0, 0, 1, 2],
+        DocType::Text,
+    );
+    assert_eq!(
+        flat_bm25_query_weights(&repeated_same_and_distinct, &scorer, false),
+        vec![api_weight, 0.0, list_weight, api_weight]
+    );
+    assert_eq!(
+        flat_bm25_query_weights(&repeated_same_and_distinct, &scorer, true),
+        vec![api_weight, 0.0, list_weight, api_weight]
+    );
+
+    // When phrase positions and Match term_groups differ, `is_phrase_query`
+    // selects which logical position key governs deduplication.
+    let split_positions_and_groups = Tokens::try_from_parts(
+        vec!["api".into(), "api".into(), "list".into()],
+        vec![0, 0, 1],
+        vec![0, 1, 2],
+        DocType::Text,
+    )
+    .unwrap();
+    assert_eq!(
+        flat_bm25_query_weights(&split_positions_and_groups, &scorer, false),
+        vec![api_weight, api_weight, list_weight]
+    );
+    assert_eq!(
+        flat_bm25_query_weights(&split_positions_and_groups, &scorer, true),
+        vec![api_weight, 0.0, list_weight]
+    );
+}

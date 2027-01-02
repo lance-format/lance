@@ -20,6 +20,7 @@ import org.lance.compaction.CompactionPlan;
 import org.lance.compaction.CompactionTask;
 import org.lance.compaction.RewriteResult;
 import org.lance.compaction.TaskData;
+import org.lance.fragment.DataFile;
 import org.lance.fragment.FragmentMergeResult;
 import org.lance.operation.DataOverlay;
 import org.lance.operation.Merge;
@@ -37,6 +38,7 @@ import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.lance.FragmentOverlayRoundTripTest.overlayId;
@@ -102,8 +104,19 @@ public class FragmentOverlayMetadataTest {
 
         DataOverlay.DataOverlayFile sharedOverlay = sharedMeta.getOverlays().get(0);
         DataOverlay.DataOverlayFile sparseOverlay = sparseMeta.getOverlays().get(0);
+        // Referenced files include the base files first, then overlay files.
+        // Each Java file owns its mutable arrays even when Rust borrows the same file.
+        DataFile base = sharedMeta.getFiles().get(0);
+        List<DataFile> referenced = sharedMeta.getReferencedLanceFiles();
+        assertEquals(List.of(base, sharedOverlay.getDataFile()), referenced);
+        assertNotSame(base.getFields(), referenced.get(0).getFields());
+        assertNotSame(base.getColumnIndices(), referenced.get(0).getColumnIndices());
         assertTrue(sharedOverlay.getCoverage().isShared());
         assertFalse(sparseOverlay.getCoverage().isShared());
+        assertThrows(
+            UnsupportedOperationException.class, sharedOverlay.getCoverage().getBitmaps()::clear);
+        List<byte[]> sparseBitmaps = sparseOverlay.getCoverage().getBitmaps();
+        sparseBitmaps.set(0, sparseBitmaps.get(0));
         assertEquals(sharedVersion, sharedOverlay.getCommittedVersion());
         assertEquals(sparseVersion, sparseOverlay.getCommittedVersion());
 

@@ -14,12 +14,14 @@ mod dataset_extension_types;
 mod dataset_fsl_fullzip;
 mod dataset_fts_combined_fields;
 mod dataset_fts_last_as_prefix;
+mod dataset_fts_phrase_without_positions;
 mod dataset_fts_plan_state;
 #[cfg(feature = "geo")]
 mod dataset_geo;
 mod dataset_index;
 mod dataset_io;
 mod dataset_json;
+mod dataset_legacy_row_id_coverage;
 mod dataset_map_lookup;
 mod dataset_memory_switch;
 mod dataset_merge_update;

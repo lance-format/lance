@@ -190,13 +190,10 @@ impl PostingListReader {
             return false;
         }
 
-        if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping
+        if matches!(&self.grouping, PostingGrouping::Bytes { .. })
             && !self
-                .index_cache
-                .peek_resident_with_key(&PostingGroupBoundariesKey {
-                    max_bytes: *max_bytes,
-                    token_count: self.len(),
-                })
+                .grouping
+                .peek_boundaries_resident(&self.index_cache, self.len())
                 .await
         {
             return false;
@@ -260,26 +257,19 @@ impl PostingListReader {
         // read when evicted from RAM, pin strictly locally for this loop, and
         // NEVER touch `live_fallback_boundaries` so disk-only tiers release
         // `PostingGroupBoundaries` immediately on return with 0 promotions.
-        let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping {
-            let bkey = PostingGroupBoundariesKey {
-                max_bytes: *max_bytes,
-                token_count: self.len(),
-            };
-            let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
-                warm_cache.get_resident_with_key(&bkey).await
-            } else if non_promoting {
-                warm_cache.get_without_promotion_with_key(&bkey).await
-            } else {
-                warm_cache.get_with_key(&bkey).await
-            };
-            let Some(bounds) = bounds else {
+        let local_bounds = if matches!(&self.grouping, PostingGrouping::Bytes { .. }) {
+            let Some((bounds, resident)) = self
+                .grouping
+                .get_boundaries_for_prewarm_check(&warm_cache, self.len(), non_promoting)
+                .await
+            else {
                 return false;
             };
             if bounds.ends.last().copied().map(|end| end as usize) != Some(self.len()) {
                 return false;
             }
             self.grouping.mark_boundaries_known();
-            if warm_cache.peek_resident_with_key(&bkey).await {
+            if resident {
                 self.grouping.set_shared_boundaries(&bounds);
             }
             Some(bounds)
@@ -358,12 +348,9 @@ impl PostingListReader {
             {
                 break 'passive false;
             }
-            if let PostingGrouping::Bytes { max_bytes, .. } = grouping
-                && !index_cache
-                    .peek_resident_with_key(&PostingGroupBoundariesKey {
-                        max_bytes: *max_bytes,
-                        token_count: num_rows,
-                    })
+            if matches!(grouping, PostingGrouping::Bytes { .. })
+                && !grouping
+                    .peek_boundaries_resident(index_cache, num_rows)
                     .await
             {
                 break 'passive false;
@@ -445,26 +432,18 @@ impl PostingListReader {
             'active: {
                 let warm_cache = index_cache.with_load_origin(CacheLoadOrigin::Warm);
                 let non_promoting = warm_cache.supports_non_promoting_reads();
-                let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = grouping {
-                    let bkey = PostingGroupBoundariesKey {
-                        max_bytes: *max_bytes,
-                        token_count: num_rows,
-                    };
-                    let bounds = if warm_cache.peek_resident_with_key(&bkey).await {
-                        warm_cache.get_resident_with_key(&bkey).await
-                    } else if non_promoting {
-                        warm_cache.get_without_promotion_with_key(&bkey).await
-                    } else {
-                        warm_cache.get_with_key(&bkey).await
-                    };
-                    let Some(bounds) = bounds else {
+                let local_bounds = if matches!(grouping, PostingGrouping::Bytes { .. }) {
+                    let Some((bounds, resident)) = grouping
+                        .get_boundaries_for_prewarm_check(&warm_cache, num_rows, non_promoting)
+                        .await
+                    else {
                         break 'active false;
                     };
                     if bounds.ends.last().copied().map(|end| end as usize) != Some(num_rows) {
                         break 'active false;
                     }
                     grouping.mark_boundaries_known();
-                    if warm_cache.peek_resident_with_key(&bkey).await {
+                    if resident {
                         grouping.set_shared_boundaries(&bounds);
                     }
                     Some(bounds)
@@ -620,13 +599,30 @@ impl PostingListReader {
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
         let mut local_reads_left = MAX_LOCAL_READS_PER_PARTITION;
         let token_count = self.len();
-        let local_bounds = if let PostingGrouping::Bytes { max_bytes, .. } = &self.grouping {
-            let key = PostingGroupBoundariesKey {
-                max_bytes: *max_bytes,
-                token_count,
+        let local_bounds = if let PostingGrouping::Bytes {
+            max_bytes,
+            adaptive_source_cap,
+            ..
+        } = &self.grouping
+        {
+            let probed = match adaptive_source_cap {
+                Some(source_cap) => {
+                    let key = AdaptivePostingGroupBoundariesKey {
+                        max_bytes: *max_bytes,
+                        source_cap: *source_cap,
+                        token_count,
+                    };
+                    probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
+                }
+                None => {
+                    let key = PostingGroupBoundariesKey {
+                        max_bytes: *max_bytes,
+                        token_count,
+                    };
+                    probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
+                }
             };
-            let directory = match probe_cached_value(&warm_cache, &key, &mut local_reads_left).await
-            {
+            let directory = match probed {
                 Some(dir) => Some(dir),
                 None => {
                     // Pin-proof recovery: if an active query still pins evicted
@@ -634,7 +630,9 @@ impl PostingListReader {
                     if let Some(pinned) = self.grouping.pinned_weak_boundaries()
                         && pinned.ends.last().copied().map(|n| n as usize) == Some(token_count)
                     {
-                        warm_cache.insert_with_key(&key, pinned.clone()).await;
+                        self.grouping
+                            .insert_boundaries(&warm_cache, token_count, pinned.clone())
+                            .await;
                         self.grouping
                             .publish_for_cache(pinned.clone(), &warm_cache, token_count)
                             .await;
@@ -651,7 +649,11 @@ impl PostingListReader {
                 return Ok(false);
             }
             self.grouping.mark_boundaries_known();
-            if warm_cache.peek_resident_with_key(&key).await {
+            if self
+                .grouping
+                .peek_boundaries_resident(&warm_cache, token_count)
+                .await
+            {
                 self.grouping.set_shared_boundaries(&directory);
             }
             Some(directory)
@@ -864,6 +866,7 @@ impl PostingListReader {
     async fn prewarm_byte_groups(
         &self,
         max_bytes: usize,
+        adaptive_source_cap: Option<usize>,
         with_position: bool,
         chunk_tokens_override: Option<usize>,
         chunk_concurrency: usize,
@@ -884,89 +887,82 @@ impl PostingListReader {
         let inline_metadata =
             with_position && matches!(self.positions_layout, PositionsLayout::SharedStream(_));
         let warm_cache = self.index_cache.with_load_origin(CacheLoadOrigin::Warm);
-        let planner = Arc::new(std::sync::Mutex::new(ByteGroupPlanner::new(max_bytes)));
-        let pinned_for_reads = pinned_v2_metadata.as_deref();
-        let reads = stream::iter(ranges)
-            .map(|(start, end)| {
-                let warm_cache = &warm_cache;
-                async move {
-                    self.read_and_publish_chunk_positions(
-                        start,
-                        end,
-                        with_position,
-                        file_size_bytes,
-                        total_postings,
-                        direct_position_threshold_bytes,
-                        warm_cache,
-                        pinned_for_reads,
-                    )
-                    .await
-                    .map(|batch| (batch, end == token_count))
-                }
-            })
-            .buffered(read_concurrency);
-        // Planning is ordered, but packing runs concurrently. Position columns
-        // have already been stripped and published, so the unfinished tail owns
-        // only compact posting buffers.
-        let prepared = reads.then(move |result| {
-            let planner = planner.clone();
-            async move {
-                let (batch, last) = result?;
-                spawn_blocking(move || {
-                    let mut planner = planner.lock().map_err(|error| {
-                        Error::internal(format!("posting group planner lock poisoned: {error}"))
-                    })?;
-                    planner.push(batch, last)
-                })
+        let planner = Arc::new(std::sync::Mutex::new(match adaptive_source_cap {
+            Some(source_cap) => ByteGroupPlanner::new_adaptive(
+                max_bytes,
+                source_cap,
+                self.posting_tail_codec,
+                self.block_size,
+            ),
+            None => ByteGroupPlanner::new(max_bytes),
+        }));
+        let warm_cache_for_reads = warm_cache.clone();
+        let pinned_for_reads = pinned_v2_metadata.clone();
+        let read_chunk: ReadChunkFn<'_> = Arc::new(move |start, end| {
+            let warm_cache = warm_cache_for_reads.clone();
+            let pinned = pinned_for_reads.clone();
+            Box::pin(async move {
+                self.read_and_publish_chunk_positions(
+                    start,
+                    end,
+                    with_position,
+                    file_size_bytes,
+                    total_postings,
+                    direct_position_threshold_bytes,
+                    &warm_cache,
+                    pinned.as_deref(),
+                )
                 .await
-                .map_err(|error| {
-                    Error::internal(format!(
-                        "failed to plan byte-bounded posting groups: {error}"
-                    ))
-                })?
-            }
-        });
-        let pinned_for_groups = &pinned_v2_metadata;
-        let published = prepared
-            .map(|result| {
-                let warm_cache = &warm_cache;
-                async move {
-                    let groups = self
-                        .build_packed_groups(result?, inline_metadata, pinned_for_groups.clone())
-                        .await?;
-                    // Keep publication inside the buffered future: a spill waiting for
-                    // backpressure must not stop polling other chunks' reads and builds.
-                    let mut ends = Vec::with_capacity(groups.len());
-                    for (start, end, group) in groups {
-                        warm_cache
-                            .insert_with_key(
-                                &posting_list_group_cache_key(start, end, self.has_impacts),
-                                Arc::new(group),
-                            )
-                            .await;
-                        ends.push(end);
-                    }
-                    Result::Ok(ends)
-                }
             })
-            .buffered(effective_concurrency);
-        futures::pin_mut!(published);
+        });
+        let warm_cache_for_builds = warm_cache.clone();
+        let pinned_for_groups = pinned_v2_metadata.clone();
+        let has_impacts = self.has_impacts;
+        let build_chunk: BuildChunkFn<'_> = Arc::new(move |planned, permit| {
+            let warm_cache = warm_cache_for_builds.clone();
+            let pinned = pinned_for_groups.clone();
+            Box::pin(async move {
+                let groups = self
+                    .build_planned_groups(planned, inline_metadata, pinned, permit)
+                    .await?;
+                // Keep publication inside the buffered future: a spill waiting for
+                // backpressure must not stop polling other chunks' reads and builds.
+                let mut ends = Vec::with_capacity(groups.len());
+                for (start, end, group) in groups {
+                    warm_cache
+                        .insert_with_key(
+                            &posting_list_group_cache_key(start, end, has_impacts),
+                            Arc::new(group),
+                        )
+                        .await;
+                    ends.push(end);
+                }
+                Result::Ok(ends)
+            })
+        });
+        let chunk_ends_list = run_bounded_byte_group_pipeline(
+            ranges,
+            token_count,
+            read_concurrency,
+            effective_concurrency,
+            planner,
+            pinned_v2_metadata,
+            inline_metadata,
+            self.modern_num_docs,
+            read_chunk,
+            build_chunk,
+        )
+        .await?;
         let mut ends = Vec::new();
-        while let Some(chunk_ends) = published.try_next().await? {
+        for chunk_ends in chunk_ends_list {
             ends.extend(chunk_ends);
         }
         if !ends.is_empty() {
             let bounds = Arc::new(PostingGroupBoundaries { ends });
             // Publish only a complete directory. A missing/evicted group is a
             // normal cache miss; a missing directory retains the cold-read policy.
-            warm_cache
-                .insert_with_key(
-                    &PostingGroupBoundariesKey {
-                        max_bytes,
-                        token_count,
-                    },
-                    bounds.clone(),
-                )
+            self.grouping
+                .insert_boundaries(&warm_cache, token_count, bounds.clone())
                 .await;
             self.grouping
                 .publish_for_cache(bounds, &warm_cache, token_count)
@@ -1011,10 +1007,16 @@ impl PostingListReader {
         let pinned_v2_metadata = self
             .ensure_v2_metadata_cached_and_pinned(&warm_cache)
             .await?;
-        if let PostingGrouping::Bytes { max_bytes, .. } = self.grouping {
+        if let PostingGrouping::Bytes {
+            max_bytes,
+            adaptive_source_cap,
+            ..
+        } = self.grouping
+        {
             return self
                 .prewarm_byte_groups(
                     max_bytes,
+                    adaptive_source_cap,
                     with_position,
                     chunk_tokens_override,
                     chunk_concurrency,
@@ -1291,6 +1293,105 @@ impl PostingListReader {
             .await
     }
 
+    async fn build_planned_groups(
+        &self,
+        planned: Vec<PlannedPostingGroup>,
+        inline_metadata: bool,
+        pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
+        raw_chunk_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<Vec<(u32, u32, PostingListGroup)>> {
+        if planned
+            .iter()
+            .all(|item| matches!(item, PlannedPostingGroup::Prebuilt(..)))
+        {
+            drop(raw_chunk_permit);
+            let mut groups = Vec::with_capacity(planned.len());
+            for item in planned {
+                let PlannedPostingGroup::Prebuilt(start, end, group) = item else {
+                    unreachable!();
+                };
+                for token_id in start..end {
+                    self.publish_modern_posting_validated(token_id).await?;
+                }
+                groups.push((start, end, *group));
+            }
+            return Ok(groups);
+        }
+        let posting_tail_codec = self.posting_tail_codec;
+        let block_size = self.block_size;
+        let num_docs = self.modern_num_docs;
+        let loaded = pinned_v2_metadata.ok_or_else(|| {
+            Error::internal("packed prewarm requires loaded modern posting metadata")
+        })?;
+        let groups = spawn_blocking(move || {
+            let mut groups = Vec::with_capacity(planned.len());
+            for item in planned {
+                match item {
+                    PlannedPostingGroup::Prebuilt(start, end, group) => {
+                        groups.push((start, end, *group));
+                    }
+                    PlannedPostingGroup::RawBatch(start, end, batch) => {
+                        let group = PostingListGroup::new_compact_or_packed(
+                            batch,
+                            posting_tail_codec,
+                            block_size,
+                            inline_metadata,
+                            Some(&loaded.max_scores[start as usize..end as usize]),
+                            Some(&loaded.lengths[start as usize..end as usize]),
+                            num_docs.map(|n| (start, n)),
+                        )?;
+                        groups.push((start, end, group));
+                    }
+                    PlannedPostingGroup::MixedCompact {
+                        start,
+                        end,
+                        data,
+                        fallback_batch,
+                        num_slots,
+                        num_singletons,
+                        num_wide_freqs,
+                        flags,
+                    } => {
+                        let group = PostingListGroup::from_compact_data(
+                            data,
+                            Some(fallback_batch),
+                            num_slots,
+                            num_singletons,
+                            num_wide_freqs,
+                            posting_tail_codec,
+                            block_size,
+                            flags,
+                        )?;
+                        if let Some(num_docs) = num_docs {
+                            group.validate_modern_doc_ids(
+                                start,
+                                Some(&loaded.lengths[start as usize..end as usize]),
+                                num_docs,
+                            )?;
+                        }
+                        groups.push((start, end, group));
+                    }
+                }
+            }
+            // All `RawBatch` Arrow slices from this chunk have been deep-copied
+            // and dropped; release the shared staging permit immediately.
+            drop(raw_chunk_permit);
+            Result::Ok(groups)
+        })
+        .await
+        .map_err(|err| {
+            Error::internal(format!(
+                "Failed to build packed prewarm posting groups in blocking task: {err}"
+            ))
+        })??;
+        for (start, end, _) in &groups {
+            for token_id in *start..*end {
+                self.publish_modern_posting_validated(token_id).await?;
+            }
+        }
+        Ok(groups)
+    }
+
     async fn build_packed_groups(
         &self,
         batches: Vec<PostingGroupBatch>,
@@ -1306,35 +1407,15 @@ impl PostingListReader {
         let groups = spawn_blocking(move || {
             let mut groups = Vec::with_capacity(batches.len());
             for (start, end, batch) in batches {
-                let mut group_batch = batch.shrink_to_fit()?;
-                if inline_metadata {
-                    // Position prewarm keeps metadata inline for hits after reopen.
-                    group_batch = group_batch
-                        .try_with_column(
-                            Field::new(MAX_SCORE_COL, DataType::Float32, false),
-                            Arc::new(Float32Array::from(
-                                loaded.max_scores[start as usize..end as usize].to_vec(),
-                            )),
-                        )?
-                        .try_with_column(
-                            Field::new(LENGTH_COL, DataType::UInt32, false),
-                            Arc::new(UInt32Array::from(
-                                loaded.lengths[start as usize..end as usize].to_vec(),
-                            )),
-                        )?;
-                }
-                let group = PostingListGroup::new_packed_with_block_size(
-                    group_batch,
+                let group = PostingListGroup::new_compact_or_packed(
+                    batch,
                     posting_tail_codec,
                     block_size,
+                    inline_metadata,
+                    Some(&loaded.max_scores[start as usize..end as usize]),
+                    Some(&loaded.lengths[start as usize..end as usize]),
+                    num_docs.map(|n| (start, n)),
                 )?;
-                if let Some(num_docs) = num_docs {
-                    group.validate_modern_doc_ids(
-                        start,
-                        Some(&loaded.lengths[start as usize..end as usize]),
-                        num_docs,
-                    )?;
-                }
                 groups.push((start, end, group));
             }
             Result::Ok(groups)
@@ -1947,4 +2028,525 @@ pub(super) struct PostingChunk<'a> {
     offsets: Option<&'a [usize]>,
     /// Legacy v1 only: global row at which this chunk's posting rows end.
     end_row: usize,
+}
+
+type ReadChunkFn<'a> = Arc<
+    dyn Fn(usize, usize) -> futures::future::BoxFuture<'a, Result<RecordBatch>> + Send + Sync + 'a,
+>;
+type BuildChunkFn<'a> = Arc<
+    dyn Fn(
+            Vec<PlannedPostingGroup>,
+            Option<tokio::sync::OwnedSemaphorePermit>,
+        ) -> futures::future::BoxFuture<'a, Result<Vec<u32>>>
+        + Send
+        + Sync
+        + 'a,
+>;
+
+/// Plan one prewarm chunk in order and carry its staging semaphore permit into
+/// the downstream blocking build whenever any emitted group is a
+/// [`PlannedPostingGroup::RawBatch`] (whose Arrow slices still retain
+/// references to the read chunk's child values buffer until
+/// `build_planned_groups` deep-copies them). Otherwise drop the permit
+/// immediately after planning.
+#[allow(clippy::too_many_arguments)]
+async fn plan_byte_group_chunk(
+    planner: Arc<std::sync::Mutex<ByteGroupPlanner>>,
+    pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
+    inline_metadata: bool,
+    num_docs: Option<usize>,
+    start: usize,
+    end: usize,
+    batch: RecordBatch,
+    last: bool,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<(
+    Vec<PlannedPostingGroup>,
+    Option<tokio::sync::OwnedSemaphorePermit>,
+)> {
+    spawn_blocking(move || {
+        let planned = {
+            let mut planner = planner.lock().map_err(|error| {
+                Error::internal(format!("posting group planner lock poisoned: {error}"))
+            })?;
+            let ext_scores = pinned_v2_metadata
+                .as_deref()
+                .filter(|meta| end <= meta.max_scores.len())
+                .map(|meta| &meta.max_scores[start..end]);
+            let ext_lens = pinned_v2_metadata
+                .as_deref()
+                .filter(|meta| end <= meta.lengths.len())
+                .map(|meta| &meta.lengths[start..end]);
+            planner.push_planned_with_metadata(
+                batch,
+                last,
+                ext_scores,
+                ext_lens,
+                inline_metadata,
+                num_docs,
+            )
+        }?;
+        // `RawBatch` Arrow slices retain references to the read chunk's child
+        // values buffer until `build_planned_groups` deep-copies them into
+        // packed cache entries; carry the staging permit into blocking build
+        // whenever any `RawBatch` is emitted, and drop immediately otherwise.
+        let retains_raw = planned
+            .iter()
+            .any(|group| matches!(group, PlannedPostingGroup::RawBatch(..)));
+        let carried_permit = if retains_raw {
+            Some(permit)
+        } else {
+            drop(permit);
+            None
+        };
+        Result::Ok((planned, carried_permit))
+    })
+    .await
+    .map_err(|error| {
+        Error::internal(format!(
+            "failed to plan byte-bounded posting groups: {error}"
+        ))
+    })?
+}
+
+/// Runs the bounded chunked byte-group prewarm pipeline:
+///   reads (buffered `read_concurrency`) -> 1-slot handoff channel -> ordered
+///   production `ByteGroupPlanner` + permit carry -> concurrent build/publish
+///   (buffered `effective_concurrency`).
+///
+/// A shared `Semaphore(read_concurrency + 1)` caps live raw chunks across
+/// in-flight reads, the 1-slot channel, active planning, and any downstream
+/// `RawBatch` blocking build that still retains Arrow slices of the read chunk.
+#[allow(clippy::too_many_arguments)]
+async fn run_bounded_byte_group_pipeline<'a>(
+    ranges: Vec<(usize, usize)>,
+    token_count: usize,
+    read_concurrency: usize,
+    effective_concurrency: usize,
+    planner: Arc<std::sync::Mutex<ByteGroupPlanner>>,
+    pinned_v2_metadata: Option<Arc<LoadedPostingMetadata>>,
+    inline_metadata: bool,
+    num_docs: Option<usize>,
+    read_chunk: ReadChunkFn<'a>,
+    build_chunk: BuildChunkFn<'a>,
+) -> Result<Vec<Vec<u32>>> {
+    let chunk_budget = Arc::new(tokio::sync::Semaphore::new(read_concurrency + 1));
+    let reads = stream::iter(ranges)
+        .map(move |(start, end)| {
+            let chunk_budget = chunk_budget.clone();
+            let read_chunk = read_chunk.clone();
+            async move {
+                let permit = chunk_budget.acquire_owned().await.map_err(|_| {
+                    Error::internal("prewarm chunk budget semaphore closed unexpectedly")
+                })?;
+                read_chunk(start, end)
+                    .await
+                    .map(|batch| (start, end, batch, end == token_count, permit))
+            }
+        })
+        .buffered(read_concurrency);
+    let (read_tx, read_rx) = tokio::sync::mpsc::channel(1);
+    let read_driver = async move {
+        futures::pin_mut!(reads);
+        loop {
+            tokio::select! {
+                biased;
+                _ = read_tx.closed() => break,
+                next = reads.next() => {
+                    let Some(item) = next else { break };
+                    let is_err = item.is_err();
+                    if read_tx.send(item).await.is_err() || is_err {
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    let ordered_reads = stream::unfold(read_rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    });
+    let prepared = ordered_reads.then(move |result| {
+        let planner = planner.clone();
+        let pinned_v2_metadata = pinned_v2_metadata.clone();
+        async move {
+            let (start, end, batch, last, permit) = result?;
+            plan_byte_group_chunk(
+                planner,
+                pinned_v2_metadata,
+                inline_metadata,
+                num_docs,
+                start,
+                end,
+                batch,
+                last,
+                permit,
+            )
+            .await
+        }
+    });
+    let consume_driver = async move {
+        let published = prepared
+            .map(move |result| {
+                let build_chunk = build_chunk.clone();
+                async move {
+                    let (planned, permit) = result?;
+                    build_chunk(planned, permit).await
+                }
+            })
+            .buffered(effective_concurrency);
+        futures::pin_mut!(published);
+        let mut outputs = Vec::new();
+        while let Some(out) = published.try_next().await? {
+            outputs.push(out);
+        }
+        Result::Ok(outputs)
+    };
+    let ((), outputs) = futures::future::join(read_driver, consume_driver).await;
+    outputs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scalar::inverted::encoding::MAX_POSTING_BLOCK_SIZE;
+    use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
+    use tokio::sync::Notify;
+
+    struct ReleaseWatchOnDrop(tokio::sync::watch::Sender<bool>);
+
+    impl Drop for ReleaseWatchOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(true);
+        }
+    }
+
+    fn make_test_posting_batch(start: usize, rows: usize, singleton: bool) -> RecordBatch {
+        let mut posting_builder = ListBuilder::new(LargeBinaryBuilder::new());
+        let mut scores = Vec::with_capacity(rows);
+        let mut lengths = Vec::with_capacity(rows);
+        for offset in 0..rows {
+            let doc_id = (start + offset) as u32;
+            if singleton {
+                let mut block = [0u8; 8];
+                block[..4].copy_from_slice(&doc_id.to_le_bytes());
+                block[4..].copy_from_slice(&1u32.to_le_bytes());
+                posting_builder.values().append_value(block);
+                lengths.push(1u32);
+            } else {
+                // Multi-doc payload that stays on the fallback/RawBatch path.
+                let mut block = [0u8; 16];
+                block[..4].copy_from_slice(&doc_id.to_le_bytes());
+                block[4..8].copy_from_slice(&2u32.to_le_bytes());
+                block[8..12].copy_from_slice(&(doc_id + 1).to_le_bytes());
+                block[12..16].copy_from_slice(&1u32.to_le_bytes());
+                posting_builder.values().append_value(block);
+                lengths.push(2u32);
+            }
+            posting_builder.append(true);
+            scores.push(1.0f32);
+        }
+        let posting_array: ArrayRef = Arc::new(posting_builder.finish());
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(POSTING_COL, posting_array.data_type().clone(), false),
+            Field::new(MAX_SCORE_COL, DataType::Float32, false),
+            Field::new(LENGTH_COL, DataType::UInt32, false),
+        ]));
+        RecordBatch::try_new(
+            schema,
+            vec![
+                posting_array,
+                Arc::new(Float32Array::from(scores)),
+                Arc::new(UInt32Array::from(lengths)),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_bounded_prewarm_pipeline_caps_live_raw_chunks_under_delayed_build() {
+        const CHUNKS: usize = 8;
+        const ROWS_PER_CHUNK: usize = 8;
+        let token_count = CHUNKS * ROWS_PER_CHUNK;
+        let ranges: Vec<(usize, usize)> = (0..CHUNKS)
+            .map(|c| (c * ROWS_PER_CHUNK, (c + 1) * ROWS_PER_CHUNK))
+            .collect();
+
+        for (read_concurrency, effective_concurrency) in
+            [(2usize, 4usize), (2usize, 2usize), (1usize, 1usize)]
+        {
+            let live = Arc::new(AtomicUsize::new(0));
+            let max_live = Arc::new(AtomicUsize::new(0));
+            let built_chunks = Arc::new(AtomicUsize::new(0));
+            let chunk0_in_build = Arc::new(Notify::new());
+            let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+            let releaser = {
+                let entered = chunk0_in_build.clone();
+                let live = live.clone();
+                let max_live = max_live.clone();
+                tokio::spawn(async move {
+                    let release_guard = ReleaseWatchOnDrop(release_tx);
+                    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+                        .await
+                        .expect("timed out waiting for chunk 0 to enter delayed RawBatch build");
+                    // Give the read driver ample opportunity to over-allocate if
+                    // production `plan_byte_group_chunk` dropped the permit early.
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let observed_live = live.load(Ordering::SeqCst);
+                    let observed_max_live = max_live.load(Ordering::SeqCst);
+                    // Always release all waiting builds before assertions so a
+                    // failure cannot leave the pipeline blocked indefinitely.
+                    drop(release_guard);
+                    assert!(
+                        observed_live <= read_concurrency + 1,
+                        "live raw chunks ({observed_live}) exceeded cap ({}) while RawBatch builds were delayed (read={}, eff={})",
+                        read_concurrency + 1,
+                        read_concurrency,
+                        effective_concurrency
+                    );
+                    assert!(
+                        observed_max_live <= read_concurrency + 1,
+                        "max live raw chunks ({observed_max_live}) exceeded cap ({}) (read={}, eff={})",
+                        read_concurrency + 1,
+                        read_concurrency,
+                        effective_concurrency
+                    );
+                })
+            };
+
+            let live_for_read = live.clone();
+            let max_for_read = max_live.clone();
+            let read_chunk: ReadChunkFn<'static> = Arc::new(move |start, end| {
+                let live = live_for_read.clone();
+                let max_live = max_for_read.clone();
+                Box::pin(async move {
+                    let cur = live.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_live.fetch_max(cur, Ordering::SeqCst);
+                    Ok(make_test_posting_batch(start, end - start, false))
+                })
+            });
+
+            let live_for_build = live.clone();
+            let built_for_build = built_chunks.clone();
+            let entered_for_build = chunk0_in_build.clone();
+            let build_chunk: BuildChunkFn<'static> = Arc::new(move |planned, permit| {
+                let live = live_for_build.clone();
+                let built = built_for_build.clone();
+                let entered = entered_for_build.clone();
+                let mut release_rx = release_rx.clone();
+                Box::pin(async move {
+                    let chunk_idx = built.fetch_add(1, Ordering::SeqCst);
+                    assert!(
+                        planned
+                            .iter()
+                            .any(|group| matches!(group, PlannedPostingGroup::RawBatch(..))),
+                        "expected production planner to emit RawBatch groups for chunk {chunk_idx}"
+                    );
+                    assert!(
+                        permit.is_some(),
+                        "production plan_byte_group_chunk must retain staging permit for RawBatch chunk {chunk_idx}"
+                    );
+                    if chunk_idx == 0 {
+                        entered.notify_one();
+                    }
+                    // Delay all builds until the releaser observes peak live raw
+                    // chunks, so any early permit drop in `plan_byte_group_chunk`
+                    // immediately overflows `live > read_concurrency + 1`.
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        release_rx.wait_for(|&released| released),
+                    )
+                    .await
+                    .expect("timed out waiting for releaser to unblock RawBatch builds")
+                    .expect("release watch channel closed unexpectedly");
+                    let ends: Vec<u32> = planned
+                        .iter()
+                        .map(|group| match group {
+                            PlannedPostingGroup::RawBatch(_, end, _)
+                            | PlannedPostingGroup::Prebuilt(_, end, _)
+                            | PlannedPostingGroup::MixedCompact { end, .. } => *end,
+                        })
+                        .collect();
+                    // Drop RawBatch slices before releasing the carried permit,
+                    // matching `build_planned_groups`.
+                    drop(planned);
+                    live.fetch_sub(1, Ordering::SeqCst);
+                    drop(permit);
+                    Ok(ends)
+                })
+            });
+
+            // Fixed-byte planner (`max_bytes = 64`) emits `RawBatch` groups on
+            // every chunk through the production `plan_byte_group_chunk` path.
+            let planner = Arc::new(std::sync::Mutex::new(ByteGroupPlanner::new(64)));
+            let outputs = tokio::time::timeout(
+                Duration::from_secs(10),
+                run_bounded_byte_group_pipeline(
+                    ranges.clone(),
+                    token_count,
+                    read_concurrency,
+                    effective_concurrency,
+                    planner,
+                    None,
+                    true,
+                    None,
+                    read_chunk,
+                    build_chunk,
+                ),
+            )
+            .await
+            .expect("bounded prewarm pipeline timed out")
+            .unwrap();
+
+            releaser.await.unwrap();
+            let flattened: Vec<u32> = outputs.into_iter().flatten().collect();
+            assert_eq!(flattened.last().copied(), Some(token_count as u32));
+            assert_eq!(live.load(Ordering::SeqCst), 0);
+            assert!(
+                max_live.load(Ordering::SeqCst) <= read_concurrency + 1,
+                "max_live={} exceeded cap={} for read_concurrency={}",
+                max_live.load(Ordering::SeqCst),
+                read_concurrency + 1,
+                read_concurrency
+            );
+        }
+
+        // Verify the adaptive singleton-only path drops the permit immediately
+        // after planning (`permit.is_none()`), because no `RawBatch` slices
+        // retain the raw read chunk's child values buffer.
+        const ADAPTIVE_ROWS_PER_CHUNK: usize = 24;
+        let adaptive_token_count = CHUNKS * ADAPTIVE_ROWS_PER_CHUNK;
+        let adaptive_ranges: Vec<(usize, usize)> = (0..CHUNKS)
+            .map(|c| {
+                (
+                    c * ADAPTIVE_ROWS_PER_CHUNK,
+                    (c + 1) * ADAPTIVE_ROWS_PER_CHUNK,
+                )
+            })
+            .collect();
+        let adaptive_chunks = Arc::new(AtomicUsize::new(0));
+        let adaptive_for_build = adaptive_chunks.clone();
+        let read_singletons: ReadChunkFn<'static> = Arc::new(|start, end| {
+            Box::pin(async move { Ok(make_test_posting_batch(start, end - start, true)) })
+        });
+        let build_singletons: BuildChunkFn<'static> = Arc::new(move |planned, permit| {
+            let adaptive_chunks = adaptive_for_build.clone();
+            Box::pin(async move {
+                assert!(
+                    !planned.is_empty()
+                        && planned
+                            .iter()
+                            .all(|group| matches!(group, PlannedPostingGroup::Prebuilt(..))),
+                    "expected canonical singleton chunks to emit only Prebuilt groups"
+                );
+                assert!(
+                    permit.is_none(),
+                    "production plan_byte_group_chunk must release staging permit immediately when no RawBatch is emitted"
+                );
+                adaptive_chunks.fetch_add(1, Ordering::SeqCst);
+                Ok(planned
+                    .into_iter()
+                    .map(|group| match group {
+                        PlannedPostingGroup::RawBatch(_, end, _)
+                        | PlannedPostingGroup::Prebuilt(_, end, _)
+                        | PlannedPostingGroup::MixedCompact { end, .. } => end,
+                    })
+                    .collect())
+            })
+        });
+        // 24 canonical singleton rows/chunk (~672 B logical source > 512 B cap)
+        // ensures every chunk emits multi-row Prebuilt compact singleton groups.
+        let adaptive_planner = Arc::new(std::sync::Mutex::new(ByteGroupPlanner::new_adaptive(
+            512,
+            512,
+            PostingTailCodec::Fixed32,
+            MAX_POSTING_BLOCK_SIZE,
+        )));
+        let outputs = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_bounded_byte_group_pipeline(
+                adaptive_ranges,
+                adaptive_token_count,
+                2,
+                2,
+                adaptive_planner,
+                None,
+                true,
+                None,
+                read_singletons,
+                build_singletons,
+            ),
+        )
+        .await
+        .expect("adaptive prewarm pipeline timed out")
+        .unwrap();
+        assert_eq!(adaptive_chunks.load(Ordering::SeqCst), CHUNKS);
+        let flattened: Vec<u32> = outputs.into_iter().flatten().collect();
+        assert_eq!(flattened.last().copied(), Some(adaptive_token_count as u32));
+    }
+
+    #[tokio::test]
+    async fn test_bounded_prewarm_pipeline_cancels_reads_on_build_error() {
+        const CHUNKS: usize = 8;
+        const ROWS_PER_CHUNK: usize = 8;
+        let token_count = CHUNKS * ROWS_PER_CHUNK;
+        let ranges: Vec<(usize, usize)> = (0..CHUNKS)
+            .map(|c| (c * ROWS_PER_CHUNK, (c + 1) * ROWS_PER_CHUNK))
+            .collect();
+
+        let built_chunks = Arc::new(AtomicUsize::new(0));
+        let reads_started = Arc::new(AtomicUsize::new(0));
+        let reads_for_read = reads_started.clone();
+        let read_chunk: ReadChunkFn<'static> = Arc::new(move |start, end| {
+            let reads_started = reads_for_read.clone();
+            Box::pin(async move {
+                reads_started.fetch_add(1, Ordering::SeqCst);
+                Ok(make_test_posting_batch(start, end - start, false))
+            })
+        });
+        let built_for_build = built_chunks.clone();
+        let build_chunk: BuildChunkFn<'static> = Arc::new(move |planned, permit| {
+            let built_chunks = built_for_build.clone();
+            Box::pin(async move {
+                let idx = built_chunks.fetch_add(1, Ordering::SeqCst);
+                let ends: Vec<u32> = planned
+                    .iter()
+                    .map(|group| match group {
+                        PlannedPostingGroup::RawBatch(_, end, _)
+                        | PlannedPostingGroup::Prebuilt(_, end, _)
+                        | PlannedPostingGroup::MixedCompact { end, .. } => *end,
+                    })
+                    .collect();
+                drop(planned);
+                drop(permit);
+                if idx == 1 {
+                    Err(Error::internal("injected build failure"))
+                } else {
+                    Ok(ends)
+                }
+            })
+        });
+        let planner = Arc::new(std::sync::Mutex::new(ByteGroupPlanner::new(64)));
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_bounded_byte_group_pipeline(
+                ranges,
+                token_count,
+                2,
+                2,
+                planner,
+                None,
+                true,
+                None,
+                read_chunk,
+                build_chunk,
+            ),
+        )
+        .await
+        .expect("build-error pipeline test timed out")
+        .unwrap_err();
+        assert!(err.to_string().contains("injected build failure"));
+        assert!(reads_started.load(Ordering::SeqCst) >= 2);
+    }
 }

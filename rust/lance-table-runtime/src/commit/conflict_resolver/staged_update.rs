@@ -278,7 +278,8 @@ impl TransactionRebase<'_> {
             // written rows only shrinks the visible key domain.
             let original = baseline
                 .view()
-                .find_fragment(id)
+                .load_fragment(id)
+                .await?
                 .ok_or_else(|| conflict(id, version))?;
             if deletion_mask_shrank(
                 original.deletion_file.as_ref(),

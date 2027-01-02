@@ -4,6 +4,35 @@
 use super::*;
 use lance_table::format::IndexDetailsType;
 
+/// Source-segment metadata identity predicate for disjoint untagged vector
+/// `CreateIndex` rebasing.
+///
+/// Manifest reads recover `created_at` at millisecond precision, so timestamps
+/// are compared at persisted precision alongside exact metadata fields and
+/// effective live fragment coverage.
+fn index_metadata_unchanged_for_live_coverage(
+    source: &IndexMetadata,
+    now: &IndexMetadata,
+    live: &RoaringBitmap,
+) -> bool {
+    let same_created_at = source.created_at.map(|t| t.timestamp_millis())
+        == now.created_at.map(|t| t.timestamp_millis());
+    let mut expected = source.clone();
+    expected.fragment_bitmap = now.fragment_bitmap.clone();
+    expected.created_at = now.created_at;
+    same_created_at
+        && &expected == now
+        && source.effective_fragment_bitmap(live) == now.effective_fragment_bitmap(live)
+}
+
+/// Fragment-content identity predicate (ignoring only `deletion_file`, which
+/// callers validate separately for row-restore safety).
+fn fragment_unchanged_except_deletion_file(before: &Fragment, after: &Fragment) -> bool {
+    let mut unchanged = before.clone();
+    unchanged.deletion_file = after.deletion_file.clone();
+    &unchanged == after
+}
+
 impl<'a> TransactionRebase<'a> {
     pub(super) fn check_create_index_txn(
         &mut self,
@@ -130,6 +159,21 @@ impl<'a> TransactionRebase<'a> {
                                     && !same_logical_index(new_index, created_index)
                             })
                         })
+                    } else if (has_regular_name_conflict || has_append_drop_conflict)
+                        && !(self_has_frag_reuse && other_has_frag_reuse)
+                        && !(self_has_mem_wal && other_has_mem_wal)
+                        && !has_replaced_identity_conflict
+                        && can_rebase_disjoint_untagged_vector_create_index(
+                            self.current_lineage.as_ref(),
+                            self.untagged_reuse.as_deref(),
+                            self.read_fragments.as_deref(),
+                            new_indices,
+                            removed_indices,
+                            created_indices,
+                            committed_removed_indices,
+                        )
+                    {
+                        false
                     } else {
                         (has_regular_name_conflict && !exact_source_cas)
                             || has_append_drop_conflict
@@ -211,7 +255,7 @@ impl<'a> TransactionRebase<'a> {
                 } => {
                     // It may have rewritten a column in place before a later
                     // replacement moved it.
-                    if let Some(read) = self.read_fragments.as_mut() {
+                    if let Some(read) = self.read_fragments.as_deref_mut() {
                         read.moved_files = None;
                     }
                     if new_indices.iter().any(|idx| idx.name == MEM_WAL_INDEX_NAME) {
@@ -253,7 +297,7 @@ impl<'a> TransactionRebase<'a> {
                     if let (Some(lineage), Some(live), Some(read_fragments)) = (
                         self.current_lineage.as_ref(),
                         self.current_live.as_ref(),
-                        self.read_fragments.as_ref().map(|read| &read.fragments),
+                        self.read_fragments.as_deref().map(|read| &read.fragments),
                     ) {
                         let mut rewrites = Transaction::rewritten_physical_columns(
                             &other_transaction.operation,
@@ -492,7 +536,7 @@ impl<'a> TransactionRebase<'a> {
                 } => {
                     if let Some(moved) = self
                         .read_fragments
-                        .as_mut()
+                        .as_deref_mut()
                         .and_then(|read| read.moved_files.as_mut())
                     {
                         for replacement in replacements {
@@ -577,4 +621,287 @@ impl<'a> TransactionRebase<'a> {
             Err(wrong_operation_err(&self.transaction.operation))
         }
     }
+}
+
+/// Segment-count ceiling enforced when rebasing disjoint untagged vector
+/// `CreateIndex` transactions.
+const DISJOINT_VECTOR_REBASE_MAX_SEGMENTS: usize = 12;
+
+/// Fail-closed check for rebasing a disjoint untagged vector maintenance
+/// `CreateIndex` transaction over a concurrent same-name `CreateIndex` when
+/// `staged_replay == false`.
+fn can_rebase_disjoint_untagged_vector_create_index(
+    current_lineage: Option<&TaggedLineage>,
+    untagged_reuse: Option<&UntaggedReuse>,
+    read_fragments: Option<&ReadFragments>,
+    new_indices: &[IndexMetadata],
+    removed_indices: &[IndexMetadata],
+    created_indices: &[IndexMetadata],
+    committed_removed_indices: &[IndexMetadata],
+) -> bool {
+    // Invariant 8 & 9: reject tagged FRI tables or unloaded manifest state.
+    if current_lineage.is_some() {
+        return false;
+    }
+    let Some(reuse) = untagged_reuse.filter(|reuse| reuse.loaded_from_manifest) else {
+        return false;
+    };
+    let Some(read) = read_fragments else {
+        return false;
+    };
+
+    // Collect every logical index name touched by both transactions.
+    let self_names: HashSet<&str> = new_indices
+        .iter()
+        .chain(removed_indices.iter())
+        .map(|idx| idx.name.as_str())
+        .collect();
+    let conflicting_names: HashSet<&str> = created_indices
+        .iter()
+        .chain(committed_removed_indices.iter())
+        .map(|idx| idx.name.as_str())
+        .filter(|name| self_names.contains(name))
+        .collect();
+    if conflicting_names.is_empty() {
+        return false;
+    }
+
+    let live = &reuse.latest_live_fragments;
+    let all_manifest_uuids: HashSet<uuid::Uuid> = reuse
+        .latest_manifest_indices
+        .iter()
+        .map(|idx| idx.uuid)
+        .collect();
+
+    // Invariant 2: validate output UUID freshness across the entire transaction
+    // (not just `conflicting_names`), because manifest construction deduplicates
+    // and removes indices globally by UUID across all logical names.
+    let other_uuids: HashSet<uuid::Uuid> = created_indices
+        .iter()
+        .chain(committed_removed_indices.iter())
+        .map(|idx| idx.uuid)
+        .collect();
+    let self_removed_uuids: HashSet<uuid::Uuid> =
+        removed_indices.iter().map(|idx| idx.uuid).collect();
+    let mut all_self_new_uuids = HashSet::with_capacity(new_indices.len());
+    for idx in new_indices {
+        if !all_self_new_uuids.insert(idx.uuid)
+            || other_uuids.contains(&idx.uuid)
+            || self_removed_uuids.contains(&idx.uuid)
+            || all_manifest_uuids.contains(&idx.uuid)
+        {
+            return false;
+        }
+    }
+    if created_indices
+        .iter()
+        .any(|idx| self_removed_uuids.contains(&idx.uuid))
+    {
+        return false;
+    }
+
+    let read_frag_map: HashMap<u64, &Fragment> = read
+        .fragments
+        .iter()
+        .map(|fragment| (fragment.id, fragment))
+        .collect();
+    let latest_frag_map: HashMap<u64, &Fragment> = reuse
+        .latest_fragments
+        .iter()
+        .map(|fragment| (fragment.id, fragment))
+        .collect();
+
+    for name in conflicting_names {
+        let self_new: Vec<&IndexMetadata> =
+            new_indices.iter().filter(|idx| idx.name == name).collect();
+        let self_rem: Vec<&IndexMetadata> = removed_indices
+            .iter()
+            .filter(|idx| idx.name == name)
+            .collect();
+        let other_new: Vec<&IndexMetadata> = created_indices
+            .iter()
+            .filter(|idx| idx.name == name)
+            .collect();
+        let other_rem: Vec<&IndexMetadata> = committed_removed_indices
+            .iter()
+            .filter(|idx| idx.name == name)
+            .collect();
+        let existing: Vec<&IndexMetadata> = reuse
+            .latest_manifest_indices
+            .iter()
+            .filter(|idx| idx.name == name)
+            .collect();
+
+        // Invariant 4: pure removals / drops always conflict.
+        if self_new.is_empty() || other_new.is_empty() {
+            return false;
+        }
+        // Invariant 7: no concurrent append-vs-append.
+        if self_rem.is_empty() && other_rem.is_empty() {
+            return false;
+        }
+
+        // Invariant 1: explicit compatible non-system vector configuration
+        // (never relying on `same_logical_index` alone).
+        let Some(&reference) = self_new.first() else {
+            return false;
+        };
+        if is_system_index(reference) {
+            return false;
+        }
+        let Some(ref_details) = reference.index_details.as_deref() else {
+            return false;
+        };
+        let vector_details_compatible = reuse.vector_details_compatible;
+        if !vector_details_compatible(ref_details, ref_details) {
+            return false;
+        }
+        let same_vector_config = |idx: &IndexMetadata| -> bool {
+            !is_system_index(idx)
+                && reference.declares_same_fields(idx)
+                && reference.index_version == idx.index_version
+                && reference.results_are_row_addrs() == idx.results_are_row_addrs()
+                && idx
+                    .index_details
+                    .as_deref()
+                    .is_some_and(|details| vector_details_compatible(ref_details, details))
+        };
+        if !self_new
+            .iter()
+            .chain(self_rem.iter())
+            .chain(other_new.iter())
+            .chain(other_rem.iter())
+            .chain(existing.iter())
+            .all(|idx| same_vector_config(idx))
+        {
+            return false;
+        }
+
+        // Invariant 9: version-aware untagged FRI remap verification.
+        if self_rem
+            .iter()
+            .chain(self_new.iter())
+            .chain(other_rem.iter())
+            .chain(other_new.iter())
+            .any(|idx| reuse.remap_affects_segment(idx))
+        {
+            return false;
+        }
+
+        // Invariant 5: strict disjoint effective coverage (no `None` bitmaps).
+        let effective_union_disjoint = |segments: &[&IndexMetadata]| -> Option<RoaringBitmap> {
+            let mut union = RoaringBitmap::new();
+            for seg in segments {
+                let eff = seg.effective_fragment_bitmap(live)?;
+                if !union.is_disjoint(&eff) {
+                    return None;
+                }
+                union |= eff;
+            }
+            Some(union)
+        };
+        let Some(self_new_cov) = effective_union_disjoint(&self_new) else {
+            return false;
+        };
+        let Some(self_rem_cov) = effective_union_disjoint(&self_rem) else {
+            return false;
+        };
+        let Some(other_new_cov) = effective_union_disjoint(&other_new) else {
+            return false;
+        };
+        let Some(other_rem_cov) = effective_union_disjoint(&other_rem) else {
+            return false;
+        };
+        if self_new_cov.is_empty() || other_new_cov.is_empty() {
+            return false;
+        }
+
+        // Invariant 4b: exact surviving replacement coverage; reject whole-index rebuilds.
+        if !self_rem.is_empty() && (!self_rem_cov.is_subset(&self_new_cov) || &self_new_cov == live)
+        {
+            return false;
+        }
+        if !other_rem.is_empty()
+            && (!other_rem_cov.is_subset(&other_new_cov) || &other_new_cov == live)
+        {
+            return false;
+        }
+
+        let self_all = &self_new_cov | &self_rem_cov;
+        let other_all = &other_new_cov | &other_rem_cov;
+        if !self_all.is_disjoint(&other_all) {
+            return false;
+        }
+
+        // Check retained siblings in the latest manifest.
+        let self_rem_uuids: HashSet<uuid::Uuid> = self_rem.iter().map(|idx| idx.uuid).collect();
+        for sibling in &existing {
+            let Some(sib_cov) = sibling.effective_fragment_bitmap(live) else {
+                return false;
+            };
+            if !self_rem_uuids.contains(&sibling.uuid) && !sib_cov.is_disjoint(&self_new_cov) {
+                return false;
+            }
+        }
+
+        // Invariant 3: full source metadata, fragment-content & deletion-vector restore protection.
+        for source in &self_rem {
+            let Some(now) = existing.iter().find(|idx| idx.uuid == source.uuid) else {
+                return false;
+            };
+            if !index_metadata_unchanged_for_live_coverage(source, now, live) {
+                return false;
+            }
+        }
+        for frag_id in &self_all {
+            let id = u64::from(frag_id);
+            let (Some(before), Some(after)) = (read_frag_map.get(&id), latest_frag_map.get(&id))
+            else {
+                return false;
+            };
+            if !fragment_unchanged_except_deletion_file(before, after) {
+                return false;
+            }
+            // Conservative synchronous deletion-vector restore protection:
+            // fail closed whenever a previously present deletion file changed,
+            // since restored rows would be missing from re-encoded postings.
+            if before.deletion_file.is_some() && before.deletion_file != after.deletion_file {
+                return false;
+            }
+        }
+
+        // Invariant 6: latest-manifest segment-count check.
+        let current_live_count = existing
+            .iter()
+            .filter(|idx| {
+                idx.effective_fragment_bitmap(live)
+                    .is_some_and(|cov| !cov.is_empty())
+            })
+            .count();
+        let self_rem_live_count = self_rem
+            .iter()
+            .filter(|idx| {
+                idx.effective_fragment_bitmap(live)
+                    .is_some_and(|cov| !cov.is_empty())
+            })
+            .count();
+        let self_new_live_count = self_new
+            .iter()
+            .filter(|idx| {
+                idx.effective_fragment_bitmap(live)
+                    .is_some_and(|cov| !cov.is_empty())
+            })
+            .count();
+        let Some(live_after) = current_live_count
+            .saturating_sub(self_rem_live_count)
+            .checked_add(self_new_live_count)
+        else {
+            return false;
+        };
+        if live_after > DISJOINT_VECTOR_REBASE_MAX_SEGMENTS {
+            return false;
+        }
+    }
+
+    true
 }

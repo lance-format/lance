@@ -661,18 +661,24 @@ mod http {
     pub struct MeteringHttpConnector {
         base: String,
         inner: Transport,
+        observe_attempts: bool,
     }
 
     impl MeteringHttpConnector {
         pub fn new(base: String) -> Self {
-            Self::with_transport(base, Transport::new(None))
+            Self {
+                base,
+                inner: Transport::new(None),
+                observe_attempts: true,
+            }
         }
 
-        /// Meter the clients `transport` opens, and not object_store's default ones.
-        pub(crate) fn with_transport(base: String, transport: Transport) -> Self {
+        /// AIMD already observes each dispatch and correlates it with multipart body reads.
+        pub(crate) fn under_aimd(base: String, transport: Transport) -> Self {
             Self {
                 base,
                 inner: transport,
+                observe_attempts: false,
             }
         }
     }
@@ -683,6 +689,7 @@ mod http {
             Ok(HttpClient::new(MeteringHttpService {
                 base: self.base.clone(),
                 inner: client,
+                observe_attempts: self.observe_attempts,
             }))
         }
     }
@@ -691,12 +698,17 @@ mod http {
     struct MeteringHttpService {
         base: String,
         inner: HttpClient,
+        observe_attempts: bool,
     }
 
     #[lance_derive::async_trait]
     impl HttpService for MeteringHttpService {
         async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-            let response = self.inner.execute(req).await?;
+            let response = if self.observe_attempts {
+                crate::storage::copy_diagnostics::execute_http_attempt(&self.inner, req).await?
+            } else {
+                self.inner.execute(req).await?
+            };
             let status = response.status().as_u16();
             // Each attempt that object_store may retry is recorded with its
             // numeric status. Throttles (429 / 503) are a distinct, narrower
@@ -753,6 +765,171 @@ mod http {
                 .unwrap()
         }
 
+        fn metered_client(native: bool) -> HttpClient {
+            use crate::storage::throttle::{AimdThrottleState, cloud_http_connector};
+            let options = ClientOptions::new().with_allow_http(true);
+            if native {
+                let state = AimdThrottleState::new(Default::default()).unwrap();
+                cloud_http_connector(Some(&state), "gs".into(), Transport::new(None))
+                    .connect(&options)
+            } else {
+                MeteringHttpConnector::new("gs".into()).connect(&options)
+            }
+            .unwrap()
+        }
+
+        #[rstest::rstest]
+        #[case::standalone(false)]
+        #[case::native(true)]
+        #[tokio::test]
+        async fn observed_head_has_one_attempt(#[case] native: bool) {
+            use crate::storage::copy_diagnostics::{
+                CopyDiagnostics, CopyOperation, CopyOperationEvent as Event,
+            };
+            use wiremock::{Mock, MockServer, ResponseTemplate, matchers};
+            let server = MockServer::start().await;
+            Mock::given(matchers::method("HEAD"))
+                .respond_with(
+                    ResponseTemplate::new(200).insert_header("x-goog-request-id", "fake-id"),
+                )
+                .expect(2)
+                .mount(&server)
+                .await;
+            let client = metered_client(native);
+            let head = || {
+                ::http::Request::head(server.uri())
+                    .body(HttpRequestBody::empty())
+                    .unwrap()
+            };
+            let (diagnostics, events) = CopyDiagnostics::recording();
+            let (outer, outer_events) = CopyDiagnostics::recording();
+            let request = outer.run(
+                CopyOperation::NativeCopy,
+                diagnostics.run(CopyOperation::SourceMetadata, client.execute(head())),
+            );
+            tokio::pin!(request);
+            assert!(futures::poll!(&mut request).is_pending());
+            let attempts = || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|op| match op.event {
+                        Event::Poll | Event::Wake | Event::Submitted | Event::Returned { .. } => {
+                            None
+                        }
+                        _ => Some(op.event.clone()),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let [Event::HttpDispatch { attempt }] = attempts()[..] else {
+                panic!("expected one in-flight HEAD")
+            };
+            assert_eq!(request.await.unwrap().status(), 200);
+            assert!(!outer_events.lock().unwrap().iter().any(|op| matches!(
+                op.event,
+                Event::HttpDispatch { .. } | Event::HttpResponse { .. } | Event::HttpError { .. }
+            )));
+            assert_eq!(client.execute(head()).await.unwrap().status(), 200);
+            assert_eq!(
+                attempts(),
+                [
+                    Event::HttpDispatch { attempt },
+                    Event::HttpResponse {
+                        attempt,
+                        status: 200,
+                        request_id: Some("fake-id".into())
+                    }
+                ]
+            );
+        }
+
+        #[rstest::rstest]
+        #[case::complete(false, 429, Some(true))]
+        #[case::interrupted(false, 206, Some(false))]
+        #[case::cancelled(false, 206, None)]
+        #[case::native(true, 206, Some(true))]
+        #[tokio::test]
+        async fn metered_body_reports_only_terminal_reads(
+            #[case] native: bool,
+            #[case] status: u16,
+            #[case] completion: Option<bool>,
+        ) {
+            use crate::storage::copy_diagnostics::{
+                CopyDiagnostics, CopyOperation, CopyOperationEvent as Event,
+            };
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let req = ::http::Request::get(format!("http://{}/", listener.local_addr().unwrap()))
+                .body(HttpRequestBody::empty())
+                .unwrap();
+            let client = metered_client(native);
+            let (diagnostics, events) = CopyDiagnostics::recording();
+            let serve = async {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 1024];
+                assert!(socket.read(&mut buf).await.unwrap() > 0);
+                socket
+                    .write_all(
+                        format!("HTTP/1.1 {status} Test\r\nContent-Length: 2\r\n\r\na").as_bytes(),
+                    )
+                    .await
+                    .unwrap();
+                socket
+            };
+            let (response, mut socket) = tokio::join!(
+                diagnostics.run(CopyOperation::OpenStream, client.execute(req)),
+                serve
+            );
+            let response = response.unwrap();
+            assert_eq!(response.status(), status);
+            let mut body = response.into_body().bytes_stream();
+            assert_eq!(body.next().await.unwrap().unwrap(), "a");
+            assert!(futures::poll!(body.next()).is_pending());
+            let returned = || {
+                events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|op| match op.event {
+                        Event::HttpBodyReturned { attempt, success } => {
+                            Some((op.id, attempt, success))
+                        }
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert!(returned().is_empty());
+            if let Some(success) = completion {
+                if success {
+                    socket.write_all(b"b").await.unwrap();
+                    assert_eq!(body.next().await.unwrap().unwrap(), "b");
+                }
+                socket.shutdown().await.unwrap();
+                if success {
+                    assert!(body.next().await.is_none());
+                } else {
+                    assert!(body.next().await.unwrap().is_err());
+                }
+            }
+            drop(body);
+            let (id, attempt) = events
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|op| match op.event {
+                    Event::HttpDispatch { attempt } => Some((op.id, attempt)),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(
+                returned(),
+                completion.map(|success| (id, attempt, success)).as_slice()
+            );
+        }
+
         fn metric_count(
             metrics: &[(metrics::Key, DebugValue)],
             name: &str,
@@ -803,6 +980,7 @@ mod http {
                         let service = MeteringHttpService {
                             base: base.into(),
                             inner: HttpClient::new(StaticStatusService { status }),
+                            observe_attempts: true,
                         };
                         service.call(request()).await.unwrap();
                     }

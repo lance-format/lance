@@ -240,6 +240,10 @@ impl SegmentCoverage {
             .boxed()
     }
 
+    pub(crate) fn retains_dataset(&self) -> bool {
+        matches!(self.restriction, Restriction::LiveRowIds(_))
+    }
+
     pub(crate) fn deep_size_of_children(&self, _context: &mut Context) -> usize {
         self.fragments
             .iter()

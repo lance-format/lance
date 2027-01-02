@@ -283,8 +283,17 @@ impl StorageBackend for BulkDeleteStore {
             }
             observations.batches.lock().unwrap().push(paths.len());
             if let Some(request_store) = &observations.request_store {
+                // Mirror only confirmed deletions into the in-memory dataset.
                 return request_store
-                    .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed());
+                    .delete_stream(stream::iter(paths.into_iter().map(Ok)).boxed())
+                    .and_then(move |path| {
+                        let inner = Arc::clone(&inner);
+                        async move {
+                            inner.delete(&path).await?;
+                            Ok(path)
+                        }
+                    })
+                    .boxed();
             }
             let gate = observations.gate.lock().unwrap().clone();
             if let Some(gate) = gate {

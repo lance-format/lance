@@ -21,9 +21,9 @@ use lance_table::format::overlay::OverlayCoverage;
 use lance_table::format::overlay::staleness::{field_affects_index, overlay_affects_index};
 use lance_table::format::pb::fragment_reuse_index_details::{InlineContent, Transition};
 use lance_table::system_index::frag_reuse::FRAG_REUSE_INDEX_NAME;
-use lance_table::system_index::frag_reuse::FragReuseVersion;
 use lance_table::system_index::frag_reuse::lineage::TaggedLineage;
 use lance_table::system_index::frag_reuse::metadata::is_tagged;
+use lance_table::system_index::frag_reuse::{FragReuseIndexDetails, FragReuseVersion};
 use lance_table::system_index::is_system_index;
 use lance_table::system_index::mem_wal::{CompactedSsTable, MEM_WAL_INDEX_NAME};
 use lance_table::system_index::mem_wal::{load_mem_wal_index_details, new_mem_wal_index_meta};
@@ -107,8 +107,8 @@ pub struct TransactionRebase<'a> {
     /// to detect in-place column rewrites even after transaction cleanup and
     /// fields a concurrent `Merge` removed or retyped, and for a `Merge` to
     /// detect fields it removes or retypes that a concurrent `CreateIndex`
-    /// depends on.
-    read_fragments: Option<ReadFragments>,
+    /// depends on. Boxed: the commit loop holds the rebase across awaits.
+    read_fragments: Option<Box<ReadFragments>>,
     read_schema: Option<lance_core::datatypes::Schema>,
     /// For a `Rewrite` carrying a fragment reuse entry: what it adds relative
     /// to the entry at its read version (`RewriteReuseState`).
@@ -140,6 +140,10 @@ struct ReadFragments {
     /// went unchecked. `None` when not tracking, and once a `Merge` is
     /// checked, since only the finish catches its in-place rewrites.
     moved_files: Option<HashMap<u64, HashSet<String>>>,
+    /// Read-version table handle, kept so `finish_create_index` can lazily
+    /// verify whether a relisted UUID already belonged unchanged to the same
+    /// logical index at the read snapshot.
+    dataset: Option<Table>,
 }
 
 /// Whether a fragment-reuse index would corrupt `index` rather than repair it.
@@ -603,11 +607,42 @@ struct UntaggedReuse {
     groups: HashSet<Arc<[u64]>>,
     /// Each recorded group's output fragments, mapped to its source ids.
     sources: HashMap<u32, Arc<[u64]>>,
+    /// Loaded untagged FRI history for version-aware segment remap checks.
+    details: Option<Arc<FragReuseIndexDetails>>,
+    /// True only when loaded from a live manifest by `load_untagged_reuse`.
+    loaded_from_manifest: bool,
+    /// Latest manifest live fragments captured alongside `manifest`.
+    latest_live_fragments: RoaringBitmap,
+    /// Latest manifest index metadata captured alongside `manifest`.
+    latest_manifest_indices: Vec<IndexMetadata>,
+    /// Latest manifest fragments captured alongside `manifest`.
+    latest_fragments: Arc<Vec<Fragment>>,
+    /// Fail-closed canonical vector index details compatibility predicate
+    /// supplied by [`crate::commit::CommitIndexHook::vector_details_compatibility_predicate`].
+    vector_details_compatible: fn(&prost_types::Any, &prost_types::Any) -> bool,
     /// The latest manifest, whose schema overlays are matched against.
     manifest: Arc<lance_table::format::Manifest>,
 }
 
 impl UntaggedReuse {
+    /// Whether an untagged FRI remap affects `segment`, failing closed when
+    /// manifest state or segment coverage is unknown.
+    fn remap_affects_segment(&self, segment: &IndexMetadata) -> bool {
+        if !self.loaded_from_manifest {
+            return true;
+        }
+        let Some(coverage) = segment.fragment_bitmap.as_ref() else {
+            return true;
+        };
+        self.details.as_deref().is_some_and(|details| {
+            crate::frag_reuse::frag_reuse_details_affect_segment(
+                details,
+                coverage,
+                segment.dataset_version,
+            )
+        })
+    }
+
     /// Whether every group of a rewrite is recorded, so it deferred its index
     /// remap and the record is still there to translate an index built before it.
     fn records(&self, groups: &[RewriteGroup]) -> bool {

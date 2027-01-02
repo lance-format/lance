@@ -497,7 +497,8 @@ pub trait DatasetIndexExt {
     ) -> Self::IndexBuilder<'a>;
 
     /// Create a read-only builder for constructing an uncommitted [`IndexSegment`]
-    /// from an immutable [`crate::Dataset`] without touching manifest index metadata.
+    /// from an immutable [`crate::Dataset`] without mutating manifest index metadata
+    /// (scalar builds also avoid reading manifest index metadata).
     fn index_segment_builder<'a>(
         &'a self,
         columns: &'a [&'a str],

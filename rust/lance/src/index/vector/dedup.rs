@@ -322,7 +322,7 @@ async fn plan(
                 meta.uuid
             )));
         }
-        for fragment in dataset.fragments().iter() {
+        for fragment in dataset.load_all_fragments().await?.iter() {
             if meta
                 .fragment_bitmap
                 .as_ref()

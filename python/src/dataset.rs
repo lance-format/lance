@@ -3829,7 +3829,10 @@ impl Dataset {
     #[pyo3(signature = (filter=None))]
     fn fragment_ids(&self, filter: Option<&Bound<'_, PyAny>>) -> PyResult<crate::bitmap::PyBitmap> {
         let Some(filter) = filter else {
-            return Ok(crate::bitmap::PyBitmap(self.ds.fragment_bitmap().clone()));
+            let live = rt()
+                .block_on(None, self.ds.load_fragment_bitmap())?
+                .infer_error()?;
+            return Ok(crate::bitmap::PyBitmap(Arc::new(live.into_owned())));
         };
         let filter = if let Ok(sql) = filter.cast::<PyString>() {
             ExprFilter::Sql(sql.to_str()?.to_owned())
@@ -3946,9 +3949,11 @@ impl Dataset {
         let candidates = filter
             .map(|filter| self.fragment_ids(Some(filter)))
             .transpose()?;
-        Ok(self
-            .ds
-            .iter_fragments()
+        let fragments = rt()
+            .block_on(None, self.ds.load_all_fragments())?
+            .infer_error()?;
+        Ok(fragments
+            .iter()
             .filter(|fragment| {
                 candidates
                     .as_ref()
@@ -3961,11 +3966,10 @@ impl Dataset {
     }
 
     fn get_fragment(self_: PyRef<'_, Self>, fragment_id: usize) -> PyResult<Option<FileFragment>> {
-        if let Some(fragment) = self_.ds.get_fragment(fragment_id) {
-            Ok(Some(FileFragment::new(fragment)))
-        } else {
-            Ok(None)
-        }
+        let fragment = rt()
+            .block_on(None, self_.ds.load_file_fragment(fragment_id))?
+            .infer_error()?;
+        Ok(fragment.map(FileFragment::new))
     }
 
     fn index_cache_entry_count(&self) -> PyResult<usize> {

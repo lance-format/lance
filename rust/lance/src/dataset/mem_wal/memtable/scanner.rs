@@ -39,6 +39,9 @@ mod exec;
 
 pub use builder::MemTableScanner;
 pub(crate) use builder::local_fts_query;
+#[cfg(test)]
+pub(crate) use exec::hashbrown_map_bytes;
+pub(crate) use exec::{TransientFtsIndexSpec, checked_hashbrown_map_bytes};
 
 /// The matches a plan checked for being their key's newest version: zero when
 /// every visible row was read instead.

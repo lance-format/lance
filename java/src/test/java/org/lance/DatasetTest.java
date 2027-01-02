@@ -135,6 +135,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
@@ -2024,7 +2025,13 @@ public class DatasetTest {
       TestUtils.ComplexTestDataset testDataset =
           new TestUtils.ComplexTestDataset(allocator, datasetPath);
       dataset = testDataset.createEmptyDataset();
+      // Resolve the constructors once, then reuse them from other attached threads.
       assertEquals(testDataset.getSchema(), dataset.getLanceSchema().asArrowSchema());
+      IntStream.range(0, 8)
+          .parallel()
+          .forEach(
+              ignored ->
+                  assertEquals(testDataset.getSchema(), dataset.getLanceSchema().asArrowSchema()));
     }
   }
 
@@ -4015,12 +4022,11 @@ public class DatasetTest {
           assertThrows(
               IllegalArgumentException.class,
               () -> current.takeBlobs(Arrays.asList(3L, 6L, 1L), "blobs"));
-      assertTrue(missingId.getMessage().contains("first missing row ID 6"));
+      assertTrue(missingId.getMessage().contains("first missing: [6]"));
       IllegalArgumentException addressAsId =
           assertThrows(
               IllegalArgumentException.class, () -> current.takeBlobs(originalAddresses, "blobs"));
-      assertTrue(
-          addressAsId.getMessage().contains("first missing row ID " + originalAddresses.get(0)));
+      assertTrue(addressAsId.getMessage().contains("first missing: [" + originalAddresses.get(0)));
       IllegalArgumentException missingIndex =
           assertThrows(
               IllegalArgumentException.class,
@@ -4037,7 +4043,7 @@ public class DatasetTest {
           assertThrows(
               IllegalArgumentException.class,
               () -> current.takeBlobs(Arrays.asList(3L, 0L, 1L), "blobs"));
-      assertTrue(deletedId.getMessage().contains("first missing row ID 0"));
+      assertTrue(deletedId.getMessage().contains("first missing: [0]"));
       UnsupportedOperationException deletedAddress =
           assertThrows(
               UnsupportedOperationException.class,

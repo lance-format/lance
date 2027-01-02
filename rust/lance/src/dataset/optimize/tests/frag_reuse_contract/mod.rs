@@ -96,6 +96,14 @@ async fn test_eager_compaction_over_a_pending_history_matches_the_table(
         IndexKind::LabelList,
         IndexKind::ListElement,
         IndexKind::NGram,
+        IndexKind::Fm,
+        IndexKind::MinHashLsh,
+        IndexKind::JsonBTree,
+        IndexKind::JsonBitmap,
+        IndexKind::JsonZoneMap,
+        IndexKind::JsonBloomFilter,
+        IndexKind::JsonNGram,
+        IndexKind::JsonFm,
         IndexKind::Inverted,
         IndexKind::IvfFlat
     )]
@@ -117,6 +125,14 @@ async fn test_indexed_queries_match_the_table_through_fragment_reuse(
         IndexKind::LabelList,
         IndexKind::ListElement,
         IndexKind::NGram,
+        IndexKind::Fm,
+        IndexKind::MinHashLsh,
+        IndexKind::JsonBTree,
+        IndexKind::JsonBitmap,
+        IndexKind::JsonZoneMap,
+        IndexKind::JsonBloomFilter,
+        IndexKind::JsonNGram,
+        IndexKind::JsonFm,
         IndexKind::IvfFlat
     )]
     kind: IndexKind,
@@ -233,4 +249,48 @@ async fn run_list_element_on_stable_row_ids() {
 async fn test_list_element_on_stable_row_ids_through_eager_compaction_and_cleanup() {
     // Boxed for CI clippy `large_futures`.
     Box::pin(run_list_element_on_stable_row_ids()).await;
+}
+
+async fn run_srid_deferred_compaction_and_cleanup(kind: IndexKind) {
+    let mut table = TestDataset::new(kind, HistoryForm::V0WithStableRowIds).await;
+    table.delete_where(|row| row.i % 5 == 0).await;
+    table.append(ROWS_PER_FRAGMENT).await;
+    table.create_index().await;
+    table.check("build").await;
+
+    let before = TestDataset::fragment_ids(table.dataset()).await;
+    table
+        .deferred_compaction(2 * ROWS_PER_FRAGMENT as usize)
+        .await;
+    let after = TestDataset::fragment_ids(table.dataset()).await;
+    assert!(before.iter().any(|(i, fragment)| after[i] != *fragment));
+    table.check("deferred compaction").await;
+    let history = table.history_len().await;
+    assert!(history > 0);
+
+    table.optimize().await;
+    table.check("optimize_indices").await;
+    table.remap().await;
+    table.check("remap").await;
+    table.trim().await;
+    assert!(table.history_len().await < history);
+    table.check("trim after remap").await;
+}
+
+#[rstest]
+#[tokio::test]
+async fn test_fm_minhash_json_on_stable_row_ids_through_deferred_compaction(
+    #[values(
+        IndexKind::Fm,
+        IndexKind::MinHashLsh,
+        IndexKind::JsonBTree,
+        IndexKind::JsonBitmap,
+        IndexKind::JsonZoneMap,
+        IndexKind::JsonBloomFilter,
+        IndexKind::JsonNGram,
+        IndexKind::JsonFm
+    )]
+    kind: IndexKind,
+) {
+    Box::pin(run_srid_deferred_compaction_and_cleanup(kind)).await;
 }

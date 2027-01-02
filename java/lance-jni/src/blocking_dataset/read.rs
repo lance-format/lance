@@ -84,16 +84,9 @@ fn inner_get_fragments<'local>(
     env: &mut JNIEnv<'local>,
     jdataset: JObject,
 ) -> Result<JObject<'local>> {
-    let fragments = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragments()
-    };
-    let fragments = fragments
-        .iter()
-        .map(|f| f.metadata().clone())
-        .collect::<Vec<Fragment>>();
-    export_vec(env, &fragments)
+    let dataset = clone_dataset(env, &jdataset)?;
+    let fragments = block_on(dataset.inner.load_all_fragments())?;
+    export_vec(env, fragments.iter())
 }
 
 #[unsafe(no_mangle)]
@@ -150,12 +143,10 @@ fn inner_get_fragment_statistics<'local>(
     jdataset: JObject,
     include_planning: bool,
 ) -> Result<JObject<'local>> {
-    let manifest = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        Arc::clone(&dataset.inner.manifest)
-    };
-    let fragments = manifest.fragments.as_slice();
+    let dataset = clone_dataset(env, &jdataset)?;
+    let manifest = &dataset.inner.manifest;
+    let fragments = block_on(dataset.inner.load_all_fragments())?;
+    let fragments = fragments.as_slice();
     let fragment_count = i32::try_from(fragments.len()).map_err(|_| {
         Error::runtime_error(format!(
             "Fragment statistics contain {} fragments, exceeding the Java array limit of {}",
@@ -181,7 +172,7 @@ fn inner_get_fragment_statistics<'local>(
         data_file_size_values.clear();
         row_split_supported_values.clear();
         for fragment in chunk {
-            let (physical_rows, can_split) = fragment_slice_planning_metadata(&manifest, fragment);
+            let (physical_rows, can_split) = fragment_slice_planning_metadata(manifest, fragment);
             physical_row_count_values.push(physical_rows.map_or(-1, |rows| rows as i64));
             row_split_supported_values.push(jboolean::from(can_split));
             let data_file_size = fragment.files.iter().try_fold(0_u64, |total, file| {
@@ -352,14 +343,10 @@ fn inner_get_fragment<'local>(
     jdataset: JObject,
     fragment_id: jint,
 ) -> Result<JObject<'local>> {
-    let fragment = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        // Java ints carry u32 fragment IDs by bit pattern; IDs >= 2^31 arrive as negative values.
-        dataset.inner.get_fragment((fragment_id as u32) as usize)
-    };
-    let obj = match fragment {
-        Some(f) => f.metadata().into_java(env)?,
+    let dataset = clone_dataset(env, &jdataset)?;
+    // Java ints carry u32 fragment IDs by bit pattern; IDs >= 2^31 arrive as negative values.
+    let obj = match block_on(dataset.inner.load_fragment(u64::from(fragment_id as u32)))? {
+        Some(f) => f.as_ref().into_java(env)?,
         None => JObject::default(),
     };
     Ok(obj)

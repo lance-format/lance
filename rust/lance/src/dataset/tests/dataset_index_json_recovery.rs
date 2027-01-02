@@ -3495,6 +3495,16 @@ mod zone_coverage_verification {
                 assert_eq!(cands.len(), 1);
             }
         }
+        if matches!(mode, HealthyMode::DeferredCompaction) {
+            let ver = reopened.manifest.version;
+            reopened
+                .optimize_indices(&OptimizeOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(reopened.manifest.version, ver + 1);
+            assert_plan_uses_index(&reopened, filter, name, true).await;
+            assert_eq!(scan_ids(&reopened, filter, false).await, vec![10]);
+        }
         assert_noop_optimize(&mut reopened, true).await;
         let ver = reopened.manifest.version;
         let named = OptimizeOptions::default()

@@ -582,6 +582,21 @@ def test_pydantic_passthrough_dump_aliases(tmp_path, write):
 @pytest.mark.parametrize(
     "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
 )
+def test_pydantic_float64_values(tmp_path, write):
+    class Row(BaseModel):
+        value: float
+
+    values = [1.0 + 2**-52, -0.0, sys.float_info.max, float("inf")]
+    rows = [Row(value=v) for v in values]
+    args = () if write is lance.write_dataset else (Row,)
+    ds = write(*args, rows, tmp_path, max_rows_per_file=2)
+    result = ds.to_table()["value"].to_numpy()
+    assert result.tobytes() == np.array(values, dtype=np.float64).tobytes()
+
+
+@pytest.mark.parametrize(
+    "write", [lance.write_dataset, lance.LanceDataset.from_pydantic_model]
+)
 @pytest.mark.parametrize("dtype", [pa.float32(), pa.float64()])
 def test_pydantic_wide_float_overflow(tmp_path, write, dtype):
     from pydantic import field_serializer
@@ -3095,6 +3110,24 @@ def test_take(tmp_path: Path):
     assert table2 == table1
 
 
+def test_take_numpy_positions(tmp_path: Path):
+    table = pa.table({"a": range(5)})
+    ds = lance.write_dataset(table, tmp_path)
+    positions = np.tile(np.array([4, 3, 0, 3], dtype=np.int32), 512)
+    for offsets in [positions[1:], positions[::-1], positions.astype(">i4")]:
+        assert ds.take(offsets) == table.take(offsets.tolist())
+
+    class CustomPositions(np.ndarray):
+        def __iter__(self):
+            return iter([1, 2])
+
+    assert ds.take(positions.view(CustomPositions)) == table.take([1, 2])
+    # Stable IDs are disabled and the table has one fragment.
+    expected = table.take(positions.tolist())
+    assert ds.take_row_ids(positions) == expected
+    assert ds.take_row_addrs(positions.astype(np.uint64)) == expected
+
+
 class _RowIdList(list):
     # A list's contents are its row ids, whatever its other attributes are.
     chunks = [pa.array([0], pa.uint64())]
@@ -3409,6 +3442,12 @@ def test_take_row_addrs_deleted_and_missing(tmp_path: Path):
             id="null_extension_scalar_in_list",
         ),
         pytest.param([0, -3], OverflowError, "position 1 is -3", id="negative_in_list"),
+        pytest.param(
+            np.array([0, -3] * 512),
+            OverflowError,
+            "position 1 is -3",
+            id="negative_in_numpy",
+        ),
         pytest.param(
             [0, _IntWithOtherIndex(-3)],
             OverflowError,
@@ -5836,6 +5875,22 @@ def test_create_from_commit(tmp_path: Path, as_transaction: bool):
     reopened = lance.dataset(base_dir, session=lance.Session())
     assert reopened.version == 1
     assert reopened.to_table().equals(table, check_metadata=True)
+
+
+def test_overwrite_rejects_invalid_initial_bases(tmp_path: Path):
+    table = pa.table({"id": [1, 2]})
+    dataset = lance.write_dataset(table, tmp_path)
+    base = lance.DatasetBasePath(str(tmp_path / "base"), id=1)
+    operation = lance.LanceOperation.Overwrite(
+        table.schema, [], initial_bases=[base, "invalid"]
+    )
+
+    with pytest.raises(TypeError, match="DatasetBasePath"):
+        lance.LanceDataset.commit(tmp_path, operation, read_version=dataset.version)
+
+    reopened = lance.dataset(tmp_path, session=lance.Session())
+    assert reopened.version == dataset.version
+    assert reopened.to_table() == table
 
 
 def test_strict_overwrite(tmp_path: Path):
@@ -11406,14 +11461,16 @@ def test_merge_insert_structured_analysis_empty_and_null(ids, indexed):
         ds.merge_insert("id").when_not_matched_insert_all().analyze_plan_report(source)
     )
     assert report["outcome"] == "complete"
-    if not indexed:
-        assert report["stats"]["num_inserted_rows"] == len(ids)
+    assert report["stats"]["num_inserted_rows"] == len(ids)
+    if indexed:
+        assert len(report["joins"]) == 1
+        assert report["joins"][0]["strategy"] == "index"
+        assert report["joins"][0]["partition_mode"] is None
     assert report["stats"]["num_updated_rows"] == 0
     assert report["fragments_touched"] == 0
     assert report["index_used"] == indexed
     assert ds.version == version
     assert ds.to_table() == data
-    # The current indexed writer discards null source keys. Report that same behavior.
     result = ds.merge_insert("id").when_not_matched_insert_all().execute(source)
     assert report["stats"]["num_inserted_rows"] == result["num_inserted_rows"]
 
@@ -12534,20 +12591,23 @@ def test_merge_insert_use_index():
     assert isinstance(plan, str)
     assert "MergeInsert" in plan
     # Should use hash join, not index scan
-    assert "HashJoinExec" in plan or "Join" in plan
+    assert "HashJoinExec" in plan
+    assert "IndexJoin" not in plan
 
-    # Test 2: use_index=True (default) should fail explain_plan with index present
+    # Test 2: use_index=True (default)
     builder_with_index = (
         dataset.merge_insert("id")
         .when_matched_update_all()
         .when_not_matched_insert_all()
         .use_index(True)  # Explicitly set to use index (though it's the default)
     )
+    plan = builder_with_index.explain_plan()
+    assert "IndexJoin" in plan
+    assert "HashJoinExec" not in plan
 
-    # With use_index=True and an index present, explain_plan should fail
-    with pytest.raises(Exception) as exc_info:
-        builder_with_index.explain_plan()
-    assert "does not support explain_plan" in str(exc_info.value)
+    legacy = builder_with_index.use_index_join(False).analyze_plan_report(source_data)
+    assert legacy["index_used"]
+    assert any(p["purpose"] == "index_probe" for p in legacy["subplans"])
 
     # Test 3: Verify actual execution works with no index
     result = builder_no_index.execute(source_data)
@@ -17207,6 +17267,20 @@ def test_overlay_writer_finish_without_writes_returns_none(
     assert _overlay_files_on_disk(base_dir, dataset) == set()
     with pytest.raises(RuntimeError, match="already been finished"):
         writer.finish()
+
+
+def test_overlay_writer_drop_discards_staged_file_when_cancelled(
+    tmp_path: Path, enable_unstable_data_overlay_files
+):
+    dataset = _overlay_writer_dataset(tmp_path)
+    writer = dataset.get_fragment(0).write_overlay(["val"])
+    assert _overlay_files_on_disk(tmp_path, dataset)
+
+    token = lance.CancelToken()
+    token.cancel()
+    with token:
+        del writer
+    assert _overlay_files_on_disk(tmp_path, dataset) == set()
 
 
 def test_overlay_writer_abort_discards_staged_file(

@@ -118,13 +118,30 @@ def test_consecutive_index_blocks(
     assert seen == set(range(total_rows))
 
 
+@pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
+@pytest.mark.parametrize(
+    "rank,world_size,error",
+    [
+        (0, 0, "^world_size must be positive"),
+        (-1, -1, "^world_size must be positive"),
+        (-1, 2, "^rank must satisfy"),
+        (2, 2, "^rank must satisfy"),
+    ],
+)
+def test_sharded_sampler_invalid_configuration(sampler_cls, rank, world_size, error):
+    with pytest.raises(ValueError, match=error):
+        sampler_cls(rank, world_size)
+
+
 @pytest.mark.parametrize(
     "rank,world_size,batch_size,total_rows,error",
     [
         (0, 0, 2, 5, "world_size"),
         (0, -1, 2, 5, "world_size"),
+        (-1, 0, -1, -1, "^world_size must be positive"),
         (-1, 4, 2, 5, "rank"),
         (4, 4, 2, 5, "rank"),
+        (4, 4, -1, -1, "^rank must satisfy"),
         (0, 4, 2, -1, "total_num_rows"),
         (0, 4, 0, 5, "batch_size"),
         (0, 4, -1, 5, "batch_size"),
@@ -441,6 +458,17 @@ def test_sharded_batch_sampler_even_batches_false_rejects_filter(tmp_path: Path)
     sampler = ShardedBatchSampler(0, 2, even_batches=False)
     with pytest.raises(ValueError, match="even_batches=False.*filter"):
         sampler(ds, batch_size=2, filter="id >= 0")
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+@pytest.mark.parametrize("filter", [None, "id >= 0"])
+def test_sharded_batch_sampler_rejects_nonpositive_batch_size(
+    tmp_path, batch_size, filter
+):
+    ds = lance.write_dataset(pa.table({"id": range(4)}), tmp_path / "data.lance")
+    sampler = ShardedBatchSampler(0, 2)
+    with pytest.raises(ValueError, match="batch_size must be positive"):
+        sampler(ds, batch_size=batch_size, filter=filter)
 
 
 @pytest.mark.parametrize("world_size", [3, 4])

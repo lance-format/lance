@@ -626,7 +626,16 @@ impl RowAddrSelection {
     fn is_subset_of(&self, other: Option<&Self>) -> bool {
         match (self, other) {
             (_, Some(Self::Full)) => true,
-            (Self::Partial(lhs), Some(Self::Partial(rhs))) => lhs.is_subset(rhs),
+            // roaring 0.11's `is_subset` checks a bitmap container against a run
+            // container one value at a time. That is the pairing a vector
+            // partition's stored rows (collected into bitmap containers) meet in
+            // a restricted deletion mask, whose fragments are inserted as ranges
+            // (run containers), so every probe walked the whole partition.
+            // Counting the intersection compares each pairing run- or word-wise.
+            (Self::Partial(lhs), Some(Self::Partial(rhs))) => {
+                let len = lhs.len();
+                len <= rhs.len() && lhs.intersection_len(rhs) == len
+            }
             (Self::Partial(lhs), None) => lhs.is_empty(),
             (Self::Full, Some(Self::Partial(rhs))) => rhs.is_full(),
             (Self::Full, None) => false,
@@ -1098,6 +1107,45 @@ impl RowAddrTreeMap {
         }
     }
 
+    /// Compact surviving `RoaringBitmap` fragments in place by replacing each
+    /// with an exact-capacity clone one fragment at a time, releasing any
+    /// excess `Vec<Container>` and `ArrayStore` capacity retained after in-place
+    /// subtraction or intersection.
+    ///
+    /// When `only_fragments` is `Some`, only fragments present in that set are
+    /// cloned, avoiding unnecessary temporary allocations for unaffected fragments.
+    #[doc(hidden)]
+    pub fn shrink_to_fit(&mut self, only_fragments: Option<&Self>) {
+        match only_fragments {
+            Some(affected) => {
+                if affected.inner.len() < self.inner.len() {
+                    for &frag_id in affected.inner.keys() {
+                        if let Some(RowAddrSelection::Partial(bitmap)) =
+                            self.inner.get_mut(&frag_id)
+                        {
+                            *bitmap = bitmap.clone();
+                        }
+                    }
+                } else {
+                    for (frag_id, selection) in self.inner.iter_mut() {
+                        if affected.inner.contains_key(frag_id)
+                            && let RowAddrSelection::Partial(bitmap) = selection
+                        {
+                            *bitmap = bitmap.clone();
+                        }
+                    }
+                }
+            }
+            None => {
+                for selection in self.inner.values_mut() {
+                    if let RowAddrSelection::Partial(bitmap) = selection {
+                        *bitmap = bitmap.clone();
+                    }
+                }
+            }
+        }
+    }
+
     /// Compute the serialized size of the set.
     pub fn serialized_size(&self) -> usize {
         // Starts at 4 because of the u32 num_entries
@@ -1165,6 +1213,45 @@ impl RowAddrTreeMap {
                     )));
                 }
                 let set = RoaringBitmap::deserialize_from(&buffer[..])?;
+                inner.insert(fragment, RowAddrSelection::Partial(set));
+            }
+        }
+        Ok(Self { inner })
+    }
+
+    /// Deserialize the set directly from a byte slice without copying each
+    /// fragment's Roaring payload into an intermediate `Vec<u8>` scratch buffer.
+    #[doc(hidden)]
+    pub fn deserialize_from_slice(bytes: &[u8]) -> Result<Self> {
+        let mut remaining = bytes;
+        let read_u32 = |buf: &mut &[u8]| -> Result<u32> {
+            if buf.len() < 4 {
+                return Err(Error::invalid_input(
+                    "unexpected EOF while deserializing row addr treemap".to_string(),
+                ));
+            }
+            let val = u32::from_le_bytes(buf[..4].try_into().unwrap());
+            *buf = &buf[4..];
+            Ok(val)
+        };
+        let num_entries = read_u32(&mut remaining)?;
+        let mut inner = BTreeMap::new();
+        for _ in 0..num_entries {
+            let fragment = read_u32(&mut remaining)?;
+            let bitmap_size = read_u32(&mut remaining)? as usize;
+            if bitmap_size == 0 {
+                inner.insert(fragment, RowAddrSelection::Full);
+            } else {
+                if remaining.len() < bitmap_size {
+                    let available = remaining.len();
+                    return Err(Error::invalid_input(format!(
+                        "row addr treemap declares a {bitmap_size} byte bitmap for \
+                         fragment {fragment} but only {available} bytes remain"
+                    )));
+                }
+                let (slice, rest) = remaining.split_at(bitmap_size);
+                remaining = rest;
+                let set = RoaringBitmap::deserialize_from(slice)?;
                 inner.insert(fragment, RowAddrSelection::Partial(set));
             }
         }
@@ -2218,6 +2305,34 @@ mod tests {
         let allow = RowAddrMask::from_allowed(sparse_allow);
         assert!(allow.selects_all(&rows(&[10_u64 << 32 | 19])));
         assert!(!allow.selects_all(&rows(&[10_u64 << 32 | 20])));
+
+        // A large partition's stored rows collect into bitmap containers, while
+        // a restricted deletion mask inserts each fragment as a range (run
+        // containers), with deleted rows removed from it.
+        const PARTITION_ROWS: u64 = 3 << 16;
+        let stored = (0..PARTITION_ROWS)
+            .map(|offset| 40_u64 << 32 | offset)
+            .collect::<RowAddrTreeMap>();
+        let mut live = RoaringBitmap::new();
+        live.insert_range(0..PARTITION_ROWS as u32);
+        let mut ranged = RowAddrTreeMap::new();
+        ranged.insert_bitmap(40, live.clone());
+        let allow = RowAddrMask::from_allowed(ranged);
+        assert!(allow.selects_all(&stored));
+        let mut past_fragment_end = stored.clone();
+        past_fragment_end.insert(40_u64 << 32 | PARTITION_ROWS);
+        assert!(!allow.selects_all(&past_fragment_end));
+        let mut retired_entry = stored.clone();
+        retired_entry.insert(39_u64 << 32);
+        assert!(!allow.selects_all(&retired_entry));
+        live.remove(70_000);
+        let mut with_deletion = RowAddrTreeMap::new();
+        with_deletion.insert_bitmap(40, live);
+        let allow = RowAddrMask::from_allowed(with_deletion);
+        assert!(!allow.selects_all(&stored));
+        let mut stored_live = stored;
+        stored_live.remove(40_u64 << 32 | 70_000);
+        assert!(allow.selects_all(&stored_live));
     }
 
     /// The in-place predicates agree with the allocating set operations.

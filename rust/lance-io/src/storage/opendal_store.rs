@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
-use futures::{StreamExt, TryStreamExt, future, stream::BoxStream};
+use futures::{StreamExt, TryStreamExt, future, stream, stream::BoxStream};
 use lance_derive::async_trait;
 use object_store::path::Path;
 use object_store::{
@@ -132,6 +132,22 @@ impl OpendalStore {
                 future::ready(offset.as_ref().is_none_or(|offset| meta.location > *offset))
             })
             .boxed()
+    }
+
+    async fn delete_file(&self, path: &Path) -> object_store::Result<()> {
+        object_store::ObjectStoreExt::delete(&self.inner, path)
+            .await
+            .map_err(|error| {
+                // Only a single-key request can prove which key was denied.
+                if let object_store::Error::Generic { source, .. } = &error
+                    && let Some(denial) = source.downcast_ref::<opendal::Error>()
+                    && denial.kind() == ErrorKind::PermissionDenied
+                    && !denial.is_temporary()
+                {
+                    return super::delete_permission_denied_os(path, error);
+                }
+                error
+            })
     }
 
     pub(super) fn directory_view(&self) -> Self {
@@ -380,29 +396,67 @@ impl OSObjectStore for OpendalStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         if !self.is_directory_view {
-            // The bridge deletes one key at a time but drops its path on
-            // Generic errors. Keep the key alongside the typed OpenDAL error.
-            let inner = self.inner.clone();
+            let store = self.clone();
+            let limit = self
+                .operator
+                .info()
+                .capability()
+                .delete_max_size
+                .unwrap_or(1);
+            if limit <= 1 || locations.size_hint().1 == Some(1) {
+                return locations
+                    .and_then(move |path| {
+                        let store = store.clone();
+                        async move {
+                            store.delete_file(&path).await?;
+                            Ok(path)
+                        }
+                    })
+                    .boxed();
+            }
+
+            // Flush on Pending as well as at the service limit. A producer may
+            // wait for a deletion before it supplies the next path.
             return locations
-                .and_then(move |location| {
-                    let inner = inner.clone();
+                .try_ready_chunks(limit)
+                .then(move |chunk| {
+                    let store = store.clone();
                     async move {
-                        object_store::ObjectStoreExt::delete(&inner, &location)
-                            .await
-                            .map_err(|error| {
-                                if let object_store::Error::Generic { source, .. } = &error
-                                    && let Some(denial) = source.downcast_ref::<opendal::Error>()
-                                    && denial.kind() == ErrorKind::PermissionDenied
-                                    // RetryLayer marks final denials as persistent.
-                                    && !denial.is_temporary()
-                                {
-                                    return super::delete_permission_denied_os(&location, error);
-                                }
-                                error
-                            })?;
-                        Ok(location)
+                        let (mut paths, input_error) = match chunk {
+                            Ok(paths) => (paths, None),
+                            Err(err) => (err.0, Some(err.1)),
+                        };
+                        let result = match paths.as_slice() {
+                            [] => Ok(()),
+                            [path] => store.delete_file(path).await,
+                            _ => {
+                                let keys = paths
+                                    .iter()
+                                    .map(AsRef::<str>::as_ref)
+                                    .map(opendal::raw::percent_decode_path);
+                                store.operator.delete_iter(keys).await.map_err(|error| {
+                                    object_store::Error::Generic {
+                                        store: "OpendalStore",
+                                        source: Box::new(error),
+                                    }
+                                })
+                            }
+                        };
+                        // OpenDAL exposes only the batch outcome. Never attribute
+                        // a batch error to a key or replay possible successes.
+                        if result.is_err() {
+                            paths.clear();
+                        }
+                        stream::iter(
+                            paths
+                                .into_iter()
+                                .map(Ok)
+                                .chain(result.err().map(Err))
+                                .chain(input_error.map(Err)),
+                        )
                     }
                 })
+                .flatten()
                 .boxed();
         }
         let operator = self.operator.clone();

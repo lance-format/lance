@@ -53,8 +53,9 @@ pub(crate) async fn verify_data_files(
 ) -> Result<()> {
     let dataset = open_dataset(&args.dataset, args.version).await?;
     writeln!(writer, "version: {}", dataset.version_id())?;
-    let files = dataset
-        .iter_fragments()
+    let resolved_fragments = dataset.load_all_fragments().await?;
+    let files = resolved_fragments
+        .iter()
         .flat_map(|fragment| fragment.files.iter().map(move |file| (fragment, file)));
     // Limit concurrent metadata reads as well as requests: each scheduler has
     // its own memory budget, independent of the object's store concurrency.
@@ -143,9 +144,10 @@ pub(crate) async fn repair_manifest(
     args: &LanceDatasetRepairArgs,
 ) -> Result<()> {
     let dataset = open_dataset(&args.dataset, None).await?;
+    let resolved_fragments = dataset.load_all_fragments().await?;
     let mut matched = vec![false; args.remove_data_files.len()];
     let mut fragment_ids = BTreeSet::new();
-    for fragment in dataset.iter_fragments() {
+    for fragment in resolved_fragments.iter() {
         for file in &fragment.files {
             let (_, path) = dataset.resolve_data_file_location(file).await?;
             for (query, matched) in args.remove_data_files.iter().zip(&mut matched) {
@@ -166,8 +168,8 @@ pub(crate) async fn repair_manifest(
     }
 
     writeln!(writer, "read_version: {}", dataset.version_id())?;
-    for fragment in dataset
-        .iter_fragments()
+    for fragment in resolved_fragments
+        .iter()
         .filter(|fragment| fragment_ids.contains(&fragment.id))
     {
         writeln!(
@@ -225,7 +227,8 @@ pub(crate) async fn locate_data_file(
     let mut previous_version = None;
     for version in versions {
         let historical = dataset.checkout_version(version.version).await?;
-        for fragment in historical.iter_fragments() {
+        let historical_fragments = historical.load_all_fragments().await?;
+        for fragment in historical_fragments.iter() {
             for file in &fragment.files {
                 let (_, path) = historical.resolve_data_file_location(file).await?;
                 if file_matches(&file.path, &path, &args.data_file) {

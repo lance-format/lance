@@ -274,12 +274,24 @@ pub async fn build_frag_reuse_rewrite_entry(
     // ReserveFragments; enforce that invariant here instead of trusting the
     // caller: no id 0, and no id that is already live in the manifest (the
     // transition's sources are live and are covered by the same rule).
-    let live_fragments: HashSet<u64> = dataset.fragments().iter().map(|frag| frag.id).collect();
-    let manifest_by_id: HashMap<u64, &Fragment> = dataset
-        .fragments()
+    let mut lookup_ids: Vec<u64> = transitions
         .iter()
+        .flat_map(|transition| transition.sources.iter().map(|digest| digest.id))
+        .chain(
+            covered_groups
+                .iter()
+                .flat_map(|group| group.new_fragments.iter().map(|frag| frag.id)),
+        )
+        .collect();
+    lookup_ids.sort_unstable();
+    lookup_ids.dedup();
+    let loaded_fragments = dataset.view().load_fragments(&lookup_ids).await?;
+    let manifest_by_id: HashMap<u64, &Fragment> = loaded_fragments
+        .iter()
+        .filter_map(Option::as_deref)
         .map(|frag| (frag.id, frag))
         .collect();
+    let live_fragments: HashSet<u64> = manifest_by_id.keys().copied().collect();
 
     for (group, transition) in covered_groups.iter().zip(transitions.iter()) {
         if group.old_fragments.len() != transition.sources.len() {
