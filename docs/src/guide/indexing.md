@@ -118,6 +118,10 @@ print(stats["num_indexed_rows"], stats["num_unindexed_rows"])
 | `results_are_row_addrs`                            | On datasets with stable row IDs, `True` means the segment stores row addresses (`(fragment_id << 32) \| offset`). This flag does not indicate FRI support. Without stable row IDs, row IDs and addresses coincide, so ignore this flag.                                                                                                 |
 | `minor_version`, `current_minor_version`, `behind` | The minor version of the layout the segment was written in, the minor version its index type writes now, and whether the segment is behind. Only a dataset that tracks minor versions (see `start_tracking_index_minor_versions()`) has segments behind; `optimize_indices(max_rows_to_upgrade=...)` rebuilds them within a row budget. |
 
+After an append, `num_segments_behind` can be zero even when `num_unindexed_rows` is positive. With `max_rows_to_upgrade`, Lance skips the usual pass over unindexed fragments. To [index the new rows](#maintain-indexes-after-appends), call `optimize_indices()` separately without this option.
+
+A minor version upgrade preserves the index version. It does not migrate segments from stable row IDs to row addresses.
+
 On a dataset with stable row IDs, [deferred compaction](compaction.md) requires every index to store row addresses and apply the fragment reuse index (FRI). This check covers the first requirement:
 
 ```python
