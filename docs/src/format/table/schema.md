@@ -186,9 +186,56 @@ Key-value pairs stored in a structured format.
 
 | Logical Type | Arrow Type | Description |
 |---|---|---|
-| `map` | `Map` | Key-value pairs (currently supports unordered keys only) |
+| `map` | `Map` | Key-value pairs with keys in arbitrary order |
+| `map:sorted` | `Map` | Key-value pairs with strictly ascending, unique keys; requires format version 2.3 or later |
 
-Maps have key and value types specified as child fields.
+Maps have key and value types specified as child fields. Both spellings use the
+same `entries` non-nullable struct child with a non-nullable `key` and a
+nullable `value`, and the same physical encoding.
+
+#### Sorted Map
+
+`map:sorted` requires format version 2.3 or later. Its keys are strictly
+ascending and unique in Arrow key-type order in every map value of every page of
+every fragment. Empty maps satisfy the requirement vacuously; the `entries.key`
+child is non-nullable, so null keys cannot occur.
+
+The rules below apply to any field, at any nesting depth, whose logical type is
+`map:sorted`:
+
+- A Lance file whose schema contains such a field, including an index file, must
+  use file version 2.3 or later.
+- A table whose schema contains such a field must have data storage version
+  (`Manifest.data_format.version`) 2.3 or later and must set
+  `FLAG_SORTED_MAP` (`2^27`) in both `reader_feature_flags` and
+  `writer_feature_flags`; see [Feature Flags](versioning.md#feature-flags).
+  A writer sets both bits in every commit whose schema contains such a field.
+  Once set, dropping the field, overwriting the table, restoring an older
+  version or cloning a version that sets them does not clear them. A half-set
+  manifest is invalid.
+- Writers must reject any batch whose keys are not strictly ascending and
+  unique rather than store it under `map:sorted`. Readers treat a violation as
+  invalid data. Adding `map:sorted` to an existing table is an upgrade: raise
+  the data storage version to 2.3, set both bits, and rewrite existing fragments
+  so their keys satisfy the requirement. Never relabel existing data in place.
+
+Readers reject a `map:sorted` field in a file below version 2.3, a manifest
+below version 2.3, and a manifest whose schema contains such a field but does
+not set both bits. No implementation may return a `Map` type with
+`keys_sorted = false` for a `map:sorted` field, since that silently drops the
+ordering promise.
+
+Lance releases that predate `map:sorted` cannot parse the spelling. A data
+storage version of 2.3 alone does not tell a client whether it can read the
+table, and older releases do not reject a commit on that basis; the feature flag
+refuses both read and write for clients that do not implement it. This guarantee
+covers only clients that enforce feature flags.
+
+For all structural rules a `map:sorted` field is a map field: the `entries`
+child is an atomic unit that cannot be projected independently, and field-id
+assignment, schema validation and blob/leaf placement treat it as a map. Any
+classification of logical types must classify both `map` and `map:sorted` as
+map types.
 
 ### Extension Types
 
@@ -589,4 +636,8 @@ When converting between logical types and Arrow types, Lance uses the following 
 | `Arrow::FixedSizeList(Element, Size)` | `fixed_size_list:type:size` |
 | `Arrow::FixedSizeBinary(Size)` | `fixed_size_binary:size` |
 | `Arrow::Dictionary(KeyType, ValueType)` | `dict:value_type:key_type:false` |
-| `Arrow::Map` | `map` |
+| `Arrow::Map(Entries, false)` | `map` |
+| `Arrow::Map(Entries, true)` | `map:sorted` |
+
+The `map:sorted` form requires format version 2.3 or later; see
+[Sorted Map](#sorted-map).

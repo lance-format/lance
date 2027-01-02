@@ -111,3 +111,18 @@ def test_requires_manual_edit_for_unsafe_block_body(tmp_path, capsys):
         captured = capsys.readouterr()
         assert "manual" in captured.err
         assert "rewrote 1" in captured.out
+
+
+def test_file_proto_declares_sorted_map_logical_type():
+    from pathlib import Path
+
+    from check_proto_comments import violations
+
+    path = Path(__file__).resolve().parents[1] / "protos" / "file.proto"
+    lines = path.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if "Logical type of the field" in line)
+    end = next(i for i, line in enumerate(lines) if "string logical_type = 5" in line)
+    block = "\n".join(lines[start:end])
+    assert '"map:sorted"' in block
+    assert "only in file version 2.3 or later" in block
+    assert list(violations(lines)) == []
