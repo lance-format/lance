@@ -247,3 +247,36 @@ def test_pydantic_explicit_schema_preserves_custom_key(tmp_path, custom_schema):
         [Reading(id=7, score=9)], tmp_path, schema=pydantic_to_schema(Reading)
     )
     assert ds.to_table()["id"].to_pylist() == [7]
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_pydantic_integer_float16_overflow(tmp_path, entry_point, nested):
+    import lance
+
+    class ScalarRow(BaseModel):
+        value: int
+
+    class ListRow(BaseModel):
+        value: list[int]
+
+    model = ListRow if nested else ScalarRow
+    dtype = pa.list_(pa.float16()) if nested else pa.float16()
+    schema = pa.schema([("value", dtype)])
+    write = lance.write_dataset
+    args = ()
+    if entry_point == "from_pydantic_model":
+        write = lance.LanceDataset.from_pydantic_model
+        args = (model,)
+
+    def row(value):
+        return model(value=[1, value] if nested else value)
+
+    ds = write(*args, [row(65504)], tmp_path, schema=schema)
+    expected = [[1.0, 65504.0]] if nested else [65504.0]
+    assert ds.to_table()["value"].to_pylist() == expected
+    version = ds.version
+    for value in [100000, -100000]:
+        with pytest.raises(ValueError, match=r"Floating-point overflow.*value"):
+            write(*args, [row(value)], tmp_path, schema=schema, mode="append")
+        assert lance.dataset(tmp_path).version == version
