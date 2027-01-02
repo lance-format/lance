@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::utils::test::{DatagenExt, FragmentCount, FragmentRowCount};
-use arrow_array::{record_batch, types::UInt64Type};
+use arrow_array::{UInt64Array, record_batch, types::UInt64Type};
 use datafusion::execution::memory_pool::MemoryConsumer;
 use lance_datagen::ByteCount;
 
@@ -1055,6 +1055,104 @@ async fn test_indexed_conditional_update_under_a_small_pool() {
     let (merged, stats) = job.execute_reader(reader).await.unwrap();
     assert_eq!(stats.num_updated_rows, 2);
     assert_eq!(merged.count_rows(None).await.unwrap(), 10_240);
+}
+
+/// Validating `_rowid` keys must not hide the provider's materialized size or
+/// scan statistics: a one-row update still builds on the small source when the
+/// target is far larger than the pool.
+#[tokio::test]
+async fn test_row_id_provider_preserves_build_side_under_small_pool() {
+    let reader = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .col("payload", array::rand_utf8(ByteCount::from(4096), false))
+        .into_reader_rows(RowCount::from(1024), BatchCount::from(1));
+    let ds = Arc::new(
+        Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                max_rows_per_file: 512,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let keyed = record_batch!(("key", UInt32, [1]), ("value", UInt32, [7])).unwrap();
+    let by_id = record_batch!((ROW_ID, UInt64, [1]), ("value", UInt32, [7])).unwrap();
+    for (key, source) in [("key", keyed), (ROW_ID, by_id)] {
+        let mut job = MergeInsertBuilder::try_new(ds.clone(), vec![key.to_owned()])
+            .unwrap()
+            .when_matched(WhenMatched::UpdateAll)
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .write_mode(MergeInsertWriteMode::RewriteRows)
+            .try_build()
+            .unwrap();
+        job.spill_execution_options.mem_pool_size = Some(2 * MIB);
+        job.spill_session_context = new_session_context(&job.spill_execution_options);
+        let provider: Arc<dyn TableProvider> =
+            Arc::new(MemTable::try_new(source.schema(), vec![vec![source]]).unwrap());
+        let output = job
+            .execute_uncommitted_provider(provider)
+            .await
+            .unwrap_or_else(|err| {
+                panic!("one-row update on {key} should fit a 2 MiB pool: {err:?}")
+            });
+        assert_eq!(output.stats.num_updated_rows, 1);
+    }
+}
+
+/// The same wrapped provider still rejects null `_rowid` values instead of
+/// letting the optimizer drop them from the join.
+#[tokio::test]
+async fn test_row_id_provider_rejects_null_values() {
+    let reader = lance_datagen::gen_batch()
+        .col("key", array::step::<UInt32Type>())
+        .col("value", array::step::<UInt32Type>())
+        .into_reader_rows(RowCount::from(4), BatchCount::from(1));
+    let ds = Arc::new(
+        Dataset::write(
+            reader,
+            "memory://",
+            Some(WriteParams {
+                enable_stable_row_ids: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    let source = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new(ROW_ID, DataType::UInt64, true),
+            Field::new("value", DataType::UInt32, true),
+        ])),
+        vec![
+            Arc::new(UInt64Array::from(vec![None, Some(1)])),
+            Arc::new(UInt32Array::from(vec![7, 8])),
+        ],
+    )
+    .unwrap();
+    let mut job = MergeInsertBuilder::try_new(ds, vec![ROW_ID.to_owned()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteRows)
+        .try_build()
+        .unwrap();
+    job.spill_execution_options.mem_pool_size = Some(2 * MIB);
+    job.spill_session_context = new_session_context(&job.spill_execution_options);
+    let provider: Arc<dyn TableProvider> =
+        Arc::new(MemTable::try_new(source.schema(), vec![vec![source]]).unwrap());
+    let Err(error) = job.execute_uncommitted_provider(provider).await else {
+        panic!("a null _rowid must not be silently skipped")
+    };
+    assert!(
+        format!("{error:?}").contains("row IDs cannot be null"),
+        "{error:?}"
+    );
 }
 
 /// The estimated build size of an in-memory source with a variable-width
