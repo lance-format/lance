@@ -5,6 +5,26 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 
 use super::*;
 
+#[test]
+fn exclusive_limit_handles_cancellation_near_zero() {
+    // Adding 2^-53 to 1.0 rounds to 1.0 in f64. A short ULP walk from
+    // the real-valued difference (zero) cannot reach the last rejected f32.
+    let half_ulp = 2.0_f32.powi(-53);
+    for (remaining, expected) in [
+        (1.0_f64.next_down(), 2.0 * half_ulp),
+        (1.0, half_ulp),
+        (1.0_f64.next_up(), -half_ulp),
+    ] {
+        let limit = exclusive_partial_score_limit(remaining, 1.0, 1.0).unwrap();
+        assert_eq!(limit, expected);
+        let rejects = |score| {
+            score_sum_cannot_compete(score, remaining, 1.0, 1.0, CompetitiveFloorMode::Exclusive)
+        };
+        assert!(rejects(limit));
+        assert!(!rejects(limit.next_up()));
+    }
+}
+
 /// `exclusive_partial_score_limit` must agree with `score_sum_cannot_compete`
 /// for every f32 partial score: scores at or below the limit are rejected,
 /// scores above it compete. Sweeps ULP neighbourhoods of the boundary plus

@@ -18,8 +18,8 @@ use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_smallvec};
 use crate::scalar::inverted::{DocInfo, FtsSearchMemory, RawDocInfo};
 
 use super::bounds::{
-    CompetitiveFloorMode, score_sum_cannot_compete, score_sum_upper_bound,
-    score_sum_upper_bound_factor,
+    CompetitiveFloorMode, exclusive_partial_score_limit, score_sum_cannot_compete,
+    score_sum_upper_bound, score_sum_upper_bound_factor,
 };
 use super::collector::TopKCollector;
 use super::doc_source::{DocCandidate, WandDocuments};
@@ -62,7 +62,33 @@ impl PostingIterator {
                     // exclusive logical access while decoding and scoring the block.
                     let compressed =
                         unsafe { &mut *self.ensure_compressed_block_ptr(list, block_idx) };
-                    for offset in block_offset..compressed.doc_ids.len() {
+                    // Only gather complete groups inside the current window. The scalar
+                    // tail below also positions the cursor on the first excluded doc.
+                    let mut offset = block_offset;
+                    while let Some(ids) = compressed.doc_ids[offset..].first_chunk::<8>() {
+                        if u64::from(ids[7]) > up_to {
+                            break;
+                        }
+                        let freqs = &compressed.freqs[offset..offset + 8];
+                        let scores = match norm_k {
+                            Some((norms, cache)) => score_eight(
+                                |i| cache[norms[ids[i] as usize] as usize],
+                                |i, norm| {
+                                    self.query_weight * bm25_doc_weight_with_norm(freqs[i], norm)
+                                },
+                            ),
+                            None => score_eight(
+                                |i| docs.scoring_num_tokens(ids[i]),
+                                |i, len| self.query_weight * scorer.doc_weight(freqs[i], len),
+                            ),
+                        };
+                        for i in 0..8 {
+                            let slot = (u64::from(ids[i]) - window_min) as usize;
+                            acc.add(clause_idx, slot, scores[i], freqs[i])?;
+                        }
+                        offset += 8;
+                    }
+                    for offset in offset..compressed.doc_ids.len() {
                         let doc_id = compressed.doc_ids[offset];
                         if u64::from(doc_id) > up_to {
                             self.index = (block_idx << shift) + offset;
@@ -222,6 +248,14 @@ impl WindowAccumulator {
         })
     }
 
+    // Keep memory reservation off the common per-hit accumulation path.
+    #[cold]
+    fn push_overflow(&mut self, idx: usize, freq: u32) -> Result<()> {
+        reserve_smallvec(&mut self.overflow_freqs, 1, self.memory.as_ref())?;
+        self.overflow_freqs.push((idx, freq));
+        Ok(())
+    }
+
     #[inline]
     fn add(&mut self, clause_idx: usize, slot: usize, score: f32, freq: u32) -> Result<()> {
         self.scores[slot] += score;
@@ -231,8 +265,7 @@ impl WindowAccumulator {
             self.freqs[idx] = freq as u16;
         } else {
             self.freqs[idx] = u16::MAX;
-            reserve_smallvec(&mut self.overflow_freqs, 1, self.memory.as_ref())?;
-            self.overflow_freqs.push((idx, freq));
+            self.push_overflow(idx, freq)?;
         }
         if self.mask_words == 1 {
             self.touched[slot] |= 1u64 << clause_idx;
@@ -1090,25 +1123,103 @@ fn bm25_tf_from_caches(
     Some(query_weight * bm25_doc_weight_with_norm(freq, cache[norms[doc as usize] as usize]))
 }
 
+/// The collector does not advance during this pass, so the floor and
+/// optional bound are fixed. Invert the widened comparison once per batch,
+/// then visit the surviving lanes from low to high to preserve posting order.
+#[inline]
+fn for_each_competitive_hit(
+    mut hits: &[(u64, u32)],
+    mut scores: &[f32],
+    remaining: f64,
+    floor: f32,
+    factor: f64,
+    mode: CompetitiveFloorMode,
+    mut visit: impl FnMut((u64, u32), f32),
+) {
+    debug_assert_eq!(hits.len(), scores.len());
+    // Match score_sum_cannot_compete: an inclusive floor still admits ties.
+    // Use the scalar predicate for exceptional inputs and partial groups.
+    if floor > 0.0 && floor.is_finite() && hits.len() >= 8 {
+        let cutoff = if mode.is_inclusive() {
+            floor.next_down()
+        } else {
+            floor
+        };
+        if let Some(limit) = exclusive_partial_score_limit(remaining, cutoff, factor) {
+            let (groups, tail) = hits.as_chunks::<8>();
+            let (values, rest) = scores.as_chunks::<8>();
+            for (group, block) in groups.iter().zip(values) {
+                let mut rejected = 0u8;
+                for (i, &score) in block.iter().enumerate() {
+                    rejected |= u8::from(score <= limit) << i;
+                }
+                let mut keep = !rejected;
+                while keep != 0 {
+                    let i = keep.trailing_zeros() as usize;
+                    visit(group[i], block[i]);
+                    keep &= keep - 1;
+                }
+            }
+            hits = tail;
+            scores = rest;
+        }
+    }
+    for (&hit, &score) in hits.iter().zip(scores) {
+        if !cannot_compete(score, remaining, floor, factor, mode) {
+            visit(hit, score);
+        }
+    }
+}
+
+// Gather document data before the arithmetic so independent scores can
+// vectorize without changing the order of operations within a document.
+#[inline]
+fn score_eight<T: Copy>(lookup: impl Fn(usize) -> T, score: impl Fn(usize, T) -> f32) -> [f32; 8] {
+    let values: [T; 8] = std::array::from_fn(lookup);
+    std::array::from_fn(|i| score(i, values[i]))
+}
+
 fn bulk_bm25_tf(
     query_weight: f32,
     hits: &[(u64, u32)],
     quantized: Option<(&[u8], &[f32; 256])>,
-    fallback: impl Fn(u64, u32) -> f32,
+    doc_length: impl Fn(u64) -> u32,
+    doc_weight: impl Fn(u32, u32) -> f32,
     out: &mut Vec<f32>,
 ) {
+    #[inline]
+    fn append_scores<T: Copy>(
+        hits: &[(u64, u32)],
+        lookup: impl Fn(u64) -> T,
+        score: impl Fn(u32, T) -> f32,
+        out: &mut Vec<f32>,
+    ) {
+        let (chunks, tail) = hits.as_chunks::<8>();
+        for chunk in chunks {
+            let scores = score_eight(|i| lookup(chunk[i].0), |i, value| score(chunk[i].1, value));
+            out.extend_from_slice(&scores);
+        }
+        for &(doc, freq) in tail {
+            out.push(score(freq, lookup(doc)));
+        }
+    }
+
     out.clear();
     out.reserve(hits.len());
     if let Some((norms, cache)) = quantized {
-        for &(doc, freq) in hits {
-            out.push(
-                query_weight * bm25_doc_weight_with_norm(freq, cache[norms[doc as usize] as usize]),
-            );
-        }
-        return;
-    }
-    for &(doc, freq) in hits {
-        out.push(fallback(doc, freq));
+        append_scores(
+            hits,
+            |doc| cache[norms[doc as usize] as usize],
+            |freq, norm| query_weight * bm25_doc_weight_with_norm(freq, norm),
+            out,
+        );
+    } else {
+        append_scores(
+            hits,
+            doc_length,
+            |freq, len| query_weight * doc_weight(freq, len),
+            out,
+        );
     }
 }
 
@@ -1577,29 +1688,24 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             essential_weight,
             hits,
             norm_k_ref,
-            |doc, freq| {
-                essential_weight
-                    * self
-                        .scorer
-                        .doc_weight(freq, self.documents.scoring_num_tokens(doc as u32))
-            },
+            |doc| self.documents.scoring_num_tokens(doc as u32),
+            |freq, len| self.scorer.doc_weight(freq, len),
             &mut scratch.raw_scores,
         );
-        for (hit, &score) in hits.iter().zip(scratch.raw_scores.iter()) {
-            *num_comparisons += 1;
-            if cannot_compete(
-                score,
-                total_non_essential_bound,
-                self.threshold,
-                total_sum_upper_bound_factor,
-                self.floor_mode,
-            ) {
-                continue;
-            }
-            scratch.docs.push(hit.0);
-            scratch.ess_scores.push(score);
-            scratch.ess_freqs.push(hit.1);
-        }
+        *num_comparisons += hits.len();
+        for_each_competitive_hit(
+            hits,
+            &scratch.raw_scores,
+            total_non_essential_bound,
+            self.threshold,
+            total_sum_upper_bound_factor,
+            self.floor_mode,
+            |(doc, freq), score| {
+                scratch.docs.push(doc);
+                scratch.ess_scores.push(score);
+                scratch.ess_freqs.push(freq);
+            },
+        );
         if scratch.docs.is_empty() {
             return Ok(false);
         }
@@ -1879,6 +1985,70 @@ mod tests {
     }
 
     #[test]
+    fn window_scoring_resumes_at_the_first_excluded_doc() {
+        use super::super::tests::generate_impact_posting_list_with_freqs_and_block_size;
+        use crate::scalar::inverted::{DocSet, LEGACY_BLOCK_SIZE, scorer::MemBM25Scorer};
+
+        let scorer = MemBM25Scorer::new(5000, 100, Default::default());
+        let cache = std::array::from_fn(|i| 0.3 + i as f32 * 0.01);
+        for size in [LEGACY_BLOCK_SIZE, MAX_POSTING_BLOCK_SIZE] {
+            let n = size + 17;
+            let mut docs = DocSet::default();
+            let freqs: Vec<u32> = (0..n)
+                .map(|i| if i % 11 == 0 { 65537 } else { 1 + i as u32 % 7 })
+                .collect();
+            let lengths: Vec<_> = freqs
+                .iter()
+                .enumerate()
+                .map(|(i, f)| f + i as u32)
+                .collect();
+            for (i, &len) in lengths.iter().enumerate() {
+                docs.append(i as u64, len);
+            }
+            let norms: Vec<_> = (0..n).map(|i| i as u8).collect();
+            for norm_k in [None, Some((norms.as_slice(), &cache))] {
+                let list = generate_impact_posting_list_with_freqs_and_block_size(
+                    (0..n as u32).collect(),
+                    freqs.clone(),
+                    lengths.clone(),
+                    size,
+                );
+                let mut posting =
+                    PostingIterator::with_query_weight("term".into(), 0, 0, 0.7, list, n);
+                let mut first = 0;
+                for end in [7, 15, 24, size - 3, size + 9, n] {
+                    let mut acc = WindowAccumulator::new(2, None).unwrap();
+                    posting
+                        .collect_window_scores(
+                            first as u64,
+                            end as u64 - 1,
+                            1,
+                            &docs,
+                            &scorer,
+                            norm_k,
+                            &mut acc,
+                        )
+                        .unwrap();
+                    for i in first..end {
+                        let score = match norm_k {
+                            Some(_) => {
+                                bm25_doc_weight_with_norm(freqs[i], cache[norms[i] as usize])
+                            }
+                            None => scorer.doc_weight(freqs[i], lengths[i]),
+                        };
+                        let slot = i - first;
+                        assert_eq!(acc.scores[slot].to_bits(), (0.7 * score).to_bits());
+                        assert_eq!(acc.iter_touched(slot).collect::<Vec<_>>(), [(1, freqs[i])]);
+                    }
+                    assert_eq!(acc.touched[end - first], 0);
+                    assert_eq!(posting.current_doc_id(), (end < n).then_some(end as u64));
+                    first = end;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn test_window_accumulator_roundtrip_and_multi_window_reuse() {
         for num_clauses in [1usize, 2, 4, 16, 64, 65, 130] {
             let mut acc = WindowAccumulator::new(num_clauses, None).unwrap();
@@ -2012,6 +2182,157 @@ mod tests {
             }
             assert_eq!(pool.reserved(), 0);
         }
+    }
+
+    #[test]
+    fn competitive_hit_masks_match_scalar_in_posting_order() {
+        let hits: Vec<_> = (0..32)
+            .map(|i| ((1u64 << 32) + i as u64, 100 + i))
+            .collect();
+        let check = |scores: &[f32], remaining, floor, factor, mode| {
+            let hits = &hits[..scores.len()];
+            let expected: Vec<_> = hits
+                .iter()
+                .copied()
+                .zip(scores.iter().copied())
+                .filter(|&(_, s)| !cannot_compete(s, remaining, floor, factor, mode))
+                .map(|(hit, score)| (hit, score.to_bits()))
+                .collect();
+            let mut actual = Vec::new();
+            for_each_competitive_hit(
+                hits,
+                scores,
+                remaining,
+                floor,
+                factor,
+                mode,
+                |hit, score| {
+                    actual.push((hit, score.to_bits()));
+                },
+            );
+            assert_eq!(
+                actual, expected,
+                "{mode:?}, floor={floor}, remaining={remaining}"
+            );
+        };
+
+        for mode in [
+            CompetitiveFloorMode::Exclusive,
+            CompetitiveFloorMode::Inclusive,
+        ] {
+            let rejected = if mode.is_inclusive() {
+                0.5f32.next_down()
+            } else {
+                0.5
+            };
+            for mask in 0u32..256 {
+                // Invert the tie-boundary pattern in the second group.
+                let scores: [f32; 16] = std::array::from_fn(|i| {
+                    if (mask & (1 << (i % 8)) != 0) ^ (i >= 8) {
+                        rejected
+                    } else {
+                        rejected.next_up()
+                    }
+                });
+                check(&scores, 0.0, 0.5, 1.0, mode);
+            }
+            for floor in [
+                0.0,
+                f32::from_bits(1),
+                0.75,
+                1.0,
+                f32::MAX,
+                f32::INFINITY,
+                f32::NAN,
+            ] {
+                let scores = [
+                    floor.next_down(),
+                    floor,
+                    floor.next_up(),
+                    0.0,
+                    0.5f32.next_down(),
+                    0.5,
+                    0.5f32.next_up(),
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                    -0.0,
+                    -0.25,
+                    -1.0,
+                    0.75,
+                    1.0,
+                    2.0,
+                ];
+                for n in 0..=scores.len() {
+                    for remaining in [0.0, 0.25, 0.5, f64::INFINITY] {
+                        for factor in [1.0, score_sum_upper_bound_factor(3)] {
+                            check(&scores[..n], remaining, floor, factor, mode);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_bulk_bm25_tf_matches_scalar_bits_and_preserves_order() {
+        let norms: Vec<u8> = (0..=255).rev().collect();
+        let cache = std::array::from_fn(|code| 0.3 + 0.9 * code as f32 / 71.5);
+        let freqs = [1, 2, 7, 63, 64, 16_777_217, 1 << 31, u32::MAX];
+        let hits: Vec<_> = (0..256)
+            .map(|i| (i as u64, freqs[i % freqs.len()]))
+            .collect();
+        let mut out = vec![f32::NAN];
+        for weight in [0.0, f32::from_bits(1), 0.6371, 10.0] {
+            for n in (0..=17).chain([31, 127, 128, 129, 255, 256, 1, 0]) {
+                let batch = &hits[..n];
+                bulk_bm25_tf(
+                    weight,
+                    batch,
+                    Some((&norms, &cache)),
+                    |_| panic!("cached norms must bypass length lookup"),
+                    |_, _| panic!("cached norms must bypass the scorer"),
+                    &mut out,
+                );
+                let expected = batch.iter().map(|&(doc, freq)| {
+                    let norm = cache[norms[doc as usize] as usize];
+                    (weight * bm25_doc_weight_with_norm(freq, norm)).to_bits()
+                });
+                assert!(out.iter().map(|s| s.to_bits()).eq(expected), "len={n}");
+            }
+        }
+
+        // A custom scorer may have no BM25 factorization. It must receive
+        // the original doc IDs and frequencies exactly once, in order.
+        let hits: Vec<_> = hits.iter().map(|&(d, f)| (d + (1 << 32), f)).collect();
+        let loads = std::cell::Cell::new(0);
+        let calls = std::cell::Cell::new(0);
+        let batch = &hits[..19];
+        bulk_bm25_tf(
+            0.25,
+            batch,
+            None,
+            |doc| {
+                let i = loads.get();
+                assert_eq!(doc, batch[i].0);
+                loads.set(i + 1);
+                i as u32
+            },
+            |freq, len| {
+                let i = calls.get();
+                assert_eq!((freq, len), (batch[i].1, i as u32));
+                calls.set(i + 1);
+                -(i as f32)
+            },
+            &mut out,
+        );
+        assert_eq!(loads.get(), batch.len());
+        assert_eq!(calls.get(), batch.len());
+        assert!(
+            out.iter()
+                .copied()
+                .eq((0..batch.len()).map(|i| -0.25 * i as f32))
+        );
     }
 
     #[test]
