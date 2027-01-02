@@ -2107,3 +2107,723 @@ async fn test_delete_if_keeps_a_narrowing_cast() {
         .unwrap();
     assert_eq!(stats.num_deleted_rows, 0);
 }
+
+#[derive(Clone, Copy, Debug)]
+enum ConditionalUpdateKind {
+    SqlTarget,
+    ExprTarget,
+    SqlSourceOnly,
+    ExprSourceOnly,
+}
+
+impl ConditionalUpdateKind {
+    fn build(self, ds: &Dataset) -> WhenMatched {
+        match self {
+            Self::SqlTarget => {
+                WhenMatched::update_if(ds, "source.version > target.version").unwrap()
+            }
+            Self::ExprTarget => WhenMatched::update_if_expr(
+                logical_expr::col("source.version").gt(logical_expr::col("target.version")),
+            ),
+            Self::SqlSourceOnly => WhenMatched::update_if(ds, "source.version > 10").unwrap(),
+            Self::ExprSourceOnly => WhenMatched::update_if_expr(
+                logical_expr::col("source.version").gt(logical_expr::lit(10i32)),
+            ),
+        }
+    }
+}
+
+fn split_source_batches(batch: RecordBatch, split: bool) -> Vec<RecordBatch> {
+    if !split || batch.num_rows() <= 1 {
+        vec![batch]
+    } else {
+        (0..batch.num_rows())
+            .map(|row| batch.slice(row, 1))
+            .collect()
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_conditional_update_duplicate_source_matches(
+    #[values(true, false)] use_index: bool,
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    behavior: SourceDedupeBehavior,
+    #[values(
+        ConditionalUpdateKind::SqlTarget,
+        ConditionalUpdateKind::ExprTarget,
+        ConditionalUpdateKind::SqlSourceOnly,
+        ConditionalUpdateKind::ExprSourceOnly
+    )]
+    kind: ConditionalUpdateKind,
+    #[values(false, true)] split_batches: bool,
+) {
+    // (source_versions, expected_version_under_first_seen, expected_updated_under_first_seen)
+    let cases = [
+        ([9, 11], 10, 0_u64),
+        ([11, 9], 11, 1_u64),
+        ([9, 8], 10, 0_u64),
+    ];
+
+    for (versions, expected_version, expected_updated) in cases {
+        let target = record_batch!(("key", Int32, [1]), ("version", Int32, [10])).unwrap();
+        let mut ds = InsertBuilder::new("memory://")
+            .execute(vec![target])
+            .await
+            .unwrap();
+        ds.create_index(
+            &["key"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        let ds = Arc::new(ds);
+        let initial_version = ds.latest_version_id().await.unwrap();
+
+        let source = record_batch!(
+            ("key", Int32, [1, 1]),
+            ("version", Int32, versions.to_vec())
+        )
+        .unwrap();
+        let batches = split_source_batches(source, split_batches);
+        let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+            .unwrap()
+            .when_matched(kind.build(&ds))
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .use_index(use_index)
+            .source_dedupe_behavior(behavior)
+            .try_build()
+            .unwrap()
+            .execute_batches(batches)
+            .await;
+
+        match behavior {
+            SourceDedupeBehavior::Fail => {
+                let err = result.unwrap_err().to_string();
+                assert!(
+                    err.contains("Ambiguous merge inserts"),
+                    "use_index={use_index}, kind={kind:?}, split={split_batches}, versions={versions:?}: {err}"
+                );
+                assert_eq!(ds.latest_version_id().await.unwrap(), initial_version);
+                let after = ds.scan().try_into_batch().await.unwrap();
+                assert_eq!(after["version"].as_primitive::<Int32Type>().values(), &[10]);
+            }
+            SourceDedupeBehavior::FirstSeen => {
+                let (updated_ds, stats) = result.unwrap();
+                assert_eq!(
+                    stats.num_updated_rows, expected_updated,
+                    "use_index={use_index}, kind={kind:?}, split={split_batches}, versions={versions:?}"
+                );
+                assert_eq!(
+                    stats.num_skipped_duplicates, 1,
+                    "use_index={use_index}, kind={kind:?}, split={split_batches}, versions={versions:?}"
+                );
+                assert_eq!(stats.num_deleted_rows, 0);
+                let after = updated_ds.scan().try_into_batch().await.unwrap();
+                assert_eq!(
+                    after["version"].as_primitive::<Int32Type>().values(),
+                    &[expected_version]
+                );
+            }
+        }
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_conditional_update_erroring_duplicate_guard(
+    #[values(true, false)] use_index: bool,
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    behavior: SourceDedupeBehavior,
+    #[values(false, true)] source_only: bool,
+    #[values(false, true)] split_batches: bool,
+) {
+    let target = record_batch!(("key", Int32, [1]), ("big", Int64, [10i64])).unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    ds.create_index(
+        &["key"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+
+    let condition = if source_only {
+        "CAST(source.big AS INT) > 10"
+    } else {
+        "CAST(source.big AS INT) > target.big"
+    };
+    let source = record_batch!(("key", Int32, [1, 1]), ("big", Int64, [9i64, 1i64 << 40])).unwrap();
+    let batches = split_source_batches(source, split_batches);
+    let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, condition).unwrap())
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index(use_index)
+        .source_dedupe_behavior(behavior)
+        .try_build()
+        .unwrap()
+        .execute_batches(batches)
+        .await;
+
+    match behavior {
+        SourceDedupeBehavior::Fail => {
+            let err = result.unwrap_err().to_string();
+            assert!(
+                err.contains("Ambiguous merge inserts"),
+                "duplicate must fail before evaluating cast: {err}"
+            );
+            assert!(
+                !err.contains("Can't cast value"),
+                "narrowing cast on duplicate must not fire first: {err}"
+            );
+            let after = ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(
+                after["big"]
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values(),
+                &[10]
+            );
+        }
+        SourceDedupeBehavior::FirstSeen => {
+            let (updated_ds, stats) = result.unwrap();
+            assert_eq!(stats.num_updated_rows, 0);
+            assert_eq!(stats.num_skipped_duplicates, 1);
+            let after = updated_ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(
+                after["big"]
+                    .as_primitive::<arrow_array::types::Int64Type>()
+                    .values(),
+                &[10]
+            );
+        }
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_conditional_update_duplicate_targets_and_composite_null_keys(
+    #[values(true, false)] use_index: bool,
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    behavior: SourceDedupeBehavior,
+) {
+    // 1) Duplicate target rows: num_skipped_duplicates must count skipped source
+    // rows (2), not duplicate target match pairs (4).
+    let target = record_batch!(("key", Int32, [1, 1]), ("version", Int32, [10, 10])).unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    ds.create_index(
+        &["key"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+
+    let batch1 = record_batch!(("key", Int32, [1]), ("version", Int32, [9])).unwrap();
+    let batch2 = record_batch!(("key", Int32, [1, 1]), ("version", Int32, [11, 12])).unwrap();
+    let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, "source.version > target.version").unwrap())
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index(use_index)
+        .source_dedupe_behavior(behavior)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![batch1, batch2])
+        .await;
+
+    match behavior {
+        SourceDedupeBehavior::Fail => {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Ambiguous merge inserts"), "{err}");
+            let after = ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(
+                after["version"].as_primitive::<Int32Type>().values(),
+                &[10, 10]
+            );
+        }
+        SourceDedupeBehavior::FirstSeen => {
+            let (updated_ds, stats) = result.unwrap();
+            assert_eq!(stats.num_updated_rows, 0);
+            assert_eq!(stats.num_skipped_duplicates, 2);
+            let after = updated_ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(
+                after["version"].as_primitive::<Int32Type>().values(),
+                &[10, 10]
+            );
+        }
+    }
+
+    // 2) Composite key with NULLs and an all-duplicate batch under FirstSeen.
+    if behavior == SourceDedupeBehavior::FirstSeen {
+        let target = record_batch!(
+            ("k1", Int32, [Some(1)]),
+            ("k2", Int32, [Some(1)]),
+            ("version", Int32, [10])
+        )
+        .unwrap();
+        let mut ds = InsertBuilder::new("memory://")
+            .execute(vec![target])
+            .await
+            .unwrap();
+        for col in ["k1", "k2"] {
+            ds.create_index(
+                &[col],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+        }
+        let ds = Arc::new(ds);
+
+        let b1 = record_batch!(
+            ("k1", Int32, [Some(1), Some(1)]),
+            ("k2", Int32, [None, Some(1)]),
+            ("version", Int32, [20, 9])
+        )
+        .unwrap();
+        let b2 = record_batch!(
+            ("k1", Int32, [Some(1), Some(1)]),
+            ("k2", Int32, [Some(1), Some(1)]),
+            ("version", Int32, [11, 12])
+        )
+        .unwrap();
+        let b3 = record_batch!(
+            ("k1", Int32, [Some(1)]),
+            ("k2", Int32, [None]),
+            ("version", Int32, [21])
+        )
+        .unwrap();
+
+        let job = MergeInsertBuilder::try_new(ds.clone(), vec!["k1".to_string(), "k2".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::update_if(&ds, "source.version > target.version").unwrap())
+            .when_not_matched(WhenNotMatched::InsertAll)
+            .use_index(use_index)
+            .source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)
+            .try_build()
+            .unwrap();
+        // Confirm use_index=true routes through LegacyJoin::IndexProbe (not Plan).
+        let explain = job.explain_plan(Some(&b1.schema()), false).await;
+        if use_index {
+            let err = explain.unwrap_err().to_string();
+            assert!(
+                err.contains("legacy scalar-index execution path"),
+                "expected LegacyJoin::IndexProbe route, got: {err}"
+            );
+        } else {
+            assert!(explain.is_ok(), "expected Plan route, got: {explain:?}");
+        }
+
+        let (updated_ds, stats) = job.execute_batches(vec![b1, b2, b3]).await.unwrap();
+
+        assert_eq!(stats.num_updated_rows, 0);
+        assert_eq!(stats.num_inserted_rows, 2);
+        assert_eq!(stats.num_skipped_duplicates, 2);
+        assert_eq!(updated_ds.count_rows(None).await.unwrap(), 3);
+        let kept = updated_ds
+            .scan()
+            .filter("k2 IS NOT NULL")
+            .unwrap()
+            .try_into_batch()
+            .await
+            .unwrap();
+        assert_eq!(kept["version"].as_primitive::<Int32Type>().values(), &[10]);
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_conditional_update_duplicate_rewrite_columns(
+    #[values(true, false)] use_index: bool,
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    behavior: SourceDedupeBehavior,
+) {
+    let target = record_batch!(
+        ("key", Int32, [1]),
+        ("version", Int32, [10]),
+        ("payload", Utf8, ["keep"])
+    )
+    .unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    ds.create_index(
+        &["key"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+
+    let source = record_batch!(("key", Int32, [1, 1]), ("version", Int32, [9, 11])).unwrap();
+    let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, "source.version > target.version").unwrap())
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .write_mode(MergeInsertWriteMode::RewriteColumns)
+        .use_index(use_index)
+        .source_dedupe_behavior(behavior)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await;
+
+    match behavior {
+        SourceDedupeBehavior::Fail => {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Ambiguous merge inserts"), "{err}");
+        }
+        SourceDedupeBehavior::FirstSeen => {
+            let (updated_ds, stats) = result.unwrap();
+            assert_eq!(stats.num_updated_rows, 0);
+            assert_eq!(stats.num_skipped_duplicates, 1);
+            let after = updated_ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(after["version"].as_primitive::<Int32Type>().values(), &[10]);
+            assert_eq!(after["payload"].as_string::<i32>().value(0), "keep");
+        }
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_conditional_update_duplicate_unindexed_partial_struct(
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    behavior: SourceDedupeBehavior,
+) {
+    // Exercises `LegacyJoin::FullTable` with an unindexed partial-struct update.
+    let target_struct_fields = arrow_schema::Fields::from(vec![
+        Field::new("a", DataType::Int32, false),
+        Field::new("b", DataType::Int32, false),
+    ]);
+    let target_struct = StructArray::new(
+        target_struct_fields.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![10])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![100])) as ArrayRef,
+        ],
+        None,
+    );
+    let target = RecordBatch::try_new(
+        Arc::new(Schema::new(vec![
+            Field::new("key", DataType::Int32, false),
+            Field::new("s", DataType::Struct(target_struct_fields), false),
+        ])),
+        vec![
+            Arc::new(Int32Array::from(vec![1])) as ArrayRef,
+            Arc::new(target_struct) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let source_struct_fields =
+        arrow_schema::Fields::from(vec![Field::new("a", DataType::Int32, false)]);
+
+    for (a_values, expected_a, expected_updated) in [([9, 11], 10, 0_u64), ([11, 9], 11, 1_u64)] {
+        let ds = Arc::new(
+            InsertBuilder::new("memory://")
+                .execute(vec![target.clone()])
+                .await
+                .unwrap(),
+        );
+        let source_struct = StructArray::new(
+            source_struct_fields.clone(),
+            vec![Arc::new(Int32Array::from(a_values.to_vec())) as ArrayRef],
+            None,
+        );
+        let source = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("key", DataType::Int32, false),
+                Field::new("s", DataType::Struct(source_struct_fields.clone()), false),
+            ])),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 1])) as ArrayRef,
+                Arc::new(source_struct) as ArrayRef,
+            ],
+        )
+        .unwrap();
+
+        let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::update_if(&ds, "source.s.a > target.s.a").unwrap())
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .source_dedupe_behavior(behavior)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await;
+
+        match behavior {
+            SourceDedupeBehavior::Fail => {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("Ambiguous merge inserts"), "{err}");
+            }
+            SourceDedupeBehavior::FirstSeen => {
+                let (updated_ds, stats) = result.unwrap();
+                assert_eq!(stats.num_updated_rows, expected_updated);
+                assert_eq!(stats.num_skipped_duplicates, 1);
+                let after = updated_ds.scan().try_into_batch().await.unwrap();
+                let s = after["s"].as_struct();
+                assert_eq!(
+                    s.column_by_name("a")
+                        .unwrap()
+                        .as_primitive::<Int32Type>()
+                        .values(),
+                    &[expected_a]
+                );
+                assert_eq!(
+                    s.column_by_name("b")
+                        .unwrap()
+                        .as_primitive::<Int32Type>()
+                        .values(),
+                    &[100]
+                );
+            }
+        }
+    }
+}
+
+#[rstest::rstest]
+#[tokio::test]
+async fn test_conditional_update_signed_zero_and_null_verdict(
+    #[values(true, false)] use_index: bool,
+    #[values(SourceDedupeBehavior::Fail, SourceDedupeBehavior::FirstSeen)]
+    behavior: SourceDedupeBehavior,
+) {
+    // 1) Plain Float64 signed-zero encounter orders, preserving winning key sign bits.
+    struct SignedZeroCase {
+        keys: [f64; 2],
+        versions: [i32; 2],
+        expected_version: i32,
+        expected_updated: u64,
+        expected_bits: u64,
+    }
+    let zero_cases = [
+        SignedZeroCase {
+            keys: [0.0_f64, -0.0_f64],
+            versions: [9, 11],
+            expected_version: 10,
+            expected_updated: 0,
+            expected_bits: (0.0_f64).to_bits(),
+        },
+        SignedZeroCase {
+            keys: [-0.0_f64, 0.0_f64],
+            versions: [9, 11],
+            expected_version: 10,
+            expected_updated: 0,
+            expected_bits: (0.0_f64).to_bits(),
+        },
+        SignedZeroCase {
+            keys: [-0.0_f64, 0.0_f64],
+            versions: [11, 9],
+            expected_version: 11,
+            expected_updated: 1,
+            expected_bits: (-0.0_f64).to_bits(),
+        },
+        SignedZeroCase {
+            keys: [0.0_f64, -0.0_f64],
+            versions: [11, 9],
+            expected_version: 11,
+            expected_updated: 1,
+            expected_bits: (0.0_f64).to_bits(),
+        },
+    ];
+
+    for SignedZeroCase {
+        keys,
+        versions,
+        expected_version,
+        expected_updated,
+        expected_bits,
+    } in zero_cases
+    {
+        let target = record_batch!(("key", Float64, [0.0_f64]), ("version", Int32, [10])).unwrap();
+        let mut ds = InsertBuilder::new("memory://")
+            .execute(vec![target])
+            .await
+            .unwrap();
+        ds.create_index(
+            &["key"],
+            IndexType::Scalar,
+            None,
+            &ScalarIndexParams::default(),
+            false,
+        )
+        .await
+        .unwrap();
+        let ds = Arc::new(ds);
+
+        let source = record_batch!(
+            ("key", Float64, keys.to_vec()),
+            ("version", Int32, versions.to_vec())
+        )
+        .unwrap();
+        let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+            .unwrap()
+            .when_matched(WhenMatched::update_if(&ds, "source.version > target.version").unwrap())
+            .when_not_matched(WhenNotMatched::DoNothing)
+            .use_index(use_index)
+            .source_dedupe_behavior(behavior)
+            .try_build()
+            .unwrap()
+            .execute_batches(vec![source])
+            .await;
+
+        match behavior {
+            SourceDedupeBehavior::Fail => {
+                let err = result.unwrap_err().to_string();
+                assert!(err.contains("Ambiguous merge inserts"), "{err}");
+            }
+            SourceDedupeBehavior::FirstSeen => {
+                let (updated_ds, stats) = result.unwrap();
+                assert_eq!(stats.num_updated_rows, expected_updated);
+                assert_eq!(stats.num_skipped_duplicates, 1);
+                let after = updated_ds.scan().try_into_batch().await.unwrap();
+                assert_eq!(
+                    after["version"].as_primitive::<Int32Type>().values(),
+                    &[expected_version]
+                );
+                let actual_key = after["key"]
+                    .as_primitive::<arrow_array::types::Float64Type>()
+                    .value(0);
+                assert_eq!(
+                    actual_key.to_bits(),
+                    expected_bits,
+                    "use_index={use_index}, keys={keys:?}, versions={versions:?}"
+                );
+            }
+        }
+    }
+
+    // 2) NULL verdict on first match still claims target row without writing.
+    let target = record_batch!(("key", Int32, [1]), ("version", Int32, [Some(10)])).unwrap();
+    let mut ds = InsertBuilder::new("memory://")
+        .execute(vec![target])
+        .await
+        .unwrap();
+    ds.create_index(
+        &["key"],
+        IndexType::Scalar,
+        None,
+        &ScalarIndexParams::default(),
+        false,
+    )
+    .await
+    .unwrap();
+    let ds = Arc::new(ds);
+
+    let source =
+        record_batch!(("key", Int32, [1, 1]), ("version", Int32, [None, Some(11)])).unwrap();
+    let result = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, "source.version > target.version").unwrap())
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .use_index(use_index)
+        .source_dedupe_behavior(behavior)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await;
+
+    match behavior {
+        SourceDedupeBehavior::Fail => {
+            let err = result.unwrap_err().to_string();
+            assert!(err.contains("Ambiguous merge inserts"), "{err}");
+        }
+        SourceDedupeBehavior::FirstSeen => {
+            let (updated_ds, stats) = result.unwrap();
+            assert_eq!(stats.num_updated_rows, 0);
+            assert_eq!(stats.num_skipped_duplicates, 1);
+            let after = updated_ds.scan().try_into_batch().await.unwrap();
+            assert_eq!(after["version"].as_primitive::<Int32Type>().values(), &[10]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_conditional_update_dictionary_float_first_seen_with_delete_if() {
+    // DataFusion's JoinKeyComparator only normalizes top-level float arrays,
+    // leaving Dictionary<Int32, Float64> with total-order equality (-0.0 != +0.0).
+    // InsertedKeyTracker must match that contract so FirstSeen does not drop
+    // (+0.0, 12) and allow DeleteIf to delete the (+0.0, 10) target row.
+    let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Float64));
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("key", dict_type, false),
+        Field::new("version", DataType::Int32, false),
+    ]));
+
+    let target_key = arrow_array::DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0]),
+        Arc::new(Float64Array::from(vec![0.0_f64])),
+    )
+    .unwrap();
+    let target = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(target_key) as ArrayRef,
+            Arc::new(Int32Array::from(vec![10])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+    let ds = Arc::new(
+        InsertBuilder::new("memory://")
+            .execute(vec![target])
+            .await
+            .unwrap(),
+    );
+
+    let source_key = arrow_array::DictionaryArray::<Int32Type>::try_new(
+        Int32Array::from(vec![0, 1]),
+        Arc::new(Float64Array::from(vec![-0.0_f64, 0.0_f64])),
+    )
+    .unwrap();
+    let source = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(source_key) as ArrayRef,
+            Arc::new(Int32Array::from(vec![11, 12])) as ArrayRef,
+        ],
+    )
+    .unwrap();
+
+    let (updated_ds, stats) = MergeInsertBuilder::try_new(ds.clone(), vec!["key".to_string()])
+        .unwrap()
+        .when_matched(WhenMatched::update_if(&ds, "source.version > target.version").unwrap())
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .when_not_matched_by_source(WhenNotMatchedBySource::delete_if(&ds, "version = 10").unwrap())
+        .source_dedupe_behavior(SourceDedupeBehavior::FirstSeen)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+
+    assert_eq!(stats.num_updated_rows, 1);
+    assert_eq!(stats.num_deleted_rows, 0);
+    assert_eq!(stats.num_skipped_duplicates, 0);
+    let after = updated_ds.scan().try_into_batch().await.unwrap();
+    assert_eq!(after.num_rows(), 1);
+    assert_eq!(after["version"].as_primitive::<Int32Type>().values(), &[12]);
+}

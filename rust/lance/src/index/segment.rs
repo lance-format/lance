@@ -145,7 +145,8 @@ pub(crate) fn segment_has_merge_primitive(segment: &IndexMetadata) -> bool {
 ///
 /// Older vector segments may not have `VectorIndexDetails` in the manifest, so
 /// we also recognize them by the legacy monolithic index file name.
-pub(crate) fn segment_has_vector_details(segment: &IndexMetadata) -> bool {
+#[doc(hidden)]
+pub fn segment_has_vector_details(segment: &IndexMetadata) -> bool {
     segment.index_details.as_ref().map_or_else(
         || {
             segment
@@ -158,7 +159,8 @@ pub(crate) fn segment_has_vector_details(segment: &IndexMetadata) -> bool {
 }
 
 /// A vector search can try legacy segments without type details.
-pub(crate) fn segment_may_be_vector(segment: &IndexMetadata) -> bool {
+#[doc(hidden)]
+pub fn segment_may_be_vector(segment: &IndexMetadata) -> bool {
     segment.index_details.is_none() || segment_has_vector_details(segment)
 }
 
@@ -166,7 +168,8 @@ pub(crate) fn segment_may_be_vector(segment: &IndexMetadata) -> bool {
 ///
 /// Segments without details predate type URLs and remain readable through the
 /// legacy file-based detection in the index open paths.
-pub(crate) fn index_type_is_known(index: &IndexMetadata) -> bool {
+#[doc(hidden)]
+pub fn index_type_is_known(index: &IndexMetadata) -> bool {
     is_system_index(index)
         || index
             .index_details
@@ -175,7 +178,8 @@ pub(crate) fn index_type_is_known(index: &IndexMetadata) -> bool {
 }
 
 /// Whether this build has a reader for the complete declared type name.
-pub(crate) fn index_details_have_reader(type_url: &str) -> bool {
+#[doc(hidden)]
+pub fn index_details_have_reader(type_url: &str) -> bool {
     if super::vector::details::is_vector_details_type(type_url) {
         return true;
     }
@@ -184,6 +188,10 @@ pub(crate) fn index_details_have_reader(type_url: &str) -> bool {
     }
     #[cfg(feature = "geo")]
     if IndexDetailsType::from_url(type_url) == Some(IndexDetailsType::RTree) {
+        return true;
+    }
+    #[cfg(test)]
+    if super::scalar::legacy_no_batch_test::is_legacy_no_batch_test_details_type(type_url) {
         return true;
     }
     false
@@ -302,6 +310,10 @@ fn details_index_version(type_url: &str) -> Option<u32> {
     #[cfg(feature = "geo")]
     if plugin_name == "rtree" {
         return Some(lance_geo::rtree::RTREE_ROW_ADDR_DOMAIN_VERSION);
+    }
+    #[cfg(test)]
+    if super::scalar::legacy_no_batch_test::is_legacy_no_batch_test_details_type(type_url) {
+        return Some(0);
     }
     version
 }

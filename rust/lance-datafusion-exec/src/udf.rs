@@ -11,6 +11,7 @@ use datafusion_expr::{ScalarUDF, Volatility, create_udf};
 use datafusion_functions::utils::make_scalar_function;
 use std::sync::{Arc, LazyLock};
 
+pub mod element;
 pub mod json;
 
 /// This method checks whether a string contains all specified tokens. The tokens are separated by

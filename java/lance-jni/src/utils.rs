@@ -7,7 +7,8 @@ use crate::sq_model::extract_sq_build_params;
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
 use arrow_schema::{DataType, Field};
 use jni::JNIEnv;
-use jni::objects::{JFloatArray, JMap, JObject, JString, JValue, JValueGen};
+use jni::objects::{JFloatArray, JMap, JObject, JPrimitiveArray, JString, JValue, JValueGen};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jboolean, jfloat, jlong};
 use lance::dataset::optimize::{
     CompactionMode, CompactionOptions, CompactionScope, SourceBudgetMode,
@@ -27,7 +28,9 @@ use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
 use crate::rq_model::extract_rq_build_params;
 
-use crate::traits::FromJObjectWithEnv;
+use crate::traits::{
+    FromJObjectWithEnv, JLance, JNI_COLLECTIONS, NUMERIC_BATCH_SIZE, NumericElement, export_vec,
+};
 use lance_index::vector::{ApproxMode, Query};
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -706,18 +709,99 @@ pub fn to_java_map<'local>(
     env: &mut JNIEnv<'local>,
     map: &HashMap<String, String>,
 ) -> Result<JObject<'local>> {
-    let java_map = env.new_object("java/util/HashMap", "()V", &[])?;
-    for (k, v) in map {
-        let jkey = env.new_string(k)?;
-        let jval = env.new_string(v)?;
-        env.call_method(
-            &java_map,
-            "put",
-            "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;",
-            &[JValue::Object(&jkey), JValue::Object(&jval)],
-        )?;
+    let java_map = cached_object!(env, "java/util/HashMap", "()V", &[])?;
+    if !map.is_empty() {
+        let target = env.get_map(&java_map)?;
+        for (key, value) in map {
+            let key = env.auto_local(env.new_string(key)?);
+            let value = env.auto_local(env.new_string(value)?);
+            target.put(env, &key, &value)?;
+        }
     }
     Ok(java_map)
+}
+
+fn export_numeric_list<'local, T: NumericElement>(
+    env: &mut JNIEnv<'local>,
+    len: usize,
+    mut fill: impl FnMut(&mut Vec<T>, usize) -> Result<()>,
+    new_array: impl FnOnce(&JNIEnv<'local>, i32) -> jni::errors::Result<JPrimitiveArray<'local, T>>,
+    copy: impl Fn(&JNIEnv<'local>, &JPrimitiveArray<'local, T>, &[T]) -> jni::errors::Result<()>,
+) -> Result<JObject<'local>> {
+    let capacity = i32::try_from(len)
+        .map_err(|_| Error::runtime_error("List exceeds Java capacity".into()))?;
+    let list = cached_object!(env, "java/util/ArrayList", "(I)V", &[JValue::Int(capacity)])?;
+    if len == 0 {
+        return Ok(list);
+    }
+    let batch_size = len.min(NUMERIC_BATCH_SIZE);
+    let array = new_array(env, batch_size as i32)?;
+    let array = env.auto_local(array);
+    let bridge = env.find_class(JNI_COLLECTIONS)?;
+    let bridge = env.auto_local(bridge);
+    let (method, signature) = T::BOX;
+    let append = env.get_static_method_id(&bridge, method, signature)?;
+    let mut buffer = Vec::with_capacity(batch_size);
+    for start in (0..len).step_by(batch_size) {
+        buffer.clear();
+        fill(&mut buffer, batch_size.min(len - start))?;
+        copy(env, &array, &buffer)?;
+        // SAFETY: NumericElement matches the primitive array to the box
+        // signature (List, primitive array, int) -> void on this live class.
+        unsafe {
+            env.call_static_method_unchecked(
+                &bridge,
+                append,
+                ReturnType::Primitive(Primitive::Void),
+                &[
+                    JValue::Object(&list).as_jni(),
+                    JValue::Object(&array).as_jni(),
+                    JValue::Int(buffer.len() as i32).as_jni(),
+                ],
+            )?;
+        }
+    }
+    Ok(list)
+}
+
+pub(crate) fn to_java_int_list<'local>(
+    env: &mut JNIEnv<'local>,
+    mut values: impl ExactSizeIterator<Item = Result<i32>>,
+) -> Result<JObject<'local>> {
+    export_numeric_list(
+        env,
+        values.len(),
+        |buffer, n| {
+            values.by_ref().take(n).try_for_each(|value| {
+                buffer.push(value?);
+                Ok(())
+            })
+        },
+        JNIEnv::new_int_array,
+        |env, array, src| env.set_int_array_region(array, 0, src),
+    )
+}
+
+pub(crate) fn to_java_long_list<'local>(
+    env: &mut JNIEnv<'local>,
+    mut values: impl ExactSizeIterator<Item = i64>,
+) -> Result<JObject<'local>> {
+    // Singleton lists cost less to construct directly than via a temporary long[].
+    if values.len() == 1
+        && let Some(value) = values.next()
+    {
+        return export_vec(env, &[JLance(value)]);
+    }
+    export_numeric_list(
+        env,
+        values.len(),
+        |buffer, n| {
+            buffer.extend(values.by_ref().take(n));
+            Ok(())
+        },
+        JNIEnv::new_long_array,
+        |env, array, src| env.set_long_array_region(array, 0, src),
+    )
 }
 
 pub fn to_java_list<'local>(

@@ -9,6 +9,26 @@ use arrow_buffer::Buffer;
 use arrow_data::ArrayData;
 use arrow_schema::DataType;
 
+/// Bytes a `Utf8View`/`BinaryView` slice needs besides its payload: one 16-byte
+/// view per row plus the validity bitmap when the slice contains nulls.
+///
+/// Add the payload with the rule the caller needs, such as
+/// `GenericByteViewArray::total_buffer_bytes_used` for a compacted copy.
+/// `ArrayData::get_slice_memory_size` is unsuitable here because whether it
+/// includes payload buffers depends on the Arrow version.
+pub fn byte_view_descriptor_bytes(array: &dyn Array) -> usize {
+    debug_assert!(matches!(
+        array.data_type(),
+        DataType::Utf8View | DataType::BinaryView
+    ));
+    let null_bytes = if array.null_count() > 0 {
+        array.len().div_ceil(8)
+    } else {
+        0
+    };
+    array.len() * std::mem::size_of::<u128>() + null_bytes
+}
+
 /// Counts distinct bytes in the buffer ranges Arrow reports for live arrays and batches.
 ///
 /// Native slices share their backing buffer's full capacity. Imports through the Arrow C Data
@@ -54,6 +74,23 @@ impl MemoryAccumulator {
 
     pub fn total(&self) -> usize {
         self.total
+    }
+
+    /// Compute the total deduplicated buffer bytes across `batches` that are
+    /// not already covered by `self`.
+    #[doc(hidden)]
+    pub fn additional_bytes_for_batches<'a>(
+        &self,
+        batches: impl IntoIterator<Item = &'a RecordBatch>,
+    ) -> usize {
+        let mut merged = Self {
+            ranges: self.ranges.clone(),
+            total: self.total,
+        };
+        for batch in batches {
+            merged.record_batch(batch);
+        }
+        merged.total.saturating_sub(self.total)
     }
 }
 

@@ -275,8 +275,11 @@ def test_bf16_pandas_astype_empty(provide_pandas, dtype):
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_bf16_pandas_astype_signaling_nan(provide_pandas, dtype):
-    values = np.array([0x7F81], dtype=np.uint16).view(np.dtype(bfloat16))
-    series = BFloat16Array.from_numpy(values).to_pandas()
+    values = np.array([0x8000, 0x7F81, 0x3F80, 0xFFC3, 0xFF82], dtype=np.uint16).view(
+        np.dtype(bfloat16)
+    )
+    chunks = [BFloat16Array.from_numpy(values), bfloat16_array([None, 2.0])]
+    series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
     with np.errstate(all="raise"):
         expected = np.array(series.tolist(), dtype=dtype)
         assert series.astype(dtype).to_numpy().tobytes() == expected.tobytes()
@@ -310,19 +313,26 @@ def test_bf16_pandas_nullable_float_export(provide_pandas, dtype, monkeypatch):
     "bits, fill",
     [
         pytest.param(0x7F81, None, id="signaling-nan"),
+        pytest.param(0x7F81, 0.0, id="signaling-nan-with-fill"),
+        pytest.param(0x3F80, -0.0, id="negative-zero"),
+        pytest.param(0x3F80, 2**24 + 1, id="integer-rounding"),
+        pytest.param(0x3F80, 1e100, id="overflow"),
         pytest.param(0x3F80, 1e-100, id="underflow"),
     ],
 )
-def test_bf16_pandas_strict_float_export(provide_pandas, bits, fill):
-    values = np.array([bits, 0], dtype=np.uint16).view(np.dtype(bfloat16))
-    chunks = [BFloat16Array.from_numpy(values[:1]), bfloat16_array([None])]
+@pytest.mark.parametrize("size", [2, 1024])
+def test_bf16_pandas_strict_float_export(provide_pandas, bits, fill, size):
+    values = np.zeros(size, dtype=np.uint16)
+    values[0] = bits
+    values = values.view(np.dtype(bfloat16))
+    chunks = [BFloat16Array.from_numpy(values[:-1]), bfloat16_array([None])]
     series = pa.table({"x": pa.chunked_array(chunks)}).to_pandas()["x"]
 
     # NumPy versions differ in which floating-point exceptions they report.
     with np.errstate(all="raise"):
         try:
             expected = values.astype(object)
-            expected[1] = fill
+            expected[-1] = fill
             expected = expected.astype("float32")
         except FloatingPointError:
             with pytest.raises(FloatingPointError):

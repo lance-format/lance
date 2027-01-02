@@ -66,12 +66,19 @@ struct Budget {
     fragments: usize,
 }
 
+fn fragment_by_id(fragments: &[Fragment], id: u32) -> Option<&Fragment> {
+    fragments
+        .binary_search_by_key(&u64::from(id), |fragment| fragment.id)
+        .ok()
+        .map(|index| &fragments[index])
+}
+
 impl Budget {
-    fn take<'a>(&mut self, dataset: &'a Dataset, id: u32) -> Option<&'a Fragment> {
+    fn take<'a>(&mut self, fragments: &'a [Fragment], id: u32) -> Option<&'a Fragment> {
         if self.fragments == 0 {
             return None;
         }
-        let fragment = dataset.manifest.fragment_by_id(u64::from(id))?;
+        let fragment = fragment_by_id(fragments, id)?;
         let rows = fragment.physical_rows? as u64;
         if rows > self.rows {
             return None;
@@ -108,7 +115,7 @@ impl Rebuild {
     /// for a stale claim. Other segments hold what they claim and do not overlap.
     fn add(
         &mut self,
-        dataset: &Dataset,
+        table: &[Fragment],
         claims: &[RoaringBitmap],
         mut fragments: RoaringBitmap,
     ) -> bool {
@@ -122,7 +129,7 @@ impl Rebuild {
         fragments -= &self.fragments;
         if !fragments
             .iter()
-            .all(|id| trial.budget.take(dataset, id).is_some())
+            .all(|id| trial.budget.take(table, id).is_some())
         {
             return false;
         }
@@ -133,12 +140,12 @@ impl Rebuild {
 
     // A merge can rebuild from source rows, so admit only whole segments.
     // Commit the reservation once at least two fit, never a partial segment.
-    fn merge_newest(&mut self, dataset: &Dataset, claims: &[RoaringBitmap], limit: usize) {
+    fn merge_newest(&mut self, table: &[Fragment], claims: &[RoaringBitmap], limit: usize) {
         let mut trial = self.clone();
         for i in (0..claims.len()).rev().take(limit) {
             if !trial.replaced.contains(&i) {
                 let slots = trial.budget.fragments;
-                if slots == 0 || !trial.add(dataset, claims, claims[i].clone()) {
+                if slots == 0 || !trial.add(table, claims, claims[i].clone()) {
                     break;
                 }
                 trial.replaced.insert(i);
@@ -158,11 +165,11 @@ impl Rebuild {
 /// `covered`, the fragments that its file holds.
 fn live_claim(
     dataset: &Dataset,
+    live: &RoaringBitmap,
     segment: &IndexMetadata,
     covered: &RoaringBitmap,
 ) -> RoaringBitmap {
-    let live = dataset.fragment_bitmap();
-    let mut claim = covered & live.as_ref();
+    let mut claim = covered & live;
     if dataset.manifest.uses_stable_row_ids()
         && segment.zone_coverage_requires_verification()
         && let Some(claimed) = segment.effective_fragment_bitmap(live)
@@ -314,7 +321,8 @@ impl ZoneMapMaintenance {
             .filter_map(|s| s.fragment_bitmap.as_ref().map(|b| (s.uuid, b)))
             .chain(listing.empty_segments.iter().map(|id| (*id, &empty)))
             .collect::<HashMap<_, _>>();
-        let live = dataset.fragment_bitmap().as_ref();
+        let live = dataset.load_fragment_bitmap().await?;
+        let table = dataset.load_all_fragments().await?;
         let mut candidates = Vec::with_capacity(groups.len());
         let (min_fragments, min_segments) = match trigger {
             Trigger::Append { .. } => (self.min_fragments as u64, self.merge_segments),
@@ -337,20 +345,20 @@ impl ZoneMapMaintenance {
             {
                 continue;
             }
-            let mut pending = live.clone();
+            let mut pending = live.as_ref().clone();
             for segment in &segments {
                 pending -= coverage[&segment.uuid];
             }
             let claims = segments
                 .iter()
-                .map(|s| live_claim(dataset, s, coverage[&s.uuid]))
+                .map(|s| live_claim(dataset, &live, s, coverage[&s.uuid]))
                 .collect::<Vec<_>>();
             // Indexing a pending fragment that a stale segment claims rebuilds
             // the whole segment. If no pass can admit that, do not count it as
             // backlog, or every append would reach the threshold.
             for claim in &claims {
                 if !claim.is_disjoint(&pending)
-                    && !Rebuild::new(full_budget).add(dataset, &claims, claim.clone())
+                    && !Rebuild::new(full_budget).add(&table, &claims, claim.clone())
                 {
                     pending -= claim;
                 }
@@ -399,7 +407,7 @@ impl ZoneMapMaintenance {
             let is_refresh_due = pending.len() >= min_fragments;
             let mut rebuild = Rebuild::new(budget);
             if !is_refresh_due {
-                rebuild.merge_newest(dataset, &claims, self.merge_segments);
+                rebuild.merge_newest(&table, &claims, self.merge_segments);
                 if rebuild.replaced.is_empty() {
                     continue;
                 }
@@ -409,16 +417,16 @@ impl ZoneMapMaintenance {
                     break;
                 }
                 if !rebuild.fragments.contains(id) {
-                    rebuild.add(dataset, &claims, RoaringBitmap::from_iter([id]));
+                    rebuild.add(&table, &claims, RoaringBitmap::from_iter([id]));
                 }
             }
             if is_refresh_due && segments.len() >= min_segments {
-                rebuild.merge_newest(dataset, &claims, self.merge_segments);
+                rebuild.merge_newest(&table, &claims, self.merge_segments);
             }
             budget = rebuild.budget;
             let fragments = (&pending & &rebuild.fragments)
                 .iter()
-                .filter_map(|id| dataset.manifest.fragment_by_id(u64::from(id)).cloned())
+                .filter_map(|id| fragment_by_id(&table, id).cloned())
                 .collect::<Vec<_>>();
             let count = rebuild.replaced.len();
             if fragments.is_empty() && count == 0 {

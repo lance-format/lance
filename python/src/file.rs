@@ -252,6 +252,24 @@ impl LanceFileWriteSummary {
     }
 }
 
+fn namespace_storage_options_provider(
+    namespace_client: Option<&Bound<'_, PyAny>>,
+    table_id: Option<Vec<String>>,
+) -> PyResult<Option<Arc<dyn lance_io::storage::StorageOptionsProvider>>> {
+    match (namespace_client, table_id) {
+        (Some(client), Some(table_id)) => {
+            let client = extract_namespace_arc(client.py(), client)?;
+            Ok(Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
+                client, table_id,
+            ))))
+        }
+        (None, None) => Ok(None),
+        _ => Err(PyValueError::new_err(
+            "Both 'namespace_client' and 'table_id' must be provided together.",
+        )),
+    }
+}
+
 #[pyclass]
 pub struct LanceFileWriter {
     inner: Arc<Mutex<Box<FileWriter>>>,
@@ -341,17 +359,7 @@ impl LanceFileWriter {
         keep_original_array: Option<bool>,
         max_page_bytes: Option<u64>,
     ) -> PyResult<Self> {
-        // Create storage options provider from namespace_client and table_id if both are provided
-        let provider = if let (Some(ns_client), Some(tid)) = (&namespace_client, &table_id) {
-            let ns_client = extract_namespace_arc(ns_client.py(), ns_client)?;
-            Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                ns_client,
-                tid.clone(),
-            ))
-                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
-        } else {
-            None
-        };
+        let provider = namespace_storage_options_provider(namespace_client, table_id)?;
 
         rt().block_on(
             None,
@@ -545,17 +553,7 @@ impl LanceFileSession {
         table_id: Option<Vec<String>>,
         session: Option<Session>,
     ) -> PyResult<Self> {
-        // Create storage options provider from namespace_client and table_id if both are provided
-        let provider = if let (Some(ns_client), Some(tid)) = (&namespace_client, &table_id) {
-            let ns_client = extract_namespace_arc(ns_client.py(), ns_client)?;
-            Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                ns_client,
-                tid.clone(),
-            ))
-                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
-        } else {
-            None
-        };
+        let provider = namespace_storage_options_provider(namespace_client, table_id)?;
         rt().block_on(
             None,
             Self::try_new(uri_or_path, storage_options, provider, session),
@@ -834,11 +832,16 @@ impl LanceFileSession {
     /// bytes
     ///     The requested byte range.
     pub fn read_range(&self, path: String, offset: usize, length: usize) -> PyResult<Vec<u8>> {
+        let end = offset.checked_add(length).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Byte range overflow: offset={offset}, length={length}"
+            ))
+        })?;
         rt().block_on(None, async {
             let full_path = self.base_path.child_path(&Path::from(path));
             let bytes = self
                 .storage
-                .read_range(&full_path, offset as u64..(offset + length) as u64)
+                .read_range(&full_path, offset as u64..end as u64)
                 .await
                 .map_err(|e| {
                     PyIOError::new_err(format!("Failed to read range from remote file: {}", e))
@@ -1075,17 +1078,7 @@ impl LanceFileReader {
         columns: Option<Vec<String>>,
         session: Option<Session>,
     ) -> PyResult<Self> {
-        // Create storage options provider from namespace_client and table_id if both are provided
-        let provider = if let (Some(ns_client), Some(tid)) = (&namespace_client, &table_id) {
-            let ns_client = extract_namespace_arc(ns_client.py(), ns_client)?;
-            Some(Arc::new(LanceNamespaceStorageOptionsProvider::new(
-                ns_client,
-                tid.clone(),
-            ))
-                as Arc<dyn lance_io::storage::StorageOptionsProvider>)
-        } else {
-            None
-        };
+        let provider = namespace_storage_options_provider(namespace_client, table_id)?;
         rt().block_on(
             None,
             Self::open(path, storage_options, provider, columns, session),
@@ -1111,8 +1104,19 @@ impl LanceFileReader {
         batch_size: u32,
         batch_readahead: u32,
     ) -> PyResult<PyArrowType<Box<dyn RecordBatchReader + Send>>> {
+        let end = offset.checked_add(num_rows).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "Row range overflow: offset={offset}, num_rows={num_rows}"
+            ))
+        })?;
+        let start = usize::try_from(offset).map_err(|_| {
+            PyValueError::new_err(format!("Row offset {offset} does not fit in usize"))
+        })?;
+        let end = usize::try_from(end).map_err(|_| {
+            PyValueError::new_err(format!("Row range end {end} does not fit in usize"))
+        })?;
         self.read_stream(
-            lance_io::ReadBatchParams::Range((offset as usize)..(offset + num_rows) as usize),
+            lance_io::ReadBatchParams::Range(start..end),
             batch_size,
             batch_readahead,
         )

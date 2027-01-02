@@ -3,6 +3,9 @@
 
 //! JSON path extraction around the existing scalar segment mergers.
 
+use std::sync::Arc;
+
+use datafusion::execution::memory_pool::MemoryPool;
 use lance_core::error::LanceOptionExt;
 use lance_index::IndexType;
 use lance_index::metrics::NoOpMetricsCollector;
@@ -47,8 +50,10 @@ pub(in crate::index) async fn needs_type_rebuild(
             overlay_sources,
             live.as_ref(),
             RoaringBitmap::new(),
-        )?
+        )
+        .await?
         .training_rows(dataset, fragments)
+        .await?
     };
     let data = scan_training_data(
         dataset,
@@ -168,6 +173,7 @@ pub(in crate::index) async fn open_and_merge_segments(
     plan: &mut RowMergePlan,
     new_store: &LanceIndexStore,
     staged: Option<&StagedRemappingPlans>,
+    memory_pool: Arc<dyn MemoryPool>,
 ) -> Result<CreatedIndex> {
     let reference = segments
         .first()
@@ -194,7 +200,12 @@ pub(in crate::index) async fn open_and_merge_segments(
     )
     .await?;
     let new_data = plan
-        .take_training_stream(dataset, field_path, &index.update_criteria().data_criteria)
+        .take_training_stream_with_pool(
+            dataset,
+            field_path,
+            &index.update_criteria().data_criteria,
+            Some(Arc::clone(&memory_pool)),
+        )
         .await?;
     let old_data_filters = &plan.source_filters;
     let json = index.as_any().downcast_ref::<JsonIndex>().ok_or_else(|| {
@@ -211,7 +222,10 @@ pub(in crate::index) async fn open_and_merge_segments(
         // Preserve NGram's absent-data input: pure consolidation must not
         // start the tokenizer pipeline or require a value conversion.
         let new_data = match new_data {
-            Some(data) => Some(json.prepare_update_data(data).await?),
+            Some(data) => Some(
+                json.prepare_update_data_with_memory_pool(data, Some(Arc::clone(&memory_pool)))
+                    .await?,
+            ),
             None => None,
         };
         let created = super::ngram::open_and_merge_segments(
@@ -226,7 +240,10 @@ pub(in crate::index) async fn open_and_merge_segments(
         return json.wrap_target(created);
     }
     let new_data = match new_data {
-        Some(data) => json.prepare_update_data(data).await?,
+        Some(data) => {
+            json.prepare_update_data_with_memory_pool(data, Some(Arc::clone(&memory_pool)))
+                .await?
+        }
         None => {
             let value_type = json.target_index().training_data_type().ok_or_else(|| {
                 Error::index(format!(
@@ -247,6 +264,7 @@ pub(in crate::index) async fn open_and_merge_segments(
                 new_store,
                 old_data_filters,
                 staged,
+                memory_pool,
             )
             .await?
         }
@@ -259,6 +277,7 @@ pub(in crate::index) async fn open_and_merge_segments(
                 new_store,
                 old_data_filters,
                 staged,
+                memory_pool,
             )
             .await?
         }

@@ -1772,14 +1772,10 @@ mod tests {
                 .is_none(),
             "per-backend semaphore must remain held after all LanceIndexStores are dropped while stalled GET is in flight"
         );
+        let recovery_cache = LanceCache::with_capacity(64 << 20);
         let post_drop_idx = tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            BTreeIndex::load(
-                post_drop_store.clone(),
-                None,
-                &LanceCache::with_capacity(64 << 20),
-                true,
-            ),
+            BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true),
         )
         .await
         .expect(
@@ -1789,43 +1785,38 @@ mod tests {
         assert!(post_drop_idx.statistics().is_ok());
         assert_eq!(started2.load(Ordering::SeqCst), 1);
 
-        // Unblock the stalled GET -> verify the shared per-backend `prefetch_permits` semaphore
-        // recovers cleanly for a brand-new independent `LanceIndexStore` on `os2`
-        // (issuing a new `page_data.lance` GET), then verify cache seeding and lazy search succeed!
+        // Wait for the cancelled prefetch's physical GET to release the backend permit.
+        let permits = crate::scalar::lance_format::prefetch_permits_for(&os2);
         stall2.store(false, Ordering::SeqCst);
         release2.notify_waiters();
-        let mut recovered_reader = None;
-        for _ in 0..200 {
-            if let Some(reader) = post_drop_store
-                .prefetch_index_file(BTREE_PAGES_NAME)
-                .await
-                .unwrap()
-            {
-                recovered_reader = Some(reader);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        assert!(
-            recovered_reader.is_some(),
-            "prefetch_permits semaphore must recover and allow a new speculative prefetch after stalled GET completes"
-        );
-        assert!(
-            started2.load(Ordering::SeqCst) > 1,
-            "recovered prefetch must execute a new physical page_data.lance GET, got {}",
-            started2.load(Ordering::SeqCst)
-        );
-        let recovery_cache = LanceCache::with_capacity(64 << 20);
-        let _ = BTreeIndex::load(post_drop_store.clone(), None, &recovery_cache, true)
+        let permit = tokio::time::timeout(std::time::Duration::from_secs(5), permits.acquire())
             .await
+            .expect("stalled page GET must release the prefetch permit")
             .unwrap();
+        drop(permit);
+
+        let gets_before_recovery = started2.load(Ordering::SeqCst);
+        let recovered_reader = post_drop_store
+            .prefetch_index_file(BTREE_PAGES_NAME)
+            .await
+            .unwrap()
+            .expect("prefetch must recover after the stalled GET completes");
         assert!(
-            crate::scalar::btree::get_cached_page_reader(&recovery_cache, BTREE_PAGES_NAME)
-                .await
-                .is_some(),
-            "post-recovery BTreeIndex::load must seed the prefetched page reader into index_cache"
+            started2.load(Ordering::SeqCst) > gets_before_recovery,
+            "recovered prefetch must execute a new physical page_data.lance GET"
         );
 
+        // Seed the reader that actually finished. A second load could finish its
+        // lookup before its own speculative prefetch and correctly skip seeding.
+        super::super::page_reader::seed_prefetched_page_file(
+            &post_drop_idx.store,
+            BTREE_PAGES_NAME,
+            &recovered_reader,
+            &recovery_cache,
+        )
+        .await;
+        let lazy_reader = post_drop_idx.page_reader();
+        assert!(!lazy_reader.is_initialized());
         let hit = post_drop_idx
             .search(
                 &SargableQuery::Equals(ScalarValue::Utf8(Some(format!(
@@ -1837,6 +1828,11 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hit.row_addrs().len(), Some(1));
+        assert!(lazy_reader.is_initialized());
+        assert!(
+            Arc::ptr_eq(&lazy_reader.get().await.unwrap(), &recovered_reader),
+            "lazy search must reuse the recovered page reader from the cache"
+        );
 
         // (b) Invalid `batch_size = 0` lookup on `LimitStore(2)` with stalled chunked page GET
         //     must return `Err` BEFORE unblocking the stalled page GET.
@@ -2324,6 +2320,345 @@ mod tests {
             page_gets.load(Ordering::SeqCst),
             0,
             "warm BTreePageReaderKey must skip speculative page_data.lance GET"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_btree_speculative_prefetch_io_stats_exact_and_unbound() {
+        use crate::metrics::MetricsCollector;
+        use lance_io::scheduler::IoStats;
+
+        struct IoOnlyMetrics {
+            io_stats: IoStats,
+        }
+
+        impl MetricsCollector for IoOnlyMetrics {
+            fn record_parts_loaded(&self, _num_parts: usize) {}
+            fn record_index_loads(&self, _num_indexes: usize) {}
+            fn record_comparisons(&self, _num_comparisons: usize) {}
+            fn io_stats(&self) -> Option<IoStats> {
+                Some(self.io_stats.clone())
+            }
+        }
+
+        #[derive(Debug)]
+        struct IoCountingStorage {
+            inner: Arc<dyn StorageBackend>,
+            read_iops: Arc<std::sync::atomic::AtomicU64>,
+            read_bytes: Arc<std::sync::atomic::AtomicU64>,
+            page_data_gets: Arc<std::sync::atomic::AtomicU64>,
+            page_data_get_done: Arc<tokio::sync::Notify>,
+            delay_lookup: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl std::fmt::Display for IoCountingStorage {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "IoCountingStorage")
+            }
+        }
+
+        #[lance_derive::async_trait]
+        impl StorageBackend for IoCountingStorage {
+            async fn put_opts(
+                &self,
+                location: &Path,
+                payload: PutPayload,
+                opts: PutOptions,
+            ) -> StorageResult<PutResult> {
+                self.inner.put_opts(location, payload, opts).await
+            }
+
+            async fn put_multipart_opts(
+                &self,
+                location: &Path,
+                opts: PutMultipartOptions,
+            ) -> StorageResult<Box<dyn MultipartUpload>> {
+                self.inner.put_multipart_opts(location, opts).await
+            }
+
+            async fn get_opts(
+                &self,
+                location: &Path,
+                options: GetOptions,
+            ) -> StorageResult<GetResult> {
+                let is_head = options.head;
+                if !is_head
+                    && location.filename() == Some("page_lookup.lance")
+                    && self.delay_lookup.load(Ordering::SeqCst)
+                {
+                    let notified = self.page_data_get_done.notified();
+                    if self.page_data_gets.load(Ordering::SeqCst) == 0 {
+                        notified.await;
+                    }
+                    // Let the in-memory speculative `page_data.lance` metadata open finish
+                    // deterministically ahead of `page_lookup.lance` inside `BTreeIndex::load`.
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                let res = self.inner.get_opts(location, options).await?;
+                if !is_head {
+                    self.read_iops.fetch_add(1, Ordering::SeqCst);
+                    self.read_bytes
+                        .fetch_add(res.range.end - res.range.start, Ordering::SeqCst);
+                    if location.filename() == Some(BTREE_PAGES_NAME) {
+                        self.page_data_gets.fetch_add(1, Ordering::SeqCst);
+                        self.page_data_get_done.notify_waiters();
+                    }
+                }
+                Ok(res)
+            }
+
+            async fn get_ranges(
+                &self,
+                location: &Path,
+                ranges: &[std::ops::Range<u64>],
+            ) -> StorageResult<Vec<bytes::Bytes>> {
+                let res = self.inner.get_ranges(location, ranges).await?;
+                self.read_iops
+                    .fetch_add(ranges.len() as u64, Ordering::SeqCst);
+                let bytes: u64 = res.iter().map(|b| b.len() as u64).sum();
+                self.read_bytes.fetch_add(bytes, Ordering::SeqCst);
+                Ok(res)
+            }
+
+            fn delete_stream(
+                &self,
+                locations: futures::stream::BoxStream<'static, StorageResult<Path>>,
+            ) -> futures::stream::BoxStream<'static, StorageResult<Path>> {
+                self.inner.delete_stream(locations)
+            }
+
+            fn list(
+                &self,
+                prefix: Option<&Path>,
+            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+                self.inner.list(prefix)
+            }
+
+            fn list_with_offset(
+                &self,
+                prefix: Option<&Path>,
+                offset: &Path,
+            ) -> futures::stream::BoxStream<'static, StorageResult<ObjectMeta>> {
+                self.inner.list_with_offset(prefix, offset)
+            }
+
+            async fn list_paginated(
+                &self,
+                prefix: Option<&str>,
+                opts: PaginatedListOptions,
+            ) -> StorageResult<PaginatedListResult> {
+                self.inner.list_paginated(prefix, opts).await
+            }
+
+            async fn list_with_delimiter(
+                &self,
+                prefix: Option<&Path>,
+            ) -> StorageResult<ListResult> {
+                self.inner.list_with_delimiter(prefix).await
+            }
+
+            async fn copy_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                opts: CopyOptions,
+            ) -> StorageResult<()> {
+                self.inner.copy_opts(from, to, opts).await
+            }
+
+            async fn rename_opts(
+                &self,
+                from: &Path,
+                to: &Path,
+                opts: RenameOptions,
+            ) -> StorageResult<()> {
+                self.inner.rename_opts(from, to, opts).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct IoCountingWrapper {
+            read_iops: Arc<std::sync::atomic::AtomicU64>,
+            read_bytes: Arc<std::sync::atomic::AtomicU64>,
+            page_data_gets: Arc<std::sync::atomic::AtomicU64>,
+            page_data_get_done: Arc<tokio::sync::Notify>,
+            delay_lookup: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl BackendWrapper for IoCountingWrapper {
+            fn wrap(
+                &self,
+                _store_prefix: &str,
+                original: Arc<dyn StorageBackend>,
+            ) -> Arc<dyn StorageBackend> {
+                Arc::new(IoCountingStorage {
+                    inner: original,
+                    read_iops: self.read_iops.clone(),
+                    read_bytes: self.read_bytes.clone(),
+                    page_data_gets: self.page_data_gets.clone(),
+                    page_data_get_done: self.page_data_get_done.clone(),
+                    delay_lookup: self.delay_lookup.clone(),
+                })
+            }
+        }
+
+        // Keep `block_size` strictly smaller than both `page_lookup.lance` and
+        // `page_data.lance` so neither file uses `SmallReader`, making physical
+        // backend GETs match scheduler `IoStats` 1:1.
+        const BLOCK_SIZE: usize = 1024;
+        let read_iops = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let read_bytes = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let page_data_gets = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let page_data_get_done = Arc::new(tokio::sync::Notify::new());
+        let delay_lookup = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut raw_os = Storage::memory()
+            .with_block_size(BLOCK_SIZE)
+            .with_io_parallelism(4)
+            .unwrap();
+        raw_os.apply_wrapper(&IoCountingWrapper {
+            read_iops: read_iops.clone(),
+            read_bytes: read_bytes.clone(),
+            page_data_gets: page_data_gets.clone(),
+            page_data_get_done: page_data_get_done.clone(),
+            delay_lookup: delay_lookup.clone(),
+        });
+        let os = Arc::new(raw_os);
+        let dir = Path::from("prefetch_io_stats_exact");
+        let store = Arc::new(LanceIndexStore::new(
+            os.clone(),
+            dir.clone(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+
+        // 8192 rows with batch_size=64 produces 128 distinct pages so both
+        // `page_lookup.lance` and `page_data.lance` exceed `BLOCK_SIZE` and
+        // query 1 / query 2 target disjoint cold pages on the shared reader.
+        let stream = gen_batch()
+            .col("value", array::step::<Int32Type>())
+            .col("_rowaddr", array::step::<UInt64Type>())
+            .into_df_stream(RowCount::from(8192), BatchCount::from(1));
+        train_btree_index(stream, store.as_ref(), 64, None, None)
+            .await
+            .unwrap();
+        assert!(store.can_prefetch_index_file(BTREE_PAGES_NAME));
+        let lookup_size = os
+            .size(&dir.clone().join("page_lookup.lance"))
+            .await
+            .unwrap();
+        let page_size = os.size(&dir.clone().join(BTREE_PAGES_NAME)).await.unwrap();
+        assert!(
+            lookup_size > BLOCK_SIZE as u64,
+            "page_lookup.lance ({lookup_size}) must exceed block_size ({BLOCK_SIZE}) to bypass SmallReader"
+        );
+        assert!(
+            page_size > BLOCK_SIZE as u64,
+            "page_data.lance ({page_size}) must exceed block_size ({BLOCK_SIZE}) to bypass SmallReader"
+        );
+
+        let cache = LanceCache::with_capacity(64 << 20);
+        // Drain training I/O before measuring query 1.
+        read_iops.store(0, Ordering::SeqCst);
+        read_bytes.store(0, Ordering::SeqCst);
+        page_data_gets.store(0, Ordering::SeqCst);
+        delay_lookup.store(true, Ordering::SeqCst);
+
+        let q1_metrics = IoOnlyMetrics {
+            io_stats: IoStats::new(),
+        };
+        let q1_recorder = Some(q1_metrics.io_stats.recorder());
+        let index = crate::scalar::lance_format::scope_index_io_stats(q1_recorder.clone(), async {
+            BTreeIndex::load(store.clone(), None, &cache, true).await
+        })
+        .await
+        .unwrap();
+        delay_lookup.store(false, Ordering::SeqCst);
+
+        // Verify speculative prefetch seeded `index_cache` and attributed its I/O
+        // strictly during `load()`, BEFORE `search()` ever runs.
+        assert!(
+            super::super::page_reader::get_cached_page_reader(&cache, BTREE_PAGES_NAME)
+                .await
+                .is_some(),
+            "speculative prefetch during BTreeIndex::load must seed BTreePageReaderKey before search"
+        );
+        assert!(
+            page_data_gets.load(Ordering::SeqCst) > 0,
+            "speculative prefetch must have issued physical GET(s) on page_data.lance during load"
+        );
+        let load_backend_iops = read_iops.swap(0, Ordering::SeqCst);
+        let load_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
+        let load_snap = q1_metrics.io_stats.snapshot();
+        assert!(load_snap.bytes_read > 0);
+        assert!(load_snap.iops > 0);
+        assert_eq!(
+            load_snap.bytes_read, load_backend_bytes,
+            "cold BTree load bytes_read must match actual storage bytes (including speculative prefetch)"
+        );
+        assert_eq!(
+            load_snap.iops, load_backend_iops,
+            "cold BTree load iops must match actual storage read_iops (including speculative prefetch)"
+        );
+
+        crate::scalar::lance_format::scope_index_io_stats(q1_recorder, async {
+            let res = index
+                .search(
+                    &SargableQuery::Equals(ScalarValue::Int32(Some(10))),
+                    &q1_metrics,
+                )
+                .await?;
+            assert_eq!(res.row_addrs().len(), Some(1));
+            Ok::<_, lance_core::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let q1_search_backend_iops = read_iops.swap(0, Ordering::SeqCst);
+        let q1_search_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
+        let q1_snap = q1_metrics.io_stats.snapshot();
+        assert!(q1_snap.bytes_read > load_snap.bytes_read);
+        assert!(q1_snap.iops > load_snap.iops);
+        assert_eq!(
+            q1_snap.bytes_read,
+            load_backend_bytes + q1_search_backend_bytes,
+            "cold BTree load+search bytes_read must match actual storage bytes"
+        );
+        assert_eq!(
+            q1_snap.iops,
+            load_backend_iops + q1_search_backend_iops,
+            "cold BTree load+search iops must match actual storage read_iops"
+        );
+
+        // Query 2 reuses the cached prefetched page reader for a disjoint cold page.
+        // Its reads must attribute strictly to q2_metrics and must NEVER leak into q1_metrics.
+        let q2_metrics = IoOnlyMetrics {
+            io_stats: IoStats::new(),
+        };
+        let q2_recorder = Some(q2_metrics.io_stats.recorder());
+        crate::scalar::lance_format::scope_index_io_stats(q2_recorder, async {
+            let res = index
+                .search(
+                    &SargableQuery::Equals(ScalarValue::Int32(Some(4500))),
+                    &q2_metrics,
+                )
+                .await?;
+            assert_eq!(res.row_addrs().len(), Some(1));
+            Ok::<_, lance_core::Error>(())
+        })
+        .await
+        .unwrap();
+
+        let q2_backend_iops = read_iops.swap(0, Ordering::SeqCst);
+        let q2_backend_bytes = read_bytes.swap(0, Ordering::SeqCst);
+        let q2_snap = q2_metrics.io_stats.snapshot();
+        assert!(q2_snap.bytes_read > 0);
+        assert!(q2_snap.iops > 0);
+        assert_eq!(q2_snap.bytes_read, q2_backend_bytes);
+        assert_eq!(q2_snap.iops, q2_backend_iops);
+        let q1_after = q1_metrics.io_stats.snapshot();
+        assert_eq!(
+            (q1_after.iops, q1_after.requests, q1_after.bytes_read),
+            (q1_snap.iops, q1_snap.requests, q1_snap.bytes_read),
+            "cached prefetched reader must remain unbound and never leak query 2 I/O into query 1"
         );
     }
 }

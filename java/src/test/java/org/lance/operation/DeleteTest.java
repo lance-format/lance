@@ -25,10 +25,12 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 
 public class DeleteTest extends OperationTestBase {
 
@@ -61,6 +63,7 @@ public class DeleteTest extends OperationTestBase {
           dataset.getFragments().stream()
               .map(t -> Long.valueOf(t.getId()))
               .collect(Collectors.toList());
+      Collections.reverse(deletedFragmentIds);
 
       try (Transaction deleteTxn =
           new Transaction.Builder()
@@ -68,8 +71,12 @@ public class DeleteTest extends OperationTestBase {
               .operation(
                   Delete.builder().deletedFragmentIds(deletedFragmentIds).predicate("1=1").build())
               .build()) {
-        try (Dataset dataset = new CommitBuilder(this.dataset).execute(deleteTxn)) {
+        try (Dataset dataset = new CommitBuilder(this.dataset).execute(deleteTxn);
+            Transaction read = dataset.readTransaction().orElseThrow()) {
           assertEquals(0, dataset.countRows());
+          assertEquals(
+              deletedFragmentIds,
+              assertInstanceOf(Delete.class, read.operation()).deletedFragmentIds());
         }
       }
     }

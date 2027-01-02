@@ -2271,7 +2271,7 @@ async fn test_take_blobs_by_ids_rejects_deleted_stable_row_id() {
     assert!(matches!(err, Error::InvalidInput { .. }));
     assert!(
         err.to_string()
-            .contains("Could not resolve all requested row IDs")
+            .contains("1 of 3 requested row IDs are deleted or unknown")
     );
 }
 
@@ -2290,7 +2290,7 @@ async fn test_read_blobs_by_ids_rejects_deleted_stable_row_id() {
     assert!(matches!(err, Error::InvalidInput { .. }));
     assert!(
         err.to_string()
-            .contains("Could not resolve all requested row IDs")
+            .contains("1 of 3 requested row IDs are deleted or unknown")
     );
 }
 
@@ -2314,7 +2314,7 @@ async fn test_read_blob_ranges_by_ids_rejects_deleted_stable_row_id() {
     assert!(matches!(err, Error::InvalidInput { .. }));
     assert!(
         err.to_string()
-            .contains("Could not resolve all requested row IDs")
+            .contains("1 of 3 requested row IDs are deleted or unknown")
     );
 }
 
@@ -7719,12 +7719,11 @@ async fn merge_insert_adopts_prepared_managed_references(
     }
     let src = managed_src(&dir, at, &[1, 2], &[(0, 400), (400, 200)]);
     let job = merge_job(ds.clone(), WhenMatched::UpdateAll);
-    assert_eq!(
-        job.explain_plan(Some(src.schema().as_ref()), false)
-            .await
-            .is_err(),
-        indexed && !partial
-    );
+    let plan = job
+        .explain_plan(Some(src.schema().as_ref()), false)
+        .await
+        .unwrap();
+    assert_eq!(plan.contains("IndexJoin"), indexed && !partial, "{plan}");
     let (ds, stats) = merge_rewrite(ds, src).await;
     assert_eq!((stats.num_updated_rows, stats.num_inserted_rows), (1, 1));
     let (v1, v2) = (vec![b'v'; 400], vec![b'v'; 200]);

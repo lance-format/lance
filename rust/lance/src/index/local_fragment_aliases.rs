@@ -155,17 +155,17 @@ pub fn compose_batch_remapper(
 /// Compose `index.local_fragment_aliases` ahead of `translator` when rewriting
 /// an index segment's files so stored provisional ids resolve to committed ids
 /// before `translator` maps committed ids to destination ids.
-pub fn prepend_fragment_aliases<'a>(
+pub async fn prepend_fragment_aliases<'a>(
     dataset: &Dataset,
     index: &IndexMetadata,
     translator: &'a RowAddrTranslator,
-) -> Cow<'a, RowAddrTranslator> {
+) -> Result<Cow<'a, RowAddrTranslator>> {
     if index.local_fragment_aliases.is_empty() {
-        return Cow::Borrowed(translator);
+        return Ok(Cow::Borrowed(translator));
     }
     let fragment_rows = dataset
-        .manifest
-        .fragments
+        .load_all_fragments()
+        .await?
         .iter()
         .filter_map(|fragment| {
             let id = u32::try_from(fragment.id).ok()?;
@@ -173,13 +173,13 @@ pub fn prepend_fragment_aliases<'a>(
             Some((id, rows))
         })
         .collect();
-    Cow::Owned(RowAddrTranslator::batch(Arc::new(
+    Ok(Cow::Owned(RowAddrTranslator::batch(Arc::new(
         LocalFragmentBatchRemapper {
             aliases: index.local_fragment_aliases.clone(),
             fragment_rows,
             then: translator.clone(),
         },
-    )))
+    ))))
 }
 
 #[derive(Debug)]

@@ -273,7 +273,7 @@ struct SymbolTable {
     symbols: [Symbol; FSST_CODE_MAX as usize],
     hash_tab: [Symbol; FSST_HASH_TAB_SIZE],
     n_symbols: u16,
-    terminator: u16,
+    terminator: u8,
     // in a finalized symbol table, symbols are arranged by their symbol length,
     // in the order of 2, 3, 4, 5, 6, 7, 8, 1, codes < suffix_lim are 2 bytes codes that don't have a longer suffix
     suffix_lim: u16,
@@ -336,7 +336,7 @@ impl SymbolTable {
             symbols,
             hash_tab,
             n_symbols: 0,
-            terminator: 256,
+            terminator: 0,
             suffix_lim: FSST_CODE_MAX,
             len_histo: [0; FSST_CODE_BITS as usize],
         }
@@ -634,6 +634,18 @@ fn match_next_symbol_in_sample(st: &SymbolTable, word: &[u8], curr: usize) -> (u
     }
 }
 
+// Samples preserve whole values, so even the least frequent byte can occur
+// more times than the initial sample buffer capacity.
+fn least_frequent_byte(counts: &[usize; 256]) -> u8 {
+    let mut least = 0u8;
+    for byte in 1..=u8::MAX {
+        if counts[byte as usize] < counts[least as usize] {
+            least = byte;
+        }
+    }
+    least
+}
+
 // build_symbol_table constructs a symbol table from a sample of the input
 fn build_symbol_table<T: OffsetSizeTrait>(
     sample_buf: &[u8],
@@ -649,13 +661,7 @@ fn build_symbol_table<T: OffsetSizeTrait>(
     for &c in sample_buf {
         byte_histo[c as usize] += 1;
     }
-    let mut curr_min_histo = FSST_SAMPLEMAXSZ;
-    for (i, &this_byte_histo) in byte_histo.iter().enumerate() {
-        if this_byte_histo < curr_min_histo {
-            curr_min_histo = this_byte_histo;
-            st.terminator = i as u16;
-        }
-    }
+    st.terminator = least_frequent_byte(&byte_histo);
 
     let mut counters = Counters::new();
     let mut candidates: HashMap<SymbolKey, u32, FsstBuildHasher> =
@@ -752,7 +758,6 @@ fn build_symbol_table<T: OffsetSizeTrait>(
             };
 
         let limit = FSST_CODE_BASE as usize + st.n_symbols as usize;
-        let term_u8 = st.terminator as u8;
         for pos1 in 0..limit {
             let cnt1 = counters.count1_get(pos1);
             if cnt1 == 0 {
@@ -765,7 +770,7 @@ fn build_symbol_table<T: OffsetSizeTrait>(
                 s1,
                 if s1.symbol_len() == 1 { 8 } else { 1 } * cnt1 as u64,
             );
-            if s1.first() == term_u8 || s1.symbol_len() == MAX_SYMBOL_LENGTH as u32 {
+            if s1.first() == st.terminator || s1.symbol_len() == MAX_SYMBOL_LENGTH as u32 {
                 continue;
             }
             let row = counters.count2_row(pos1, limit);
@@ -775,7 +780,7 @@ fn build_symbol_table<T: OffsetSizeTrait>(
                 }
                 let s2 = st.symbols[pos2];
                 // multi-byte symbols cannot contain the terminator byte
-                if s2.first() != term_u8 {
+                if s2.first() != st.terminator {
                     let s3 = Symbol::concat(s1, s2);
                     add_or_inc(candidates, s3, cnt2 as u64);
                 }
@@ -899,7 +904,6 @@ fn compress_bulk<T: OffsetSizeTrait>(
     let strs_ptr = strs.as_ptr();
     let out_ptr = out.as_mut_ptr();
     let out_offsets_ptr = out_offsets.as_mut_ptr();
-    let terminator = st.terminator as u8;
     let mut tail = [0u8; 16];
     let mut out_curr = 0usize;
 
@@ -926,7 +930,7 @@ fn compress_bulk<T: OffsetSizeTrait>(
         if in_curr < end_curr {
             let rem = end_curr - in_curr;
             tail[..rem].copy_from_slice(&strs[in_curr..end_curr]);
-            tail[rem] = terminator;
+            tail[rem] = st.terminator;
             let mut t_curr = 0usize;
             let tail_ptr = tail.as_ptr();
             while t_curr < rem {
@@ -1292,12 +1296,12 @@ fn export_symbol_table(
 ) {
     let (suffix_lim, terminator, n_symbols) = match st {
         Some(st) => (st.suffix_lim, st.terminator, st.n_symbols),
-        None => (FSST_CODE_MAX, 256, 0),
+        None => (FSST_CODE_MAX, 0, 0),
     };
     let st_info: u64 = FSST_MAGIC
         | ((encoder_switch as u64) << 24)
         | (((suffix_lim & 255) as u64) << 16)
-        | (((terminator & 255) as u64) << 8)
+        | ((terminator as u64) << 8)
         | ((n_symbols & 255) as u64);
 
     let st_info_bytes = st_info.to_ne_bytes();
@@ -1876,37 +1880,22 @@ But exactly how the acquaintance and friendship came about, we cannot say.";
         }
     }
 
+    #[test]
+    fn test_terminator_for_large_sample() {
+        let mut counts = [FSST_SAMPLEMAXSZ + 1; 256];
+        counts[255] = FSST_SAMPLEMAXSZ;
+        assert_eq!(least_frequent_byte(&counts), 255);
+        counts[1] = FSST_SAMPLEMAXSZ;
+        assert_eq!(least_frequent_byte(&counts), 1);
+    }
+
     #[test_log::test(tokio::test)]
     async fn test_fsst() {
-        let test_input_size = 1024 * 1024;
-        let repeat_num = test_input_size / TEST_PARAGRAPH.len();
-        let test_input = TEST_PARAGRAPH.repeat(repeat_num);
-        helper(&test_input);
-
-        let test_input_size = 2 * 1024 * 1024;
-        let repeat_num = test_input_size / TEST_PARAGRAPH.len();
-        let test_input = TEST_PARAGRAPH.repeat(repeat_num);
-        helper(&test_input);
-
-        let test_input_size = 1024 * 1024;
-        let repeat_num = test_input_size / TEST_PARAGRAPH2.len();
-        let test_input = TEST_PARAGRAPH.repeat(repeat_num);
-        helper(&test_input);
-
-        let test_input_size = 2 * 1024 * 1024;
-        let repeat_num = test_input_size / TEST_PARAGRAPH2.len();
-        let test_input = TEST_PARAGRAPH2.repeat(repeat_num);
-        helper(&test_input);
-
-        let test_input_size = 1024 * 1024;
-        let repeat_num = test_input_size / TEST_PARAGRAPH3.len();
-        let test_input = TEST_PARAGRAPH3.repeat(repeat_num); // Also corrected `repea_num` to `repeat_num`
-        helper(&test_input);
-
-        let test_input_size = 2 * 1024 * 1024;
-        let repeat_num = test_input_size / TEST_PARAGRAPH3.len();
-        let test_input = TEST_PARAGRAPH3.repeat(repeat_num); // Also corrected `repea_num` to `repeat_num`
-        helper(&test_input);
+        for paragraph in [TEST_PARAGRAPH, TEST_PARAGRAPH2, TEST_PARAGRAPH3] {
+            for size in [1024 * 1024, 2 * 1024 * 1024] {
+                helper(&paragraph.repeat(size / paragraph.len()));
+            }
+        }
     }
 
     fn helper(test_input: &str) {

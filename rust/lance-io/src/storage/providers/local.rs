@@ -242,6 +242,7 @@ impl StorageProvider for FileStoreProvider {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
         let local_fsync = storage_options.local_bool("local_fsync")?;
+        let local_writer_thread = storage_options.local_bool("local_writer_thread")?;
         let external_tag_coordination =
             storage_options.local_bool("local_tag_external_coordination")?;
 
@@ -296,6 +297,7 @@ impl StorageProvider for FileStoreProvider {
         config.direct_local_io = local_dir_operations.is_none();
         config.local_dir_operations = local_dir_operations;
         config.local_fsync = local_fsync;
+        config.local_writer_thread = local_writer_thread;
         config.local_io = local_io;
         config.is_local = scheme != "file-object-store";
         config.is_remote = scheme == "file-object-store";
@@ -384,7 +386,28 @@ mod tests {
         assert_eq!(std::fs::read(file_path).unwrap(), b"data");
     }
 
+    #[tokio::test]
+    async fn test_local_writer_thread_storage_option() {
+        for (value, expected) in [(None, false), (Some("true"), true), (Some("FALSE"), false)] {
+            let options: HashMap<String, String> = value
+                .map(|v| HashMap::from([("local_writer_thread".to_owned(), v.to_owned())]))
+                .unwrap_or_default();
+            let params = StorageParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options),
+                )),
+                ..Default::default()
+            };
+            let config = FileStoreProvider
+                .new_backend(Url::parse("file:///").unwrap(), &params)
+                .await
+                .unwrap();
+            assert_eq!(config.local_writer_thread, expected, "{value:?}");
+        }
+    }
+
     #[rstest]
+    #[case::writer_thread("local_writer_thread")]
     #[case::durability("local_fsync")]
     #[case::tag_coordination("local_tag_external_coordination")]
     #[tokio::test]

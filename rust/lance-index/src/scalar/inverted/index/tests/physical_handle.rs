@@ -485,7 +485,10 @@ async fn test_verified_fts_idle_ownership_release_and_auth_rotation() {
         &[("alpha beta", 100), ("alpha gamma", 101), ("delta", 102)],
     )
     .await;
-    let cache = LanceCache::with_capacity(16 * 1024 * 1024);
+    // QuickCache drops entries during clear. Moka can defer reclamation past
+    // size() == 0, leaving cache references indistinguishable from snapshot owners.
+    let cache =
+        LanceCache::with_backend(Arc::new(QuickCacheBackend::with_capacity(16 * 1024 * 1024)));
     let metadata_cache = Arc::new(LanceCache::with_capacity(4 * 1024 * 1024));
 
     let revoked_a = Arc::new(AtomicBool::new(false));
@@ -562,7 +565,7 @@ async fn test_verified_fts_idle_ownership_release_and_auth_rotation() {
     assert_eq!(weak_store_a.strong_count(), 0);
     assert_eq!(weak_storage_a.strong_count(), 0);
     assert_eq!(weak_wrapper_a.strong_count(), 0);
-    // `PhysicalInvertedIndex` is still resident in Moka (`FtsPhysicalIndexCacheKey`).
+    // `PhysicalInvertedIndex` is still cached under `FtsPhysicalIndexCacheKey`.
     assert!(weak_physical.strong_count() > 0);
 
     // Revoke credentials A and open with fresh credentials B counting all storage reads.
@@ -631,7 +634,6 @@ async fn test_verified_fts_idle_ownership_release_and_auth_rotation() {
         .await
         .expect("snapshot entry present before clear");
     cache.clear().await;
-    // Drain any queued Moka write-log entries so invalidated handles drop deterministically.
     assert_eq!(cache.size().await, 0);
     let snap_inv = retained_entry
         .index()

@@ -73,9 +73,10 @@ use super::projection::{
 use super::sstable_cache::{DatasetCache, SsTableWarmer, open_sstable};
 use super::unload_blob_v2_schema;
 use crate::dataset::mem_wal::TOMBSTONE;
-use crate::dataset::mem_wal::index::{FtsMemIndex, FtsMemQuery, IndexStore};
-use crate::dataset::mem_wal::memtable::batch_store::BatchStore;
-use crate::dataset::mem_wal::memtable::scanner::{MemTableScanner, local_fts_query};
+use crate::dataset::mem_wal::index::{FtsMemIndex, FtsMemQuery};
+use crate::dataset::mem_wal::memtable::scanner::{
+    MemTableScanner, TransientFtsIndexSpec, local_fts_query,
+};
 use crate::dataset::scanner::fts::zero_candidate_plan;
 use crate::index::scalar::inverted::{
     indexed_fts_document_granularities, load_fts_tokenizer_params, resolve_fts_field,
@@ -515,50 +516,34 @@ fn active_source_can_execute_fts(
     }
 }
 
-/// Build a throwaway [`IndexStore`] carrying an inverted index on `column`,
-/// populated from the memtable's first `visible_batch_count` batches.
+/// Validate and build a deferred [`TransientFtsIndexSpec`] for `columns` over
+/// the memtable's first `visible_batch_count` batches without eagerly
+/// tokenizing or populating an [`IndexStore`] at plan time.
 ///
-/// The active memtable indexes only the columns in the write spec's maintained
-/// set, and that set is fixed when the spec is installed — an FTS index created
-/// afterwards can never join it. Without this, the arm for such a column is
-/// `empty_plan()`: the query succeeds, the plan says it consulted the memtable,
-/// and every matching row still in memory is missing from the answer.
+/// The actual throwaway `IndexStore` is constructed lazily inside
+/// `FtsIndexExec::execute` under the query's DataFusion `MemoryPool`, keeping
+/// transient indexing bounded by the task memory pool and releasing memory as
+/// soon as search/materialization completes.
 ///
-/// Indexing at query time costs a tokenize pass over the visible rows, which is
-/// what any brute-force scoring would cost anyway — and going through a real
-/// index means every query shape works here exactly as it does on a maintained
-/// column, compound trees included, rather than a hand-written subset.
-///
-/// Returns `None` when the memtable has no visible rows, so an empty memtable
-/// pays nothing.
-fn transient_fts_index_store(
-    batch_store: &Arc<BatchStore>,
+/// Returns `None` when the memtable has no visible batches, so an empty
+/// memtable pays nothing.
+fn build_transient_fts_index_spec(
     visible_batch_count: usize,
     schema: &SchemaRef,
     columns: &[String],
     document_granularity: DocumentGranularity,
     pk_columns: &[String],
     index_params: &HashMap<&str, InvertedIndexParams>,
-) -> Result<Option<Arc<IndexStore>>> {
+) -> Result<Option<TransientFtsIndexSpec>> {
     if visible_batch_count == 0 {
         return Ok(None);
     }
 
     let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref())?;
-    let field_ids = columns
-        .iter()
-        .map(|column| {
-            resolve_fts_field(&lance_schema, column, document_granularity)
-                .map(|field| (column.as_str(), field.final_field_id))
-        })
-        .collect::<Result<Vec<_>>>()?;
-
-    // PK columns first: `enable_pk_index` refuses to run once a search index
-    // holds rows, and the FTS exec needs the PK index to drop superseded
-    // postings before it applies the query limit.
-    let mut store = IndexStore::new();
-    if !pk_columns.is_empty() {
-        let resolved = pk_columns
+    let resolved_pk = if pk_columns.is_empty() {
+        Vec::new()
+    } else {
+        pk_columns
             .iter()
             .map(|name| {
                 schema
@@ -570,48 +555,30 @@ fn transient_fts_index_store(
                         ))
                     })
             })
-            .collect::<Result<Vec<_>>>()?;
-        store.enable_pk_index(&resolved);
-    }
-    // Inherit the persisted index's analyzer and positional settings. They are
-    // part of the query contract: a phrase query needs positions, and a
-    // stemming or n-gram tokenizer changes which terms a document produces, so
-    // defaults here would have the active rows disagree with base and SSTable
-    // rows about what matches — silently, by returning fewer rows. Defaults are
-    // right only when no persisted index covers the column, where there is no
-    // contract to match — except for positions. The base answers a phrase over
-    // an unindexed column from a flat scan, where positions are implicit, and a
-    // transient index built without them returns no phrase hit for rows the
-    // base finds. The index lives for one query over the visible prefix, so the
-    // extra storage is bounded by that prefix.
-    for (column, field_id) in field_ids {
+            .collect::<Result<Vec<_>>>()?
+    };
+
+    // Inherit the persisted index's analyzer and positional settings. Resolve
+    // fields at plan time without eagerly building and discarding a throwaway
+    // analyzer (e.g., loading multi-MiB Jieba dictionaries twice); analyzer
+    // construction is bounded under `TaskContext::memory_pool()` in
+    // `FtsIndexExec::build_deferred_store`.
+    let mut resolved_columns = Vec::with_capacity(columns.len());
+    for column in columns {
+        let resolved_field = resolve_fts_field(&lance_schema, column, document_granularity)?;
         let params = index_params
-            .get(column)
+            .get(column.as_str())
             .cloned()
             .unwrap_or_else(|| InvertedIndexParams::default().with_position(true))
             .document_granularity(document_granularity);
-        store.add_fts_with_params(
-            format!("__transient_fts_{column}"),
-            field_id,
-            column.to_string(),
-            params,
-        )?;
+        resolved_columns.push((column.clone(), resolved_field, params));
     }
 
-    // Exactly the query's snapshot of the published prefix. A bare `IndexStore`
-    // carries no durability cursors, so its own `visible_count` is its indexed
-    // prefix — indexing this many batches makes the two agree.
-    for position in 0..visible_batch_count {
-        let Some(stored) = batch_store.get(position) else {
-            break;
-        };
-        store.insert_with_batch_position(
-            &stored.data,
-            stored.row_offset,
-            Some(stored.batch_position),
-        )?;
-    }
-    Ok(Some(Arc::new(store)))
+    Ok(Some(TransientFtsIndexSpec {
+        schema: schema.clone(),
+        columns: resolved_columns,
+        pk_columns: resolved_pk,
+    }))
 }
 
 /// How the planner routes a query across the columns it names.
@@ -1456,15 +1423,15 @@ impl LsmFtsSearchPlanner {
                 // single store, and re-indexing a maintained column costs one
                 // tokenize pass over a memtable that is already paying for the
                 // missing one.
-                let index_store = if active_source_answers_fts(source, query, &stored_contracts) {
-                    index_store.clone()
+                let transient_spec = if active_source_answers_fts(source, query, &stored_contracts)
+                {
+                    None
                 } else {
                     let stored_index_params: HashMap<&str, InvertedIndexParams> = stored_contracts
                         .iter()
                         .map(|(&stored, contract)| (stored, contract.params.clone()))
                         .collect();
-                    match transient_fts_index_store(
-                        batch_store,
+                    match build_transient_fts_index_spec(
                         *visible_batch_count,
                         schema,
                         &stored_names,
@@ -1472,7 +1439,7 @@ impl LsmFtsSearchPlanner {
                         &pk_columns,
                         &stored_index_params,
                     )? {
-                        Some(store) => store,
+                        Some(spec) => Some(spec),
                         None => {
                             return self.empty_plan(target_schema);
                         }
@@ -1483,10 +1450,13 @@ impl LsmFtsSearchPlanner {
                 // returns has its older copies blocked.
                 let mut scanner = MemTableScanner::new_at_readable_count(
                     batch_store.clone(),
-                    index_store,
+                    index_store.clone(),
                     schema.clone(),
                     *visible_batch_count,
                 );
+                if let Some(spec) = transient_spec {
+                    scanner.with_transient_fts(spec);
+                }
                 // The append-only inverted index keeps an updated row's old
                 // postings live, so the memtable FTS exec needs PK columns to
                 // drop stale hits before it applies the query limit.
@@ -6854,5 +6824,337 @@ mod tests {
             search_ids(&planner, match_leaf("apple", "text")).await,
             vec![2, 3]
         );
+    }
+
+    #[tokio::test]
+    async fn test_search_refill_retry_with_memory_pool_and_selective_prefilter() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::prelude::{col, lit};
+
+        let mut id_meta = HashMap::new();
+        id_meta.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(id_meta),
+            Field::new("text", DataType::Utf8, true),
+            Field::new("status", DataType::Utf8, false),
+        ]));
+
+        // Frozen gen 1 has 40 docs matching "lance"; the top-scoring 35 are either
+        // shadowed by active gen 2 or fail `status = 'active'`, forcing SearchRefillExec
+        // to expand the candidate fetch and retry across generations.
+        let frozen_ids: Vec<i32> = (1..=40).collect();
+        let frozen_texts: Vec<String> = (1..=40)
+            .map(|i| format!("lance {}", "pad ".repeat(i as usize)))
+            .collect();
+        let frozen_status: Vec<&str> = (1..=40)
+            .map(|i| if i >= 36 { "active" } else { "archived" })
+            .collect();
+        let frozen_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(frozen_ids)),
+                Arc::new(StringArray::from(frozen_texts)),
+                Arc::new(StringArray::from(frozen_status)),
+            ],
+        )
+        .unwrap();
+        let frozen_store = Arc::new(BatchStore::with_capacity(16));
+        let mut frozen_indexes = IndexStore::new();
+        frozen_indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        frozen_indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        frozen_store.append(frozen_batch.clone()).unwrap();
+        frozen_indexes
+            .insert_with_batch_position(&frozen_batch, 0, Some(0))
+            .unwrap();
+
+        // Active gen 2 shadows id=36 and id=37 (moving them to archived), leaving
+        // ids 38, 39, 40 in frozen gen 1 as the only surviving hits for limit=3.
+        let active_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![36, 37])),
+                Arc::new(StringArray::from(vec!["lance newest", "lance newest"])),
+                Arc::new(StringArray::from(vec!["archived", "archived"])),
+            ],
+        )
+        .unwrap();
+        let active_store = Arc::new(BatchStore::with_capacity(16));
+        let mut active_indexes = IndexStore::new();
+        active_indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        // Leave active FTS unindexed so the deferred transient build path also participates!
+        active_store.append(active_batch.clone()).unwrap();
+        active_indexes
+            .insert_with_batch_position(&active_batch, 0, Some(0))
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store: active_store,
+                        index_store: Arc::new(active_indexes),
+                        schema: schema.clone(),
+                        generation: 2,
+                    },
+                    frozen: vec![InMemoryMemTableRef {
+                        batch_store: frozen_store,
+                        index_store: Arc::new(frozen_indexes),
+                        schema: schema.clone(),
+                        generation: 1,
+                    }],
+                },
+            );
+
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema)
+            .with_filter(Some(col("status").eq(lit("active"))));
+        let plan = planner
+            .plan_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+                Some(3),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Ample finite pool: SearchRefillExec retries and finds exact surviving rows 38, 39, 40.
+        let ample: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+        let ample_ctx = Arc::new(
+            datafusion::execution::TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(ample.clone())
+                    .build()
+                    .unwrap(),
+            )),
+        );
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, ample_ctx)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![38, 39, 40]);
+        assert_eq!(ample.reserved(), 0);
+
+        // Tight pool: fails closed cleanly with ResourcesExhausted and zero leak.
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let tight_ctx = Arc::new(
+            datafusion::execution::TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(tight.clone())
+                    .build()
+                    .unwrap(),
+            )),
+        );
+        let err = match plan.execute(0, tight_ctx) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(
+            matches!(
+                err,
+                datafusion::error::DataFusionError::ResourcesExhausted(_)
+            ),
+            "expected ResourcesExhausted under tight pool, got {err:?}"
+        );
+        assert_eq!(tight.reserved(), 0);
+    }
+
+    #[rstest::rstest]
+    #[case::maintained_frozen(true)]
+    #[case::deferred_transient_frozen(false)]
+    #[tokio::test]
+    async fn test_shadow_only_fts_refill_exec_under_memory_pool(#[case] frozen_indexed: bool) {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion::physical_plan::displayable;
+
+        let mut id_meta = HashMap::new();
+        id_meta.insert(
+            "lance-schema:unenforced-primary-key".to_string(),
+            "true".to_string(),
+        );
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false).with_metadata(id_meta),
+            Field::new("text", DataType::Utf8, true),
+        ]));
+
+        // Frozen gen 1 has 40 docs matching "lance" (shorter docs 1..=37 have
+        // higher BM25 scores than longer docs 38..=40).
+        let frozen_ids: Vec<i32> = (1..=40).collect();
+        let frozen_texts: Vec<String> = (1..=40)
+            .map(|i| format!("lance {}", "pad ".repeat(i as usize)))
+            .collect();
+        let frozen_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(frozen_ids)),
+                Arc::new(StringArray::from(frozen_texts)),
+            ],
+        )
+        .unwrap();
+        let frozen_store = Arc::new(BatchStore::with_capacity(16));
+        let mut frozen_indexes = IndexStore::new();
+        frozen_indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        if frozen_indexed {
+            frozen_indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        }
+        frozen_store.append(frozen_batch.clone()).unwrap();
+        frozen_indexes
+            .insert_with_batch_position(&frozen_batch, 0, Some(0))
+            .unwrap();
+
+        // Active gen 2 shadows top-scoring ids 1..=37 with non-matching text
+        // (no prefilter!), forcing `FtsRefillExec` to retry with growing budgets
+        // until surviving frozen rows 38, 39, 40 fill k = 3.
+        let active_ids: Vec<i32> = (1..=37).collect();
+        let active_texts: Vec<&str> = vec!["shadowed other"; 37];
+        let active_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(active_ids)),
+                Arc::new(StringArray::from(active_texts)),
+            ],
+        )
+        .unwrap();
+        let active_store = Arc::new(BatchStore::with_capacity(16));
+        let mut active_indexes = IndexStore::new();
+        active_indexes.enable_pk_index(&[("id".to_string(), 0)]);
+        if frozen_indexed {
+            active_indexes.add_fts("text_fts".to_string(), 1, "text".to_string());
+        }
+        active_store.append(active_batch.clone()).unwrap();
+        active_indexes
+            .insert_with_batch_position(&active_batch, 0, Some(0))
+            .unwrap();
+
+        let tmp = tempfile::tempdir().unwrap();
+        let base_uri = format!("{}/base", tmp.path().to_str().unwrap());
+        let collector = LsmDataSourceCollector::without_base_table(base_uri, vec![])
+            .with_in_memory_memtables(
+                uuid::Uuid::new_v4(),
+                InMemoryMemTables {
+                    active: InMemoryMemTableRef {
+                        batch_store: active_store,
+                        index_store: Arc::new(active_indexes),
+                        schema: schema.clone(),
+                        generation: 2,
+                    },
+                    frozen: vec![InMemoryMemTableRef {
+                        batch_store: frozen_store,
+                        index_store: Arc::new(frozen_indexes),
+                        schema: schema.clone(),
+                        generation: 1,
+                    }],
+                },
+            );
+
+        // No prefilter: planner installs `FtsRefillExec` for the shadowed frozen source.
+        let planner = LsmFtsSearchPlanner::new(collector, vec!["id".to_string()], schema);
+        let plan = planner
+            .plan_search(
+                FullTextSearchQuery::new("lance".to_string())
+                    .with_column("text".to_string())
+                    .unwrap(),
+                Some(3),
+                None,
+            )
+            .await
+            .unwrap();
+
+        let plan_text = displayable(plan.as_ref()).indent(true).to_string();
+        assert!(
+            plan_text.contains("FtsRefillExec"),
+            "expected FtsRefillExec in shadow-only plan (frozen_indexed={frozen_indexed}), got:\n{plan_text}"
+        );
+
+        let ample: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+        let ample_ctx = Arc::new(
+            datafusion::execution::TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(ample.clone())
+                    .build()
+                    .unwrap(),
+            )),
+        );
+        let batches: Vec<RecordBatch> = plan
+            .execute(0, ample_ctx)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let mut ids: Vec<i32> = batches
+            .iter()
+            .flat_map(|b| {
+                b.column_by_name("id")
+                    .unwrap()
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![38, 39, 40]);
+        assert_eq!(ample.reserved(), 0);
+
+        let mut metrics = Default::default();
+        lance_datafusion::exec::collect_execution_metrics(plan.as_ref(), &mut metrics);
+        let candidates_read = metrics
+            .all_counts
+            .get("candidates_read")
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            candidates_read > 3,
+            "expected FtsRefillExec retry with candidates_read > k=3 (frozen_indexed={frozen_indexed}), got {candidates_read}"
+        );
+
+        // Tight pool fails closed cleanly with ResourcesExhausted and zero leak.
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(1024));
+        let tight_ctx = Arc::new(
+            datafusion::execution::TaskContext::default().with_runtime(Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(tight.clone())
+                    .build()
+                    .unwrap(),
+            )),
+        );
+        let err = match plan.execute(0, tight_ctx) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(
+            matches!(
+                err,
+                datafusion::error::DataFusionError::ResourcesExhausted(_)
+            ),
+            "expected ResourcesExhausted under tight pool (frozen_indexed={frozen_indexed}), got {err:?}"
+        );
+        assert_eq!(tight.reserved(), 0);
     }
 }

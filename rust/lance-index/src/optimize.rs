@@ -137,9 +137,15 @@ pub struct OptimizeOptions {
     /// per logical index. At least two complete segments must fit; older segments
     /// and unindexed fragments are left untouched. Default: disabled.
     ///
-    /// Compatible segments merge directly. Otherwise only the selected coverage
-    /// is re-encoded using the newest selected segment's full model, without
-    /// training. Each segment is charged the greater of its physical index
+    /// Compatible segments merge directly when consolidated partitions stay
+    /// within the per-partition skew ceiling (`400,000` rows for flat IVF
+    /// sub-indices; `2,097,152` rows for HNSW sub-indices) and memory bounds.
+    /// Otherwise only the selected coverage is re-encoded using the newest
+    /// selected segment's quantizer and centroids, selectively sub-splitting
+    /// only oversized partitions via bounded local k-means if needed and
+    /// failing closed with `NotSupported` if skew cannot be resolved within
+    /// the partition cap (`max(K_ref, min(2 * K_ref, 8,000))`) or split depth.
+    /// Each segment is charged the greater of its physical index
     /// entries and its current covered fragments' physical rows, including
     /// deleted rows. This bounds both direct merges and raw-vector scans.
     /// Cannot be combined with retraining, partition rebalancing, an explicit
@@ -226,7 +232,20 @@ impl OptimizeOptions {
         }
     }
 
-    /// Consolidate a bounded suffix of each vector index without training.
+    /// Consolidate a bounded suffix of each vector index without a full model
+    /// retrain.
+    ///
+    /// Reuses the newest selected segment's quantizer and centroids directly
+    /// whenever consolidated partitions stay within the per-partition skew
+    /// ceiling (`400,000` rows for flat IVF sub-indices; `2,097,152` rows for
+    /// HNSW sub-indices). If any consolidated partition exceeds that ceiling,
+    /// consolidation selectively sub-splits only the oversized partition(s) via
+    /// bounded local k-means while keeping the remaining centroids and
+    /// quantizer intact. If skew cannot be resolved within the partition cap
+    /// (`max(K_ref, min(2 * K_ref, 8,000))`) or split depth (for example,
+    /// unsplittable zero-variance duplicates), planning fails closed with
+    /// `NotSupported`; callers can fall back to `retrain` or
+    /// [`Self::consolidate_selected`] with [`Self::max_rows_per_segment`].
     ///
     /// Unindexed rows remain available to ordinary queries and can be indexed
     /// separately with [`Self::append`]. A budget of zero is invalid.
@@ -239,10 +258,16 @@ impl OptimizeOptions {
 
     /// Consolidate the named segments of one vector index, wherever they sit.
     ///
-    /// Their rows are re-encoded, dropping deleted ones. Segments that share
-    /// one model keep it; otherwise a new model is trained on the selected
-    /// rows, since encoding data under a model trained on other data loses
-    /// recall. Output is one segment, or segments of at most
+    /// Segments that share one model merge directly when compatible (single
+    /// output segment, no partial deletions or overlay refresh, and within the
+    /// per-partition skew ceiling and memory bounds); otherwise they are
+    /// re-encoded using its quantizer and centroids (selectively sub-splitting
+    /// only oversized partitions above the per-partition skew ceiling, and
+    /// failing closed with `NotSupported` if skew cannot be resolved within
+    /// the partition cap or split depth). Segments with different models are
+    /// retrained on the selected rows, since encoding data under a model
+    /// trained on other data loses recall. Re-encoding drops deleted rows.
+    /// Output is one segment, or segments of at most
     /// [`Self::max_rows_per_segment`] live rows; a fragment larger than that is
     /// an output of its own. The selection is not bounded by a row budget, and
     /// segments the index no longer has are skipped.
