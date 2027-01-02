@@ -357,8 +357,8 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * server backed by {@link DirectoryNamespace} (such as {@link RestAdapter} with a directory
    * backend), send same-scale Decimal128 values (top-level or inside structs, lists, large lists,
    * fixed-size lists, and maps), and precision overflow throws {@link
-   * org.lance.namespace.errors.InvalidInputException}. Overwrite mode and first writes into a
-   * declared-empty table do not narrow.
+   * org.lance.namespace.errors.InvalidInputException}. Overwrite mode and first writes into a table
+   * declared with {@link #declareTable} that has no versions yet do not narrow.
    *
    * @param request the insert request
    * @param requestData the Arrow IPC stream bytes to insert
@@ -379,8 +379,9 @@ public class RestNamespace implements LanceNamespace, Closeable {
    * by {@link DirectoryNamespace} (such as {@link RestAdapter} with a directory backend), send
    * same-scale Decimal128 values (top-level or inside structs, lists, large lists, fixed-size
    * lists, and maps, including match keys), and precision overflow throws {@link
-   * org.lance.namespace.errors.InvalidInputException}. First writes into a declared-empty table do
-   * not narrow.
+   * org.lance.namespace.errors.InvalidInputException}. When neither matched updates nor unmatched
+   * inserts are enabled, only the match key ({@code on}) columns are narrowed. First writes into a
+   * table declared with {@link #declareTable} that has no versions yet do not narrow.
    *
    * @param request the merge-insert request
    * @param requestData the Arrow IPC stream bytes to merge-insert

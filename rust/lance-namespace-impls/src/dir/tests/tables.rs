@@ -2981,6 +2981,7 @@ async fn test_insert_into_table_narrows_decimal128_top_level_and_nested() {
     use lance_namespace::error::{ErrorCode, NamespaceError};
     use lance_namespace::models::{
         CreateTableBranchRequest, DeclareTableRequest, InsertIntoTableRequest,
+        MergeInsertIntoTableRequest,
     };
 
     let (namespace, _temp_dir) = create_test_namespace().await;
@@ -3290,6 +3291,44 @@ async fn test_insert_into_table_narrows_decimal128_top_level_and_nested() {
     let ds = Dataset::open(&location).await.unwrap();
     assert_eq!(ds.version().version, 2);
     assert_eq!(ds.count_rows(None).await.unwrap(), 4);
+
+    // Keys-only merge on a non-decimal key (`id`) skips narrowing unused narrow-decimal
+    // payload columns even when the source carries an out-of-range value.
+    let key_delete_resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["id".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete: Some(true),
+                ..Default::default()
+            },
+            make_decimal128_ipc(vec![make_decimal128_batch(vec![
+                (1, Some(1_000_000_000), Some(Some(9999))),
+                (2, Some(1_000_000_000), Some(Some(9999))),
+            ])]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(key_delete_resp.num_deleted_rows, Some(2));
+    assert_eq!(key_delete_resp.version, Some(3));
+    let ds = Dataset::open(&location).await.unwrap();
+    let remaining: Vec<RecordBatch> = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    assert_eq!(
+        collect_rows(&remaining),
+        vec![
+            (1, Some(125), Some(Some(1000))),
+            (2, Some(-250), Some(Some(2000))),
+        ]
+    );
 
     // Overwrite mode replaces the schema rather than narrowing into the old column types.
     namespace
@@ -3605,7 +3644,7 @@ async fn test_merge_insert_into_table_narrows_decimal128_including_join_key() {
     let err = namespace
         .merge_insert_into_table(
             MergeInsertIntoTableRequest {
-                id: Some(table_id),
+                id: Some(table_id.clone()),
                 on: Some(vec!["k".to_string()]),
                 when_matched_update_all: Some(true),
                 when_not_matched_insert_all: Some(true),
@@ -3630,4 +3669,120 @@ async fn test_merge_insert_into_table_narrows_decimal128_including_join_key() {
     let ds = Dataset::open(&location).await.unwrap();
     assert_eq!(ds.version().version, 2);
     assert_eq!(ds.count_rows(None).await.unwrap(), 4);
+
+    // Keys-only merge (no update, no insert, only filtered/unfiltered delete-by-source)
+    // narrows only the resolved join key (case-insensitive / backtick-quoted) and ignores
+    // out-of-range values in unused payload columns.
+    let filt_delete_resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["K".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete_filt: Some("k >= 4.00".to_string()),
+                ..Default::default()
+            },
+            make_src(vec![make_src_batch(vec![
+                (100, Some(999), Some(Some(1_000_000_000))),
+                (200, Some(999), Some(Some(1_000_000_000))),
+            ])]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(filt_delete_resp.num_updated_rows, Some(0));
+    assert_eq!(filt_delete_resp.num_inserted_rows, Some(0));
+    assert_eq!(filt_delete_resp.num_deleted_rows, Some(1));
+    assert_eq!(filt_delete_resp.version, Some(3));
+
+    // Overflow in the join key itself is still rejected in keys-only mode, even with
+    // case-insensitive `on`.
+    let key_overflow = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id.clone()),
+                on: Some(vec!["K".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete: Some(true),
+                ..Default::default()
+            },
+            make_src(vec![make_src_batch(vec![(
+                1_000_000_000,
+                Some(999),
+                Some(Some(1_000_000_000)),
+            )])]),
+        )
+        .await
+        .unwrap_err();
+    match &key_overflow {
+        lance_core::Error::Namespace { source, .. } => {
+            let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
+            assert_eq!(ns_err.code(), ErrorCode::InvalidInput, "{ns_err}");
+            assert!(ns_err.message().contains("Column 'k'"), "{ns_err}");
+            assert!(ns_err.message().contains("Decimal32(9, 2)"), "{ns_err}");
+        }
+        other => panic!("expected NamespaceError::InvalidInput, got {other:?}"),
+    }
+    let ds = Dataset::open(&location).await.unwrap();
+    assert_eq!(ds.version().version, 3);
+
+    // Backtick-quoted `on` also resolves the join key and deletes unmatched k=3.00,
+    // leaving k=1.00 and k=2.00 untouched.
+    let delete_resp = namespace
+        .merge_insert_into_table(
+            MergeInsertIntoTableRequest {
+                id: Some(table_id),
+                on: Some(vec!["`k`".to_string()]),
+                when_matched_update_all: None,
+                when_not_matched_insert_all: Some(false),
+                when_not_matched_by_source_delete: Some(true),
+                ..Default::default()
+            },
+            make_src(vec![make_src_batch(vec![
+                (100, Some(999), Some(Some(1_000_000_000))),
+                (200, Some(999), Some(Some(1_000_000_000))),
+            ])]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(delete_resp.num_updated_rows, Some(0));
+    assert_eq!(delete_resp.num_inserted_rows, Some(0));
+    assert_eq!(delete_resp.num_deleted_rows, Some(1));
+    assert_eq!(delete_resp.version, Some(4));
+
+    let ds = Dataset::open(&location).await.unwrap();
+    let remaining_batches: Vec<RecordBatch> = ds
+        .scan()
+        .try_into_stream()
+        .await
+        .unwrap()
+        .try_collect()
+        .await
+        .unwrap();
+    let mut remaining_rows: Vec<(i32, Option<i64>, Option<Option<i32>>)> = Vec::new();
+    for batch in &remaining_batches {
+        let ks = batch["k"].as_primitive::<Decimal32Type>();
+        let vs = batch["v"].as_primitive::<Decimal64Type>();
+        let s_struct = batch["s"].as_struct();
+        let ss = s_struct
+            .column_by_name("amount")
+            .unwrap()
+            .as_primitive::<Decimal32Type>();
+        for i in 0..batch.num_rows() {
+            let v = vs.is_valid(i).then(|| vs.value(i));
+            let s = s_struct
+                .is_valid(i)
+                .then(|| ss.is_valid(i).then(|| ss.value(i)));
+            remaining_rows.push((ks.value(i), v, s));
+        }
+    }
+    remaining_rows.sort_unstable();
+    assert_eq!(
+        remaining_rows,
+        vec![
+            (100, Some(1500), Some(Some(150))),
+            (200, Some(2000), Some(Some(200))),
+        ]
+    );
 }

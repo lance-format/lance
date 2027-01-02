@@ -224,11 +224,28 @@ fn restore_list_view<O: OffsetSizeTrait>(
     path: &str,
     visible: Option<&NullBuffer>,
 ) -> std::result::Result<ArrayRef, NarrowDecimalError> {
-    let mut used = vec![false; array.values().len()];
+    let values_len = array.values().len();
+    let mut used = vec![false; values_len];
     for (entry, (&offset, &size)) in array.offsets().iter().zip(array.sizes().iter()).enumerate() {
         if visible.is_none_or(|v| v.is_valid(entry)) {
-            let start = offset.as_usize();
-            let end = start + size.as_usize();
+            let Some(start) = offset.to_usize() else {
+                return Err(ArrowError::SchemaError(format!(
+                    "Column '{path}' has negative ListView offset {offset:?} at entry {entry}"
+                ))
+                .into());
+            };
+            let Some(len) = size.to_usize() else {
+                return Err(ArrowError::SchemaError(format!(
+                    "Column '{path}' has negative ListView size {size:?} at entry {entry}"
+                ))
+                .into());
+            };
+            let Some(end) = start.checked_add(len).filter(|&end| end <= values_len) else {
+                return Err(ArrowError::SchemaError(format!(
+                    "Column '{path}' ListView slice {start}..+{len} exceeds values length {values_len} at entry {entry}"
+                ))
+                .into());
+            };
             used[start..end].fill(true);
         }
     }
@@ -287,21 +304,51 @@ fn restore_run_end_encoded<R: RunEndIndexType>(
     visible: Option<&NullBuffer>,
 ) -> std::result::Result<ArrayRef, NarrowDecimalError> {
     let run_ends = array.run_ends();
+    let values_len = array.values().len();
+    if run_ends.values().len() != values_len {
+        return Err(ArrowError::SchemaError(format!(
+            "Column '{path}' RunEndEncoded run_ends length {} does not match values length {values_len}",
+            run_ends.values().len()
+        ))
+        .into());
+    }
     let slice_start = run_ends.offset();
-    let slice_end = slice_start + array.len();
-    let mut used = vec![false; array.values().len()];
+    let Some(slice_end) = slice_start.checked_add(array.len()) else {
+        return Err(ArrowError::SchemaError(format!(
+            "Column '{path}' RunEndEncoded slice offset {slice_start} + length {} overflows",
+            array.len()
+        ))
+        .into());
+    };
+    let mut used = vec![false; values_len];
     let mut prev_end = 0usize;
     for (run_idx, &run_end) in run_ends.values().iter().enumerate() {
-        let end = run_end.as_usize();
+        let Some(end) = run_end.to_usize() else {
+            return Err(ArrowError::SchemaError(format!(
+                "Column '{path}' has invalid RunEndEncoded run end {run_end:?} at run {run_idx}"
+            ))
+            .into());
+        };
+        if end <= prev_end {
+            return Err(ArrowError::SchemaError(format!(
+                "Column '{path}' has non-increasing RunEndEncoded run end {end} after {prev_end} at run {run_idx}"
+            ))
+            .into());
+        }
         let start = prev_end.max(slice_start);
         let stop = end.min(slice_end);
         if start < stop
-            && (visible.is_none()
-                || (start..stop).any(|pos| visible.unwrap().is_valid(pos - slice_start)))
+            && visible.is_none_or(|v| (start..stop).any(|pos| v.is_valid(pos - slice_start)))
         {
             used[run_idx] = true;
         }
         prev_end = end;
+    }
+    if prev_end < slice_end {
+        return Err(ArrowError::SchemaError(format!(
+            "Column '{path}' RunEndEncoded last run end {prev_end} is smaller than logical length {slice_end}"
+        ))
+        .into());
     }
     let values_visible = NullBuffer::from(used);
     let values = narrow_array_with_fallback(
@@ -313,12 +360,13 @@ fn restore_run_end_encoded<R: RunEndIndexType>(
     )?;
     let data = array.to_data();
     let run_ends_data = data.child_data()[0].clone();
-    Ok(make_array(
-        data.into_builder()
-            .data_type(target.clone())
-            .child_data(vec![run_ends_data, values.to_data()])
-            .build()?,
-    ))
+    let rebuilt = data
+        .into_builder()
+        .data_type(target.clone())
+        .child_data(vec![run_ends_data, values.to_data()])
+        .build()?;
+    rebuilt.validate_full()?;
+    Ok(make_array(rebuilt))
 }
 
 fn restore_sql_only_column(
@@ -2094,6 +2142,119 @@ mod tests {
                 .contains("Column 'dict.dictionary' cannot be narrowed"),
             "{err}"
         );
+    }
+
+    #[rstest::rstest]
+    #[case::out_of_bounds_slice(10i32, 5i32, "exceeds values length")]
+    #[case::negative_offset(-1i32, 1i32, "negative ListView offset")]
+    #[case::negative_size(0i32, -1i32, "negative ListView size")]
+    fn aggregate_input_rejects_malformed_list_view_without_panicking(
+        #[case] offset: i32,
+        #[case] size: i32,
+        #[case] expected_msg: &str,
+    ) {
+        use arrow::array::ArrayDataBuilder;
+        use arrow::buffer::Buffer;
+
+        let dec128_field = Arc::new(Field::new("item", DataType::Decimal128(9, 2), true));
+        let dec32_field = Arc::new(Field::new("item", DataType::Decimal32(9, 2), true));
+        let values = decimal128_column(9, 2, vec![Some(100), Some(200)]);
+        // Mirror C Data Interface import, which builds arrays with unchecked data.
+        // SAFETY: intentionally malformed offsets/sizes for bounds-check regression test.
+        let malformed_data = unsafe {
+            ArrayDataBuilder::new(DataType::ListView(dec128_field))
+                .len(1)
+                .buffers(vec![
+                    Buffer::from_slice_ref([offset]),
+                    Buffer::from_slice_ref([size]),
+                ])
+                .child_data(vec![values.to_data()])
+                .build_unchecked()
+        };
+        let malformed_lv = make_array(malformed_data);
+        let native = Arc::new(Schema::new(vec![Field::new(
+            "lv",
+            DataType::ListView(dec32_field),
+            true,
+        )]));
+        let java = widened_schema(&native).unwrap();
+        let batch = RecordBatch::try_new(java.clone(), vec![malformed_lv]).unwrap();
+        let mut restored =
+            aggregate_input(RecordBatchIterator::new(vec![Ok(batch)], java), native).unwrap();
+        let err = restored.next().unwrap().unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("Column 'lv'"), "{message}");
+        assert!(message.contains(expected_msg), "{message}");
+    }
+
+    #[rstest::rstest]
+    #[case::length_mismatch(
+        vec![1, 2, 3],
+        vec![Some(100)],
+        3,
+        "run_ends length 3 does not match values length 1"
+    )]
+    #[case::truncated_run_ends(
+        vec![1],
+        vec![Some(100)],
+        5,
+        "last run end 1 is smaller than logical length 5"
+    )]
+    #[case::zero_run_end(
+        vec![0, 2],
+        vec![Some(100), Some(200)],
+        2,
+        "non-increasing RunEndEncoded run end 0 after 0"
+    )]
+    #[case::duplicate_run_end(
+        vec![2, 2],
+        vec![Some(100), Some(200)],
+        2,
+        "non-increasing RunEndEncoded run end 2 after 2"
+    )]
+    #[case::malformed_trailing_run_end(
+        vec![2, -1],
+        vec![Some(100), Some(200)],
+        2,
+        "invalid RunEndEncoded run end -1"
+    )]
+    fn aggregate_input_rejects_malformed_run_end_encoded_without_panicking(
+        #[case] run_ends_vals: Vec<i32>,
+        #[case] decimal_vals: Vec<Option<i128>>,
+        #[case] logical_len: usize,
+        #[case] expected_msg: &str,
+    ) {
+        use arrow::array::ArrayDataBuilder;
+
+        let ree_type = |dt: DataType| {
+            DataType::RunEndEncoded(
+                Arc::new(Field::new("run_ends", DataType::Int32, false)),
+                Arc::new(Field::new("values", dt, true)),
+            )
+        };
+        let run_ends = Int32Array::from(run_ends_vals);
+        let values = decimal128_column(9, 2, decimal_vals);
+        // SAFETY: intentionally malformed run_ends/values to test FFI validation.
+        let malformed_data = unsafe {
+            ArrayDataBuilder::new(ree_type(DataType::Decimal128(9, 2)))
+                .len(logical_len)
+                .child_data(vec![run_ends.to_data(), values.to_data()])
+                .build_unchecked()
+        };
+        let malformed_ree = make_array(malformed_data);
+        let native = Arc::new(Schema::new(vec![Field::new(
+            "ree",
+            ree_type(DataType::Decimal32(9, 2)),
+            true,
+        )]));
+        let java = widened_schema(&native).unwrap();
+        let batch = RecordBatch::try_new(java.clone(), vec![malformed_ree]).unwrap();
+        let mut restored =
+            aggregate_input(RecordBatchIterator::new(vec![Ok(batch)], java), native).unwrap();
+        let err = restored.next().unwrap().unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("Column 'ree'"), "{message}");
+        assert!(message.contains(expected_msg), "{message}");
     }
 
     #[test]

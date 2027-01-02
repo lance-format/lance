@@ -438,8 +438,8 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
    * Decimal32 or Decimal64 fields of the same scale (top-level or inside structs, lists, large
    * lists, fixed-size lists, and maps) are narrowed to the target type; a value outside the target
    * precision throws {@link org.lance.namespace.errors.InvalidInputException}. Overwrite mode and
-   * first writes into a declared-empty table do not narrow. Input declaring Decimal32 or Decimal64
-   * throws {@link UnsupportedOperationException}.
+   * first writes into a table declared with {@link #declareTable} that has no versions yet do not
+   * narrow. Input declaring Decimal32 or Decimal64 throws {@link UnsupportedOperationException}.
    *
    * @param request the insert request
    * @param requestData the Arrow IPC stream bytes to insert
@@ -459,9 +459,10 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
    * Decimal32 or Decimal64 fields of the same scale (top-level or inside structs, lists, large
    * lists, fixed-size lists, and maps, including match keys) are narrowed to the target type; a
    * value outside the target precision throws {@link
-   * org.lance.namespace.errors.InvalidInputException}. First writes into a declared-empty table do
-   * not narrow. Input declaring Decimal32 or Decimal64 throws {@link
-   * UnsupportedOperationException}.
+   * org.lance.namespace.errors.InvalidInputException}. When neither matched updates nor unmatched
+   * inserts are enabled, only the match key ({@code on}) columns are narrowed. First writes into a
+   * table declared with {@link #declareTable} that has no versions yet do not narrow. Input
+   * declaring Decimal32 or Decimal64 throws {@link UnsupportedOperationException}.
    *
    * @param request the merge-insert request
    * @param requestData the Arrow IPC stream bytes to merge-insert

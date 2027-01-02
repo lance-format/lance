@@ -357,8 +357,12 @@ where
             if source_sorted == sorted =>
         {
             let array = column.as_map();
-            let entry_visible =
-                visible_list_values(array.offsets(), array.entries().len(), visible.as_ref());
+            let entry_visible = visible_list_values(
+                array.offsets(),
+                array.entries().len(),
+                visible.as_ref(),
+                path,
+            )?;
             let narrowed = narrow_array_with_fallback(
                 &(Arc::new(array.entries().clone()) as ArrayRef),
                 entries.data_type(),
@@ -456,7 +460,7 @@ where
         Option<&NullBuffer>,
     ) -> std::result::Result<ArrayRef, NarrowDecimalError>,
 {
-    let values_visible = visible_list_values(array.offsets(), array.values().len(), visible);
+    let values_visible = visible_list_values(array.offsets(), array.values().len(), visible, path)?;
     narrow_array_with_fallback(
         array.values(),
         item.data_type(),
@@ -467,16 +471,56 @@ where
 }
 
 /// Which of a list's `values_len` values belong to a visible entry, or `None` when
-/// all of them do.
+/// all of them do. Validates offset bounds and monotonicity up front so malformed
+/// FFI-imported arrays return a schema error instead of panicking or overflowing.
 fn visible_list_values<O: OffsetSizeTrait>(
     offsets: &OffsetBuffer<O>,
     values_len: usize,
     visible: Option<&NullBuffer>,
-) -> Option<NullBuffer> {
-    let first = offsets.first().map_or(0, |offset| offset.as_usize());
-    let last = offsets.last().map_or(0, |offset| offset.as_usize());
+    path: &str,
+) -> std::result::Result<Option<NullBuffer>, NarrowDecimalError> {
+    let Some(&first_raw) = offsets.first() else {
+        return Err(
+            ArrowError::SchemaError(format!("Column '{path}' has empty list offsets")).into(),
+        );
+    };
+    let Some(first) = first_raw.to_usize() else {
+        return Err(ArrowError::SchemaError(format!(
+            "Column '{path}' has negative list offset {first_raw:?} at index 0"
+        ))
+        .into());
+    };
+    if first > values_len {
+        return Err(ArrowError::SchemaError(format!(
+            "Column '{path}' list offset {first} exceeds values length {values_len} at index 0"
+        ))
+        .into());
+    }
+    let mut prev = first;
+    for (idx, &raw) in offsets.iter().enumerate().skip(1) {
+        let Some(end) = raw.to_usize() else {
+            return Err(ArrowError::SchemaError(format!(
+                "Column '{path}' has negative list offset {raw:?} at index {idx}"
+            ))
+            .into());
+        };
+        if end < prev {
+            return Err(ArrowError::SchemaError(format!(
+                "Column '{path}' has non-monotonic list offset {end} after {prev} at index {idx}"
+            ))
+            .into());
+        }
+        if end > values_len {
+            return Err(ArrowError::SchemaError(format!(
+                "Column '{path}' list offset {end} exceeds values length {values_len} at index {idx}"
+            ))
+            .into());
+        }
+        prev = end;
+    }
+    let last = prev;
     if visible.is_none() && first == 0 && last == values_len {
-        return None;
+        return Ok(None);
     }
     let mut builder = BooleanBufferBuilder::new(values_len);
     builder.append_n(first, false);
@@ -485,7 +529,7 @@ fn visible_list_values<O: OffsetSizeTrait>(
         builder.append_n(end - start, visible.is_none_or(|v| v.is_valid(entry)));
     }
     builder.append_n(values_len - last, false);
-    Some(NullBuffer::new(builder.finish()))
+    Ok(Some(NullBuffer::new(builder.finish())))
 }
 
 #[cfg(test)]
@@ -1172,5 +1216,101 @@ mod tests {
             "{err}"
         );
         assert!(err.to_string().contains("Map entries struct"), "{err}");
+    }
+
+    #[rstest]
+    #[case::out_of_bounds(vec![0i32, 10], "exceeds values length")]
+    #[case::negative_offset(vec![-1i32, 2], "negative list offset")]
+    #[case::non_monotonic(vec![2i32, 1], "non-monotonic list offset")]
+    #[case::interior_non_monotonic_fast_path(vec![0i32, 5, 2], "exceeds values length")]
+    #[case::interior_non_monotonic_in_bounds(vec![0i32, 2, 1, 2], "non-monotonic list offset")]
+    #[case::zero_len_sliced_oob(vec![10i32], "exceeds values length")]
+    fn narrow_array_rejects_malformed_list_offsets_without_panicking(
+        #[case] offsets: Vec<i32>,
+        #[case] expected_msg: &str,
+    ) {
+        use arrow_buffer::Buffer;
+        use arrow_data::ArrayData;
+
+        let values = decimal128_column(18, 2, vec![Some(100), Some(200)]);
+        let len = offsets.len().saturating_sub(1);
+        // SAFETY: mirrors FFI import (`ArrayData::new_unchecked`) to test bounds checks.
+        let malformed_data = unsafe {
+            ArrayData::builder(DataType::List(decimal128_field("item", true)))
+                .len(len)
+                .buffers(vec![Buffer::from_slice_ref(&offsets)])
+                .child_data(vec![values.to_data()])
+                .build_unchecked()
+        };
+        let malformed = arrow_array::make_array(malformed_data);
+        let target = DataType::List(decimal32_field("item", true));
+
+        let err = narrow_array(&malformed, &target, "l").unwrap_err();
+        assert!(
+            matches!(err, NarrowDecimalError::Arrow(ArrowError::SchemaError(_))),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("Column 'l'"), "{message}");
+        assert!(message.contains(expected_msg), "{message}");
+    }
+
+    #[test]
+    fn narrow_array_rejects_malformed_map_offsets_without_panicking() {
+        use arrow_buffer::Buffer;
+        use arrow_data::ArrayData;
+
+        let keys: ArrayRef = Arc::new(Int32Array::from(vec![1, 2]));
+        let values = decimal128_column(18, 2, vec![Some(100), Some(200)]);
+        let entries = StructArray::from(vec![
+            (Arc::new(Field::new("key", DataType::Int32, false)), keys),
+            (decimal128_field("value", true), values),
+        ]);
+        let entries_field = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+        // SAFETY: mirrors FFI import (`ArrayData::new_unchecked`) to test bounds checks.
+        let malformed_data = unsafe {
+            ArrayData::builder(DataType::Map(entries_field, false))
+                .len(1)
+                .buffers(vec![Buffer::from_slice_ref([0i32, 10])])
+                .child_data(vec![entries.to_data()])
+                .build_unchecked()
+        };
+        let malformed = arrow_array::make_array(malformed_data);
+        let target_entries = Arc::new(Field::new(
+            "entries",
+            DataType::Struct(
+                vec![
+                    Field::new("key", DataType::Int32, false),
+                    Field::new("value", DataType::Decimal32(9, 2), true),
+                ]
+                .into(),
+            ),
+            false,
+        ));
+        let target = DataType::Map(target_entries, false);
+
+        let err = narrow_array(&malformed, &target, "m").unwrap_err();
+        assert!(
+            matches!(err, NarrowDecimalError::Arrow(ArrowError::SchemaError(_))),
+            "{err}"
+        );
+        let message = err.to_string();
+        assert!(message.contains("Column 'm'"), "{message}");
+        assert!(message.contains("exceeds values length"), "{message}");
+    }
+
+    #[test]
+    fn narrow_array_handles_zero_len_sliced_list_with_hidden_overflow() {
+        let source: ArrayRef = Arc::new(ListArray::new(
+            decimal128_field("item", true),
+            OffsetBuffer::new(vec![1i32].into()),
+            decimal128_column(18, 2, vec![Some(OVERFLOW), Some(OVERFLOW)]),
+            None,
+        ));
+        let target = DataType::List(decimal32_field("item", true));
+
+        let narrowed = narrow_array(&source, &target, "l").unwrap();
+        assert_eq!(narrowed.len(), 0);
+        assert_eq!(narrowed.data_type(), &target);
     }
 }
