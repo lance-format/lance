@@ -55,6 +55,7 @@ impl BranchLocation {
             Some((path, query)) => (path, Some(query)),
             None => (path_str, None),
         };
+        let path_part = path_part.strip_suffix('/').unwrap_or(path_part);
         let branch_suffix = format!("{}/{}", BRANCH_DIR, branch_name);
         let branch_suffix = branch_suffix.as_str();
         let root_path_str = path_part
@@ -351,6 +352,18 @@ mod tests {
 
     #[test]
     fn test_root_uri() {
+        assert_eq!(
+            BranchLocation::root_uri("file:///tmp/table.lance/tree/dev/", Some("dev")).unwrap(),
+            "file:///tmp/table.lance"
+        );
+        assert_eq!(
+            BranchLocation::root_uri(
+                "s3+ddb://bucket/table.lance/tree/bugfix/a/?ddbTableName=t",
+                Some("bugfix/a"),
+            )
+            .unwrap(),
+            "s3+ddb://bucket/table.lance?ddbTableName=t"
+        );
         assert_eq!(
             BranchLocation::root_uri("s3://bucket/table.lance/tree/bugfix/a", Some("bugfix/a"))
                 .unwrap(),
