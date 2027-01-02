@@ -86,10 +86,12 @@ impl<'a> TransactionRebase<'a> {
                 let is_create_index =
                     matches!(transaction.operation, Operation::CreateIndex { .. });
                 let read_fragments = if is_create_index {
-                    Some(ReadFragments {
+                    Some(Box::new(ReadFragments {
                         fragments: dataset.view().load_all_fragments().await?,
                         moved_files: None,
-                    })
+                        dataset: (dataset.manifest.version == transaction.read_version)
+                            .then(|| dataset.clone()),
+                    }))
                 } else {
                     None
                 };
@@ -348,10 +350,11 @@ impl<'a> TransactionRebase<'a> {
     pub(crate) async fn with_read_version_dataset(mut self, dataset: &Table) -> Result<Self> {
         match self.transaction.operation {
             Operation::CreateIndex { .. } => {
-                self.read_fragments = Some(ReadFragments {
+                self.read_fragments = Some(Box::new(ReadFragments {
                     fragments: dataset.view().load_all_fragments().await?,
                     moved_files: None,
-                });
+                    dataset: Some(dataset.clone()),
+                }));
                 self.read_schema = Some(dataset.schema().clone());
             }
             Operation::Merge { .. } | Operation::CompositeOperation(_) => {
@@ -385,6 +388,17 @@ impl<'a> TransactionRebase<'a> {
     /// CreateIndex writes the fragment reuse index itself, which
     /// `finish_create_index` checks, or the MemWAL index, which covers no
     /// fragments.
+    /// Supply the canonical vector index details compatibility predicate for
+    /// disjoint untagged `CreateIndex` rebasing.
+    pub(crate) fn set_vector_details_compatibility(
+        &mut self,
+        predicate: fn(&prost_types::Any, &prost_types::Any) -> bool,
+    ) {
+        if let Some(reuse) = self.untagged_reuse.as_deref_mut() {
+            reuse.vector_details_compatible = predicate;
+        }
+    }
+
     async fn load_untagged_reuse(
         &mut self,
         dataset: &Table,
@@ -408,26 +422,33 @@ impl<'a> TransactionRebase<'a> {
         ) {
             return Ok(());
         }
-        let mut reuse = UntaggedReuse {
+        let latest_live_fragments = dataset.view().load_fragment_bitmap().await?.into_owned();
+        let latest_fragments = dataset.view().load_all_fragments().await?;
+        let mut reuse = Box::new(UntaggedReuse {
             groups: HashSet::new(),
             sources: HashMap::new(),
+            details: None,
+            loaded_from_manifest: true,
+            latest_live_fragments,
+            latest_manifest_indices: indices.to_vec(),
+            latest_fragments,
+            vector_details_compatible: |_, _| false,
             manifest: dataset.manifest.clone(),
-        };
+        });
         if let Some(entry) = entry {
             let details = load_frag_reuse_index_details(dataset, entry).await?;
-            for group in details
-                .versions
-                .iter()
-                .flat_map(|version| version.groups.iter())
-            {
-                let old: Arc<[u64]> = sorted_ids(group.old_frags.iter().map(|f| f.id)).into();
-                for new in &group.new_frags {
-                    reuse.sources.insert(new.id as u32, old.clone());
+            for version in &details.versions {
+                for group in &version.groups {
+                    let old: Arc<[u64]> = sorted_ids(group.old_frags.iter().map(|f| f.id)).into();
+                    for new in &group.new_frags {
+                        reuse.sources.insert(new.id as u32, old.clone());
+                    }
+                    reuse.groups.insert(old);
                 }
-                reuse.groups.insert(old);
             }
+            reuse.details = Some(details);
         }
-        self.untagged_reuse = Some(Box::new(reuse));
+        self.untagged_reuse = Some(reuse);
         Ok(())
     }
 
@@ -438,7 +459,7 @@ impl<'a> TransactionRebase<'a> {
     /// read version's fragments, so a change the checks did not see could lie
     /// under any moved file.
     pub(crate) fn track_moved_files(&mut self) {
-        if let Some(read) = &mut self.read_fragments {
+        if let Some(read) = self.read_fragments.as_deref_mut() {
             read.moved_files = Some(HashMap::new());
         }
     }

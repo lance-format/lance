@@ -44,6 +44,18 @@ pub trait CommitIndexHook: Send + Sync {
         None
     }
 
+    /// Whether two serialized vector index detail payloads represent compatible
+    /// logical vector configurations for disjoint untagged `CreateIndex`
+    /// rebasing. Implementations must fail closed on non-vector, legacy,
+    /// malformed, or unrecognized payloads and ignore per-segment routing
+    /// fingerprints.
+    #[doc(hidden)]
+    fn vector_details_compatibility_predicate(
+        &self,
+    ) -> fn(&prost_types::Any, &prost_types::Any) -> bool {
+        |_, _| false
+    }
+
     /// Fill in legacy details when they can be inferred from the index files.
     /// Leave indices whose details are unknown or unreadable alone.
     async fn infer_legacy_details(&self, table: &Table, indices: &mut [IndexMetadata]);

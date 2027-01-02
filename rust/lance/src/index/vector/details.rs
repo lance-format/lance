@@ -389,6 +389,102 @@ pub(in crate::index) fn decode_vector_details(
         .map_err(|error| Error::index(format!("Failed to deserialize VectorIndexDetails: {error}")))
 }
 
+fn validate_known_wire_tags(
+    mut cursor: &[u8],
+    allowed: &[u32],
+    nested: impl Fn(u32, &[u8]) -> Option<()>,
+) -> Option<()> {
+    let ctx = prost::encoding::DecodeContext::default();
+    while !cursor.is_empty() {
+        let (tag, wire_type) = prost::encoding::decode_key(&mut cursor).ok()?;
+        if !allowed.contains(&tag) {
+            return None;
+        }
+        if wire_type == prost::encoding::WireType::LengthDelimited {
+            let len = usize::try_from(prost::encoding::decode_varint(&mut cursor).ok()?).ok()?;
+            let sub = cursor.get(..len)?;
+            cursor = &cursor[len..];
+            nested(tag, sub)?;
+        } else {
+            prost::encoding::skip_field(wire_type, tag, &mut cursor, ctx.clone()).ok()?;
+        }
+    }
+    Some(())
+}
+
+fn decode_known_vector_details(details: &prost_types::Any) -> Option<VectorIndexDetails> {
+    let mut decoded = decode_vector_details(details).ok()??;
+    // Compile-time exhaustiveness guards: adding a field to `VectorIndexDetails`
+    // or any nested message must update the corresponding known-tag allowlist.
+    let VectorIndexDetails {
+        metric_type,
+        target_partition_size: _,
+        hnsw_index_config,
+        compression,
+        runtime_hints: _,
+        coarse_routing_identity,
+    } = &decoded;
+    VectorMetricType::try_from(*metric_type).ok()?;
+    if let Some(pb::HnswParameters {
+        max_connections: _,
+        construction_ef: _,
+        max_level: _,
+    }) = hnsw_index_config
+    {}
+    if let Some(compression) = compression {
+        match compression {
+            Compression::Pq(pb::vector_index_details::ProductQuantization {
+                num_bits: _,
+                num_sub_vectors: _,
+            })
+            | Compression::Sq(pb::vector_index_details::ScalarQuantization { num_bits: _ })
+            | Compression::Flat(FlatCompression {}) => {}
+            Compression::Rq(pb::vector_index_details::RabitQuantization {
+                num_bits: _,
+                rotation_type,
+            }) => {
+                rabit_quantization::RotationType::try_from(*rotation_type).ok()?;
+            }
+        }
+    }
+    if let Some(pb::CoarseRoutingIdentity {
+        segment_uuid: _,
+        fingerprint: _,
+    }) = coarse_routing_identity
+    {}
+    validate_known_wire_tags(
+        details.value.as_slice(),
+        &[1, 2, 3, 4, 5, 6, 8, 9, 10],
+        |tag, sub| match tag {
+            3 => validate_known_wire_tags(sub, &[1, 2, 3], |_, _| None),
+            4 => validate_known_wire_tags(sub, &[1, 2], |_, _| None),
+            5 => validate_known_wire_tags(sub, &[1], |_, _| None),
+            6 => validate_known_wire_tags(sub, &[1, 2], |_, _| None),
+            8 => validate_known_wire_tags(sub, &[], |_, _| None),
+            9 => validate_known_wire_tags(sub, &[1, 2], |_, _| Some(())),
+            10 => validate_known_wire_tags(sub, &[1, 2], |_, _| Some(())),
+            _ => None,
+        },
+    )?;
+    // Per-segment IVF coarse quantizer identity may differ across segments of
+    // the same logical vector index.
+    decoded.coarse_routing_identity = None;
+    Some(decoded)
+}
+
+/// Fail-closed canonical compatibility comparison for serialized
+/// [`VectorIndexDetails`] payloads during disjoint untagged `CreateIndex`
+/// rebasing.
+pub fn compatible_vector_details(lhs: &prost_types::Any, rhs: &prost_types::Any) -> bool {
+    let (Some(lhs), Some(rhs)) = (
+        decode_known_vector_details(lhs),
+        decode_known_vector_details(rhs),
+    ) else {
+        return false;
+    };
+    lhs == rhs
+}
+
 /// Returns true if this is a vector index whose details need to be inferred from disk.
 ///
 /// This covers two legacy cases:
@@ -1763,5 +1859,64 @@ mod tests {
         };
         assert_eq!(ivf.max_iters, 99);
         // Unknown keys silently ignored — no panic
+    }
+
+    #[test]
+    fn test_compatible_vector_details_canonical_and_fail_closed() {
+        let vec_any = |payload: &[u8]| prost_types::Any {
+            type_url: "/lance.index.pb.VectorIndexDetails".to_string(),
+            value: payload.to_vec(),
+        };
+
+        // Independently serialized runtime_hints in opposite wire order and
+        // distinct per-segment coarse_routing_identity compare compatible.
+        let hints_ab_id1 = vec_any(&[
+            8, 2, 50, 4, 8, 5, 16, 1, // metric_type=2, rq={num_bits:5, rotation:1}
+            74, 6, 10, 1, b'a', 18, 1, b'1', // runtime_hints["a"] = "1"
+            74, 6, 10, 1, b'b', 18, 1, b'2', // runtime_hints["b"] = "2"
+            82, 4, 10, 2, 1, 2, // coarse_routing_identity (segment 1)
+        ]);
+        let hints_swapped_id2 = vec_any(&[
+            8, 2, 50, 4, 8, 5, 16, 1, // metric_type=2, rq={num_bits:5, rotation:1}
+            74, 6, 10, 1, b'b', 18, 1, b'2', // runtime_hints["b"] = "2"
+            74, 6, 10, 1, b'a', 18, 1, b'1', // runtime_hints["a"] = "1"
+            82, 4, 10, 2, 3, 4, // coarse_routing_identity (segment 2)
+        ]);
+        assert!(compatible_vector_details(&hints_ab_id1, &hints_swapped_id2));
+
+        // Mismatched quantizer (PQ vs RQ) fails closed.
+        let pq_details = vec_any(&[8, 2, 34, 4, 8, 8, 16, 16]);
+        assert!(!compatible_vector_details(&hints_ab_id1, &pq_details));
+
+        // Unknown top-level protobuf tag (tag 11) fails closed.
+        let unknown_tag = vec_any(&[8, 2, 50, 4, 8, 5, 16, 1, 88, 1]);
+        assert!(!compatible_vector_details(&unknown_tag, &unknown_tag));
+
+        // Unknown nested protobuf tag inside RabitQuantization (tag 3) fails closed.
+        let unknown_nested_tag = vec_any(&[8, 2, 50, 6, 8, 5, 16, 1, 24, 7]);
+        assert!(!compatible_vector_details(
+            &unknown_nested_tag,
+            &unknown_nested_tag
+        ));
+
+        // Unknown metric_type enum value (99) fails closed even on self-comparison.
+        let unknown_metric = vec_any(&[8, 99, 50, 4, 8, 5, 16, 1]);
+        assert!(!compatible_vector_details(&unknown_metric, &unknown_metric));
+
+        // Unknown RabitQuantization.rotation_type enum value (99) fails closed.
+        let unknown_rotation = vec_any(&[8, 2, 50, 4, 8, 5, 16, 99]);
+        assert!(!compatible_vector_details(
+            &unknown_rotation,
+            &unknown_rotation
+        ));
+
+        // Legacy empty payload and non-vector type URL fail closed.
+        let empty = vec_any(&[]);
+        assert!(!compatible_vector_details(&empty, &empty));
+        let non_vector = prost_types::Any {
+            type_url: "/lance.table.BTreeIndexDetails".to_string(),
+            value: vec![8, 2],
+        };
+        assert!(!compatible_vector_details(&non_vector, &non_vector));
     }
 }

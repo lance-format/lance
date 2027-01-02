@@ -262,6 +262,12 @@ impl CommitIndexHook for LanceCommitHook {
         Some("lance.vector-details")
     }
 
+    fn vector_details_compatibility_predicate(
+        &self,
+    ) -> fn(&prost_types::Any, &prost_types::Any) -> bool {
+        crate::index::vector::details::compatible_vector_details
+    }
+
     async fn infer_legacy_details(&self, table: &Table, indices: &mut [IndexMetadata]) {
         infer_missing_vector_details(&self.dataset(table), indices).await;
     }

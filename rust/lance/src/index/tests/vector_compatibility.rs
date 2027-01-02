@@ -1742,3 +1742,86 @@ async fn test_tier2_fallback_zero_dimension_centroidless_ivf() {
     assert_eq!(stats, (1, 1));
     assert_no_vector_state_cached(&fresh, &[&seg0, &seg1_centroidless]).await;
 }
+
+#[tokio::test]
+async fn test_lance_commit_hook_rebases_disjoint_untagged_vector_create_index() {
+    let dir = TempStrDir::default();
+    let uri = dir.to_string();
+    let mut dataset = write_float_vector_dataset(&uri, 8, 4, 64, false, None).await;
+    let params = VectorIndexParams::with_ivf_rq_params(
+        DistanceType::L2,
+        IvfBuildParams::new(2),
+        RQBuildParams::with_rotation_type(1, RQRotationType::Fast),
+    );
+    let mut initial = Vec::new();
+    for frag in 0..3u32 {
+        initial.push(build_uncommitted_segment(&mut dataset, &params, vec![frag]).await);
+    }
+    dataset
+        .commit_existing_index_segments("vector_idx", "vector", initial)
+        .await
+        .unwrap();
+
+    let base = Dataset::open(&uri).await.unwrap();
+    let base_version = base.version_id();
+    let base_segments = base.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(base_segments.len(), 3);
+    let seg_by_frag = |frag: u32| {
+        base_segments
+            .iter()
+            .find(|seg| {
+                seg.fragment_bitmap
+                    .as_ref()
+                    .is_some_and(|bm| bm.contains(frag))
+            })
+            .unwrap()
+            .clone()
+    };
+
+    // Two independent workers build disjoint replacement segments against the
+    // exact same `base_version`: Worker A consolidates [0, 1]; Worker B
+    // refreshes [2, 3].
+    let mut worker_a_ds = base.clone();
+    let seg_c = build_uncommitted_segment(&mut worker_a_ds, &params, vec![0, 1]).await;
+    let mut worker_b_ds = base.clone();
+    let seg_t0_next = build_uncommitted_segment(&mut worker_b_ds, &params, vec![2, 3]).await;
+
+    let tx_a = Transaction::new(
+        base_version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_c.clone()],
+            removed_indices: vec![seg_by_frag(0), seg_by_frag(1)],
+        },
+        None,
+    );
+    let tx_b = Transaction::new(
+        base_version,
+        Operation::CreateIndex {
+            new_indices: vec![seg_t0_next.clone()],
+            removed_indices: vec![seg_by_frag(2)],
+        },
+        None,
+    );
+
+    let after_a = CommitBuilder::new(Arc::new(base.clone()))
+        .execute(tx_a)
+        .await
+        .unwrap();
+    assert_eq!(after_a.version_id(), base_version + 1);
+
+    // Worker B commits against stale `base` through `LanceCommitHook`,
+    // exercising `check_commit_window(..., hooks.index)` and canonical
+    // `compatible_vector_details`.
+    let after_b = CommitBuilder::new(Arc::new(base))
+        .execute(tx_b)
+        .await
+        .expect("disjoint untagged vector CreateIndex must rebase through LanceCommitHook");
+    assert_eq!(after_b.version_id(), base_version + 2);
+    let final_segments = after_b.load_indices_by_name("vector_idx").await.unwrap();
+    let final_uuids: std::collections::HashSet<Uuid> =
+        final_segments.iter().map(|seg| seg.uuid).collect();
+    assert_eq!(
+        final_uuids,
+        std::collections::HashSet::from([seg_c.uuid, seg_t0_next.uuid])
+    );
+}
