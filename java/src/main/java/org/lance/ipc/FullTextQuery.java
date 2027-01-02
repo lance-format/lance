@@ -92,12 +92,12 @@ public abstract class FullTextQuery {
   public abstract Type getType();
 
   public static FullTextQuery match(String queryText, String column) {
-    return match(queryText, column, 1.0f, Optional.of(0), 50, Operator.OR, 0);
+    return MatchQuery.builder(queryText, column).build();
   }
 
   public static FullTextQuery match(
       String queryText, String column, DocumentGranularity documentGranularity) {
-    return match(queryText, column, 1.0f, Optional.of(0), 50, Operator.OR, 0, documentGranularity);
+    return MatchQuery.builder(queryText, column).documentGranularity(documentGranularity).build();
   }
 
   public static FullTextQuery match(
@@ -108,15 +108,13 @@ public abstract class FullTextQuery {
       int maxExpansions,
       Operator operator,
       int prefixLength) {
-    return new MatchQuery(
-        queryText,
-        column,
-        boost,
-        fuzziness,
-        maxExpansions,
-        operator,
-        prefixLength,
-        Optional.empty());
+    return MatchQuery.builder(queryText, column)
+        .boost(boost)
+        .fuzziness(fuzziness)
+        .maxExpansions(maxExpansions)
+        .operator(operator)
+        .prefixLength(prefixLength)
+        .build();
   }
 
   public static FullTextQuery match(
@@ -128,16 +126,14 @@ public abstract class FullTextQuery {
       Operator operator,
       int prefixLength,
       DocumentGranularity documentGranularity) {
-    return new MatchQuery(
-        queryText,
-        column,
-        boost,
-        fuzziness,
-        maxExpansions,
-        operator,
-        prefixLength,
-        Optional.of(
-            Objects.requireNonNull(documentGranularity, "documentGranularity must not be null")));
+    return MatchQuery.builder(queryText, column)
+        .boost(boost)
+        .fuzziness(fuzziness)
+        .maxExpansions(maxExpansions)
+        .operator(operator)
+        .prefixLength(prefixLength)
+        .documentGranularity(documentGranularity)
+        .build();
   }
 
   public static FullTextQuery phrase(String queryText, String column) {
@@ -209,7 +205,16 @@ public abstract class FullTextQuery {
     return new BooleanQuery(clauses);
   }
 
-  /** Match query on a single column. */
+  /**
+   * Match query on a single column.
+   *
+   * <pre>{@code
+   * MatchQuery query = MatchQuery.builder("lazy wal", "text")
+   *     .operator(Operator.AND)
+   *     .lastAsPrefix(true)
+   *     .build();
+   * }</pre>
+   */
   public static final class MatchQuery extends FullTextQuery {
     private final String queryText;
     private final String column;
@@ -218,32 +223,104 @@ public abstract class FullTextQuery {
     private final int maxExpansions;
     private final Operator operator;
     private final int prefixLength;
+    private final boolean lastAsPrefix;
     private final Optional<DocumentGranularity> documentGranularity;
 
-    MatchQuery(
-        String queryText,
-        String column,
-        float boost,
-        Optional<Integer> fuzziness,
-        int maxExpansions,
-        Operator operator,
-        int prefixLength,
-        Optional<DocumentGranularity> documentGranularity) {
-      Preconditions.checkArgument(
-          queryText != null && !queryText.isEmpty(), "queryText must not be null or empty");
-      Preconditions.checkArgument(
-          column != null && !column.isEmpty(), "column must not be null or empty");
-      Preconditions.checkArgument(maxExpansions >= 1, "maxExpansions must be >= 1");
-      Preconditions.checkArgument(prefixLength >= 0, "prefixLength must be >= 0");
+    private MatchQuery(Builder builder) {
+      this.queryText = builder.queryText;
+      this.column = builder.column;
+      this.boost = builder.boost;
+      this.fuzziness = builder.fuzziness;
+      this.maxExpansions = builder.maxExpansions;
+      this.operator = builder.operator;
+      this.prefixLength = builder.prefixLength;
+      this.lastAsPrefix = builder.lastAsPrefix;
+      this.documentGranularity = builder.documentGranularity;
+    }
 
-      this.queryText = queryText;
-      this.column = column;
-      this.boost = boost;
-      this.fuzziness = fuzziness;
-      this.maxExpansions = maxExpansions;
-      this.operator = operator == null ? Operator.OR : operator;
-      this.prefixLength = prefixLength;
-      this.documentGranularity = Objects.requireNonNull(documentGranularity);
+    /** Starts a match query with exact terms, OR and inferred document granularity. */
+    public static Builder builder(String queryText, String column) {
+      return new Builder(queryText, column);
+    }
+
+    /** Configures a match query. */
+    public static final class Builder {
+      private final String queryText;
+      private final String column;
+      private float boost = 1.0f;
+      private Optional<Integer> fuzziness = Optional.of(0);
+      private int maxExpansions = 50;
+      private Operator operator = Operator.OR;
+      private int prefixLength;
+      private boolean lastAsPrefix;
+      private Optional<DocumentGranularity> documentGranularity = Optional.empty();
+
+      private Builder(String queryText, String column) {
+        Preconditions.checkArgument(
+            queryText != null && !queryText.isEmpty(), "queryText must not be null or empty");
+        Preconditions.checkArgument(
+            column != null && !column.isEmpty(), "column must not be null or empty");
+        this.queryText = queryText;
+        this.column = column;
+      }
+
+      /** Sets the score multiplier. Defaults to 1. */
+      public Builder boost(float boost) {
+        this.boost = boost;
+        return this;
+      }
+
+      /** Sets the edit distance (default zero), or empty to select it by term length. */
+      public Builder fuzziness(Optional<Integer> fuzziness) {
+        this.fuzziness = fuzziness;
+        return this;
+      }
+
+      /** Sets the positive vocabulary budget shared across query positions. Defaults to 50. */
+      public Builder maxExpansions(int maxExpansions) {
+        Preconditions.checkArgument(maxExpansions >= 1, "maxExpansions must be >= 1");
+        this.maxExpansions = maxExpansions;
+        return this;
+      }
+
+      /** Combines terms with the given operator. A null operator restores the default OR. */
+      public Builder operator(Operator operator) {
+        this.operator = operator == null ? Operator.OR : operator;
+        return this;
+      }
+
+      /**
+       * Sets the number of leading characters held fixed during fuzzy matching. Defaults to zero.
+       */
+      public Builder prefixLength(int prefixLength) {
+        Preconditions.checkArgument(prefixLength >= 0, "prefixLength must be >= 0");
+        this.prefixLength = prefixLength;
+        return this;
+      }
+
+      /**
+       * Matches the final analyzed term as a prefix for search as you type. Defaults to false. With
+       * AND, "lazy wal" matches "lazy wallet". Earlier terms still use the configured fuzziness.
+       * Prefix matches share the vocabulary budget set by {@link #maxExpansions(int)}.
+       */
+      public Builder lastAsPrefix(boolean lastAsPrefix) {
+        this.lastAsPrefix = lastAsPrefix;
+        return this;
+      }
+
+      /** Sets the document unit explicitly instead of inferring it from the index. */
+      public Builder documentGranularity(DocumentGranularity documentGranularity) {
+        this.documentGranularity =
+            Optional.of(
+                Objects.requireNonNull(
+                    documentGranularity, "documentGranularity must not be null"));
+        return this;
+      }
+
+      /** Returns an immutable match query. */
+      public MatchQuery build() {
+        return new MatchQuery(this);
+      }
     }
 
     @Override
@@ -280,6 +357,11 @@ public abstract class FullTextQuery {
       return prefixLength;
     }
 
+    /** Whether the last analyzed query term is matched as a prefix. */
+    public boolean getLastAsPrefix() {
+      return lastAsPrefix;
+    }
+
     /** Returns the explicit granularity, or empty when query planning should infer it. */
     public Optional<DocumentGranularity> getDocumentGranularity() {
       return documentGranularity;
@@ -293,6 +375,7 @@ public abstract class FullTextQuery {
       return Float.compare(boost, other.boost) == 0
           && maxExpansions == other.maxExpansions
           && prefixLength == other.prefixLength
+          && lastAsPrefix == other.lastAsPrefix
           && operator == other.operator
           && Objects.equals(documentGranularity, other.documentGranularity)
           && Objects.equals(queryText, other.queryText)
@@ -310,6 +393,7 @@ public abstract class FullTextQuery {
           maxExpansions,
           operator,
           prefixLength,
+          lastAsPrefix,
           documentGranularity);
     }
 
@@ -324,6 +408,7 @@ public abstract class FullTextQuery {
           .add("maxExpansions", maxExpansions)
           .add("operator", operator)
           .add("prefixLength", prefixLength)
+          .add("lastAsPrefix", lastAsPrefix)
           .add("documentGranularity", documentGranularity)
           .toString();
     }

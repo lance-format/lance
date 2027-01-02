@@ -285,8 +285,23 @@ class LanceScannerFullTextSearchTest {
 
   static Stream<Arguments> matchQueries() {
     return Stream.of(
+        Arguments.of(FullTextQuery.match("wor", "doc"), 0L),
+        Arguments.of(
+            FullTextQuery.MatchQuery.builder("hello wor", "doc")
+                .operator(FullTextQuery.Operator.AND)
+                .lastAsPrefix(true)
+                .build(),
+            1L),
+        Arguments.of(
+            FullTextQuery.MatchQuery.builder("wor hello", "doc")
+                .operator(FullTextQuery.Operator.AND)
+                .lastAsPrefix(true)
+                .build(),
+            0L),
         Arguments.of(FullTextQuery.match("hello", "doc", DocumentGranularity.ROW), 2L),
         Arguments.of(FullTextQuery.match("cello", "doc"), 0L),
+        // The original factory accepts null for automatic fuzziness and the default OR.
+        Arguments.of(FullTextQuery.match("cello", "doc", 1.0f, null, 50, null, 0), 2L),
         Arguments.of(FullTextQuery.match("cello", "doc", DocumentGranularity.ROW), 0L),
         Arguments.of(
             FullTextQuery.match(
