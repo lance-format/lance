@@ -131,8 +131,15 @@ public class LanceFileWriter implements AutoCloseable {
       Map<String, String> storageOptions,
       FileWriteOptions writeOptions)
       throws IOException {
+    Preconditions.checkNotNull(path, "path must not be null");
+    Preconditions.checkNotNull(allocator, "allocator must not be null");
     Preconditions.checkNotNull(writeOptions, "writeOptions must not be null");
-    LanceFileWriter writer = openNative(path, dataStorageVersion, storageOptions, writeOptions);
+    Optional<String> resolvedVersion =
+        dataStorageVersion == null ? Optional.empty() : dataStorageVersion;
+    Map<String, String> resolvedStorageOptions =
+        storageOptions == null ? Collections.emptyMap() : storageOptions;
+    LanceFileWriter writer =
+        openNative(path, resolvedVersion, resolvedStorageOptions, writeOptions);
     writer.allocator = allocator;
     writer.dictionaryProvider = dictionaryProvider;
     return writer;

@@ -22,6 +22,7 @@ import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
+import org.apache.arrow.util.Preconditions;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.Schema;
 
@@ -85,10 +86,23 @@ public class LanceFileReader implements AutoCloseable {
   public static LanceFileReader open(
       String path, Map<String, String> storageOptions, BufferAllocator allocator)
       throws IOException {
-    LanceFileReader reader = openNative(path, storageOptions);
+    Preconditions.checkNotNull(path, "path must not be null");
+    Preconditions.checkNotNull(allocator, "allocator must not be null");
+    Map<String, String> resolvedStorageOptions =
+        storageOptions == null ? Collections.emptyMap() : storageOptions;
+    LanceFileReader reader = openNative(path, resolvedStorageOptions);
     reader.allocator = allocator;
-    reader.schema = reader.load_schema();
-    return reader;
+    try {
+      reader.schema = reader.load_schema();
+      return reader;
+    } catch (Throwable t) {
+      try {
+        reader.close();
+      } catch (Exception closeEx) {
+        t.addSuppressed(closeEx);
+      }
+      throw t;
+    }
   }
 
   /**
@@ -174,6 +188,9 @@ public class LanceFileReader implements AutoCloseable {
       int batchSize,
       FileReadOptions options)
       throws IOException {
+    Preconditions.checkArgument(
+        batchSize > 0, "batchSize must be greater than 0, got %s", batchSize);
+    Preconditions.checkNotNull(options, "options must not be null");
     int blobReadMode = options.getBlobReadMode().getValue();
     try (ArrowArrayStream ffiArrowArrayStream = ArrowArrayStream.allocateNew(allocator)) {
       try (LockManager.ReadLock readLock = acquireReadLock()) {
