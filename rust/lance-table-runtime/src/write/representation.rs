@@ -16,6 +16,10 @@
 //! field whose extension type differs from the table's, or that is a blob, is
 //! left as it is, for the schema check to report.
 //!
+//! Arrow does not fix the name of a list's items or a map's entries, so these
+//! are matched by position and take the table's name. Struct children are
+//! matched by name.
+//!
 //! The one conversion across families is Arrow JSON text, which a table
 //! stores as Lance JSON (JSONB). A write encodes it in its schema adapter, so
 //! [`TableRepresentation::try_new`] leaves it alone; a merge joins its source
@@ -143,10 +147,10 @@ fn target_field(
             DataType::Struct(children.into())
         }
         (DataType::List(input_item), DataType::List(table_item)) => DataType::List(Arc::new(
-            target_field(input_item, table_item, convert_dictionaries, encode_json)?,
+            target_item(input_item, table_item, convert_dictionaries, encode_json)?,
         )),
         (DataType::LargeList(input_item), DataType::LargeList(table_item)) => {
-            DataType::LargeList(Arc::new(target_field(
+            DataType::LargeList(Arc::new(target_item(
                 input_item,
                 table_item,
                 convert_dictionaries,
@@ -156,17 +160,24 @@ fn target_field(
         (
             DataType::FixedSizeList(input_item, input_size),
             DataType::FixedSizeList(table_item, table_size),
-        ) if input_size == table_size => DataType::FixedSizeList(
-            Arc::new(target_field(
-                input_item,
-                table_item,
-                convert_dictionaries,
-                encode_json,
-            )?),
-            *input_size,
-        ),
+        ) if input_size == table_size => {
+            // The table stores the name of a struct item only.
+            let target = match table_item.data_type() {
+                DataType::Struct(_) => target_item,
+                _ => target_field,
+            };
+            DataType::FixedSizeList(
+                Arc::new(target(
+                    input_item,
+                    table_item,
+                    convert_dictionaries,
+                    encode_json,
+                )?),
+                *input_size,
+            )
+        }
         (DataType::Map(input_entries, sorted), DataType::Map(table_entries, _)) => DataType::Map(
-            Arc::new(target_field(
+            Arc::new(target_item(
                 input_entries,
                 table_entries,
                 convert_dictionaries,
@@ -185,6 +196,25 @@ fn target_field(
         _ => return None,
     };
     Some(input.clone().with_data_type(data_type))
+}
+
+/// [`target_field`] for a list's items or a map's entries, which also take the
+/// table's name.
+fn target_item(
+    input: &ArrowField,
+    table: &ArrowField,
+    convert_dictionaries: bool,
+    encode_json: bool,
+) -> Option<ArrowField> {
+    let converted = target_field(input, table, convert_dictionaries, encode_json);
+    if input.name() == table.name() {
+        return converted;
+    }
+    Some(
+        converted
+            .unwrap_or_else(|| input.clone())
+            .with_name(table.name()),
+    )
 }
 
 /// Converts the string and binary columns of a write to an existing table into
