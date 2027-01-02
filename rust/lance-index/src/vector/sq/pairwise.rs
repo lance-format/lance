@@ -11,7 +11,8 @@
 //! row is scored against eight candidate rows per pass, with squared L2 in its
 //! dot form `Σa² + Σb² − 2Σa·b` over staged per-row code statistics. Every
 //! integer is exact, so each distance is bit-identical to the portable
-//! per-pair kernels.
+//! per-pair kernels. Baseline NEON shares an anchor across four rows and
+//! computes squared differences directly, without staging L2 statistics.
 
 use std::{ops::Range, sync::Arc};
 
@@ -21,7 +22,7 @@ use arrow_array::{
     types::{Float64Type, UInt8Type, UInt64Type},
 };
 use arrow_schema::{DataType, Field};
-use lance_core::utils::cpu::Kernel;
+use lance_core::utils::cpu::{CpuFeatures, Kernel};
 use lance_core::{Error, Result};
 use lance_linalg::distance::{DistanceType, dot_u8::dot_u8_u64, l2_u8::l2_u8_u64};
 
@@ -35,9 +36,9 @@ use crate::vector::pairwise::{
 };
 use crate::vector::quantizer::Quantization;
 
-/// Staged `Σ code` per row, for dot and for the batched kernels.
+/// Staged `Σ code` per row, for dot and for L2 via dot products.
 const CODE_SUM_COLUMN: &str = "__pairwise_sq_code_sum";
-/// Staged `Σ code²` per row, for the batched l2 and cosine kernels.
+/// Staged `Σ code²` per row, for L2 via dot products.
 const CODE_SQUARES_COLUMN: &str = "__pairwise_sq_code_squares";
 
 /// Largest dimension whose code statistics, `Σ a·b` and squared L2 all fit
@@ -51,10 +52,9 @@ pub struct SQPairScorer {
     value_scale: f32,
     /// `value_scale²`, the factor from integer to reconstructed squared L2.
     distance_scale: f32,
-    /// Whether this host runs the batched SIMD kernels, which need the staged
-    /// code statistics. Staged batches, spilled or not, never leave the
-    /// process that staged them, so staging and scoring agree on it.
-    batched: bool,
+    /// Staged batches, including spills, stay within the process. Staging and
+    /// scoring use the same selection to agree on the columns required by L2.
+    batch_features: CpuFeatures,
 }
 
 impl SQPairScorer {
@@ -80,8 +80,16 @@ impl SQPairScorer {
             lower_bound: bounds.start as f32,
             value_scale: sq_value_scale(&bounds),
             distance_scale: sq_distance_scale(&bounds),
-            batched: batched_kernels_available(sq.code_dim()),
+            batch_features: batch_features(sq.code_dim()),
         })
+    }
+
+    fn batched(&self) -> bool {
+        !self.batch_features.is_empty()
+    }
+
+    fn needs_l2_stats(&self) -> bool {
+        self.batched() && self.batch_features != CpuFeatures::NEON
     }
 }
 
@@ -90,8 +98,16 @@ impl PairScorer for SQPairScorer {
 
     fn row_bytes(&self) -> usize {
         let is_dot = self.metric == DistanceType::Dot;
-        let sums = if is_dot || self.batched { 8 } else { 0 };
-        let squares = if !is_dot && self.batched { 8 } else { 0 };
+        let sums = if is_dot || self.needs_l2_stats() {
+            8
+        } else {
+            0
+        };
+        let squares = if !is_dot && self.needs_l2_stats() {
+            8
+        } else {
+            0
+        };
         let norms = if self.metric == DistanceType::Cosine {
             8
         } else {
@@ -124,10 +140,10 @@ impl PairScorer for SQPairScorer {
             )
         };
         let mut columns = vec![(field, codes.clone())];
-        if is_dot || self.batched {
+        if is_dot || self.needs_l2_stats() {
             columns.push(row_stat(CODE_SUM_COLUMN, |code| code));
         }
-        if !is_dot && self.batched {
+        if !is_dot && self.needs_l2_stats() {
             columns.push(row_stat(CODE_SQUARES_COLUMN, |code| code * code));
         }
         if self.metric == DistanceType::Cosine {
@@ -161,12 +177,12 @@ impl PairScorer for SQPairScorer {
         let rows = |batch: &'a RecordBatch| -> Result<StagedRows<'a>> {
             let staged = StagedRows {
                 codes: list_values::<UInt8Type>(batch, SQ_CODE_COLUMN)?,
-                sums: if is_dot || self.batched {
+                sums: if is_dot || self.needs_l2_stats() {
                     column_values::<UInt64Type>(batch, CODE_SUM_COLUMN)?
                 } else {
                     &[]
                 },
-                squares: if !is_dot && self.batched {
+                squares: if !is_dot && self.needs_l2_stats() {
                     column_values::<UInt64Type>(batch, CODE_SQUARES_COLUMN)?
                 } else {
                     &[]
@@ -191,12 +207,12 @@ impl PairScorer for SQPairScorer {
             scorer: self,
             anchor: rows(anchor)?,
             candidates: rows(candidates)?,
-            l2: if self.batched {
+            l2: if self.batched() {
                 SQ_L2.get()
             } else {
                 SQ_L2.fallback()
             },
-            dot: if self.batched {
+            dot: if self.batched() {
                 SQ_DOT.get()
             } else {
                 SQ_DOT.fallback()
@@ -207,7 +223,7 @@ impl PairScorer for SQPairScorer {
 
 /// Squared L2 times `scale` of the anchor against every candidate row,
 /// given the anchor's `Σ code²` and the candidates' staged `Σ code` and
-/// `Σ code²`, which only the batched kernels read.
+/// `Σ code²`, which only dot-based L2 kernels read.
 type L2Fn = unsafe fn(
     anchor: &[u8],
     anchor_squares: u64,
@@ -221,10 +237,8 @@ type L2Fn = unsafe fn(
 type DotFn =
     unsafe fn(anchor: &[u8], codes: &[u8], sums: &[u64], terms: &DotTerms, out: &mut [f32]);
 
-// Every candidate but the portable last one is batched: it needs the staged
-// code statistics and `dim <= MAX_BATCHED_DIM`. `SQ_L2` and `SQ_DOT` must list
-// candidates with the same features in the same order: one `batched` flag,
-// derived from `SQ_L2`, decides whether both get staged statistics.
+// The features selected by SQ_L2 determine staging and dispatch for both
+// metrics. Keep both candidate lists in the same feature order.
 lance_core::dispatch! {
     static SQ_L2: Dispatch<L2Fn> = {
         #[cfg(target_arch = "x86_64")]
@@ -233,7 +247,7 @@ lance_core::dispatch! {
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            &[aarch64::L2_NEON_DOTPROD, L2_PORTABLE]
+            &[aarch64::L2_NEON_DOTPROD, aarch64::L2_NEON, L2_PORTABLE]
         }
         #[cfg(not(any(
             target_arch = "x86_64",
@@ -253,7 +267,7 @@ lance_core::dispatch! {
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
         {
-            &[aarch64::DOT_NEON_DOTPROD, DOT_PORTABLE]
+            &[aarch64::DOT_NEON_DOTPROD, aarch64::DOT_NEON, DOT_PORTABLE]
         }
         #[cfg(not(any(
             target_arch = "x86_64",
@@ -265,9 +279,17 @@ lance_core::dispatch! {
     };
 }
 
-/// Whether this host runs the batched SIMD kernels at dimension `dim`.
-fn batched_kernels_available(dim: usize) -> bool {
-    dim <= MAX_BATCHED_DIM && !SQ_L2.selected().features().is_empty()
+fn batch_features(dim: usize) -> CpuFeatures {
+    if dim > MAX_BATCHED_DIM {
+        return CpuFeatures::empty();
+    }
+    let features = SQ_L2.selected().features();
+    // Baseline NEON only amortizes the anchor load for whole 16-byte blocks.
+    // Keep the pair kernels for other widths and their optimized tails.
+    if features == CpuFeatures::NEON && !dim.is_multiple_of(16) {
+        return CpuFeatures::empty();
+    }
+    features
 }
 
 lance_core::target_kernel! {
@@ -302,9 +324,9 @@ lance_core::target_kernel! {
 #[derive(Clone, Copy)]
 struct StagedRows<'a> {
     codes: &'a [u8],
-    /// For dot or the batched kernels; empty otherwise.
+    /// For dot or dot-based L2; empty otherwise.
     sums: &'a [u64],
-    /// For the batched l2 and cosine kernels; empty otherwise.
+    /// For dot-based L2; empty otherwise.
     squares: &'a [u64],
     /// Cosine only.
     norms: &'a [f64],
@@ -335,8 +357,7 @@ pub struct SQKernel<'a> {
     scorer: &'a SQPairScorer,
     anchor: StagedRows<'a>,
     candidates: StagedRows<'a>,
-    /// The batched kernels when the scorer staged their statistics, else
-    /// the portable ones.
+    /// Resolved kernels for the staged dimensions and host.
     l2: Kernel<L2Fn>,
     dot: Kernel<DotFn>,
 }
@@ -360,8 +381,7 @@ impl PairKernel for SQKernel<'_> {
             self.dot.call(a, codes, sums, &terms, out);
             return;
         }
-        // Without the batched kernels these statistics are not staged, and
-        // the portable kernel ignores them.
+        // Direct squared differences need no staged statistics.
         let anchor_squares = self.anchor.squares.get(anchor_row).copied();
         self.l2.call(
             a,
@@ -626,7 +646,7 @@ mod x86 {
 
 #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod aarch64 {
-    //! Little-endian NEON dotprod kernels scoring one anchor row against 8
+    //! The NEON dotprod kernels score one anchor row against 8
     //! candidate rows per pass: each 16-byte anchor block is loaded once for
     //! all 8 rows, and the 8 accumulators are reduced together.
     //!
@@ -639,9 +659,103 @@ mod aarch64 {
 
     use std::arch::aarch64::*;
 
-    use super::{DotFn, DotTerms, L2Fn, MAX_BATCHED_DIM, dot_u8_u64};
+    use super::{DotFn, DotTerms, L2Fn, MAX_BATCHED_DIM, dot_u8_u64, l2_u8_u64};
 
     const ROWS: usize = 8;
+
+    // Four independent accumulators share each anchor load. Products fit in
+    // u16, but adjacent products must be widened before addition. At most
+    // MAX_BATCHED_DIM * 255² contributes to any one result.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn score_four<const DOT: bool>(
+        anchor: &[u8],
+        codes: &[u8],
+        out: &mut [f32],
+        score: impl Fn(usize, u64) -> f32,
+    ) {
+        let dim = anchor.len();
+        if out.is_empty() && codes.is_empty() {
+            return;
+        }
+        assert!((1..=MAX_BATCHED_DIM).contains(&dim));
+        assert_eq!(out.len().checked_mul(dim), Some(codes.len()));
+
+        // Avoid a scalar coordinate tail on each of the four rows.
+        let grouped = if dim.is_multiple_of(16) {
+            out.len() / 4 * 4
+        } else {
+            0
+        };
+        let (full, rest) = out.split_at_mut(grouped);
+        for (group, dst) in full.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let start = group * 4;
+            let mut acc = [vdupq_n_u32(0); 4];
+            for i in (0..dim).step_by(16) {
+                // SAFETY: Grouped rows have a positive multiple of 16 bytes.
+                let a = unsafe { vld1q_u8(anchor.as_ptr().add(i)) };
+                for (r, sum) in acc.iter_mut().enumerate() {
+                    // SAFETY: The shape check covers all four complete rows.
+                    // Each load stays within its row and may be unaligned.
+                    let b = unsafe { vld1q_u8(codes.as_ptr().add((start + r) * dim + i)) };
+                    let (x, y) = if DOT {
+                        (a, b)
+                    } else {
+                        let d = vabdq_u8(a, b);
+                        (d, d)
+                    };
+                    *sum = vpadalq_u16(*sum, vmull_u8(vget_low_u8(x), vget_low_u8(y)));
+                    *sum = vpadalq_u16(*sum, vmull_high_u8(x, y));
+                }
+            }
+            for (r, value) in dst.iter_mut().enumerate() {
+                *value = score(start + r, u64::from(vaddvq_u32(acc[r])));
+            }
+        }
+        for (r, (value, row)) in rest
+            .iter_mut()
+            .zip(codes[grouped * dim..].chunks_exact(dim))
+            .enumerate()
+        {
+            let total = if DOT {
+                dot_u8_u64(row, anchor)
+            } else {
+                l2_u8_u64(row, anchor)
+            };
+            *value = score(grouped + r, total);
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) L2_NEON: L2Fn)]
+        fn l2_distances_neon(
+            anchor: &[u8],
+            _anchor_squares: u64,
+            codes: &[u8],
+            _sums: &[u64],
+            _squares: &[u64],
+            scale: f32,
+            out: &mut [f32],
+        ) {
+            score_four::<false>(anchor, codes, out, |_, l2| l2 as f32 * scale);
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("neon")]
+        #[candidate(pub(super) DOT_NEON: DotFn)]
+        fn dot_distances_neon(
+            anchor: &[u8],
+            codes: &[u8],
+            sums: &[u64],
+            terms: &DotTerms,
+            out: &mut [f32],
+        ) {
+            assert_eq!(sums.len(), out.len());
+            score_four::<true>(anchor, codes, out, |i, dot| terms.distance(dot, sums[i]));
+        }
+    }
 
     /// Unsigned dots `Σ a·b` of the anchor against `ROWS` consecutive candidate
     /// rows starting at `rows`, returned in row order as `[0..4, 4..8]`.
@@ -864,7 +978,7 @@ mod tests {
     use arrow_schema::Schema;
     use lance_arrow::FixedSizeListArrayExt;
     use lance_core::ROW_ID;
-    use lance_core::utils::cpu::{Candidate, CpuFeatures};
+    use lance_core::utils::cpu::Candidate;
     use rstest::rstest;
 
     fn stage(scorer: &SQPairScorer, codes: &[u8], rows: Range<usize>) -> RecordBatch {
@@ -917,8 +1031,8 @@ mod tests {
             dot: SQ_DOT.fallback(),
             ..*kernel
         });
-        // Unbatched scorers stage no statistics for the batched kernels.
-        if kernel.scorer.batched {
+        // Only exercise batch candidates when the scorer selected batching.
+        if kernel.scorer.batched() {
             for (l2, dot) in SQ_L2.candidates().iter().zip(SQ_DOT.candidates()) {
                 let (Some(l2_kernel), Some(dot_kernel)) = (l2.kernel(), dot.kernel()) else {
                     continue;
@@ -1014,11 +1128,11 @@ mod tests {
             && is_x86_feature_detected!("avx512bw")
             && is_x86_feature_detected!("avx512vnni")
         {
-            assert!(scorer.batched);
+            assert!(scorer.batched());
         }
         #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-        if std::arch::is_aarch64_feature_detected!("dotprod") {
-            assert!(scorer.batched);
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            assert!(scorer.batched());
         }
         let codes: Vec<u8> = (0..rows)
             .flat_map(|r| {
@@ -1044,7 +1158,7 @@ mod tests {
                 }
             }
         }
-        assert!(!batched_kernels_available(MAX_BATCHED_DIM + 1));
+        assert!(batch_features(MAX_BATCHED_DIM + 1).is_empty());
     }
 
     /// Past `MAX_BATCHED_DIM` the scorer stages no batched statistics and
@@ -1057,7 +1171,7 @@ mod tests {
         let rows = 3;
         let sq = ScalarQuantizer::with_bounds(8, dim, -1.0..1.5);
         let scorer = SQPairScorer::new(&sq, metric).unwrap();
-        assert!(!scorer.batched);
+        assert!(!scorer.batched());
         let codes: Vec<u8> = (0..rows)
             .flat_map(|r| (0..dim).map(move |i| [0, 255, (i * 131 + 7) as u8][r]))
             .collect();
@@ -1083,8 +1197,7 @@ mod tests {
         }
     }
 
-    /// One `batched` flag stages statistics for both dispatches, so they
-    /// must pair candidates with the same features.
+    /// One feature selection controls staging and both dispatches.
     #[test]
     fn test_sq_dispatches_list_the_same_features() {
         fn features<F: Copy>(candidates: &[Candidate<F>]) -> Vec<CpuFeatures> {
@@ -1093,21 +1206,28 @@ mod tests {
         assert_eq!(features(SQ_L2.candidates()), features(SQ_DOT.candidates()));
     }
 
-    /// Exhaustive bit-exact parity of the little-endian aarch64 NEON dotprod
-    /// kernels against the portable u64 kernels across row counts, dimensions,
-    /// non-exact f32 rounding values, empty batches, and over-limit panics.
     #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
-    #[test]
-    fn test_sq_aarch64_neon_dotprod_parity() {
-        let Some(l2_neon) = aarch64::L2_NEON_DOTPROD.kernel() else {
+    #[rstest]
+    fn test_sq_aarch64_neon_parity(#[values(false, true)] dotprod: bool) {
+        let (l2, dot) = if dotprod {
+            (aarch64::L2_NEON_DOTPROD, aarch64::DOT_NEON_DOTPROD)
+        } else {
+            (aarch64::L2_NEON, aarch64::DOT_NEON)
+        };
+        let Some(l2_neon) = l2.kernel() else {
             return;
         };
-        let dot_neon = aarch64::DOT_NEON_DOTPROD.kernel().unwrap();
+        let dot_neon = dot.kernel().unwrap();
+        let has_dotprod = std::arch::is_aarch64_feature_detected!("dotprod");
+        if dotprod == has_dotprod {
+            assert_eq!(SQ_L2.selected().name(), l2.name());
+            assert_eq!(SQ_DOT.selected().name(), dot.name());
+        }
         let l2_portable = SQ_L2.fallback();
         let dot_portable = SQ_DOT.fallback();
 
         let dims = [1, 7, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 127, 128, 1536];
-        let row_counts = [0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 31, 33];
+        let row_counts = [0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33];
         let max_rows = *row_counts.iter().max().unwrap();
 
         for &dim in &dims {
@@ -1139,8 +1259,13 @@ mod tests {
             let sq = ScalarQuantizer::with_bounds(8, dim, -1.0..1.5);
             for metric in [DistanceType::L2, DistanceType::Cosine, DistanceType::Dot] {
                 let scorer = SQPairScorer::new(&sq, metric).unwrap();
-                assert!(scorer.batched);
+                assert_eq!(scorer.batched(), has_dotprod || dim.is_multiple_of(16));
                 let staged = stage(&scorer, &codes, 0..max_rows);
+                if !has_dotprod {
+                    let extra = if metric == DistanceType::L2 { 0 } else { 8 };
+                    assert_eq!(scorer.row_bytes(), dim + extra);
+                    assert_eq!(staged.num_columns(), 1 + extra / 8);
+                }
                 let neon_kernel = SQKernel {
                     l2: l2_neon,
                     dot: dot_neon,
