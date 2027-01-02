@@ -750,7 +750,8 @@ that of the tombstone it re-binds.
 
 The [fragment reuse history](../index/system/frag_reuse.md) is not an index in
 a `CompositeOperation`. Apply rejects `AddIndexSegment`, `RemoveIndexSegment`,
-`AdjustIndexCoverage`, and `DropIndex` when they name `__lance_frag_reuse`.
+`AdjustIndexCoverage`, `DropIndex`, and `AssertIndexAbsent` when they name
+`__lance_frag_reuse`.
 The history changes only through two actions, and neither refers to the
 history's index entry, its UUID, or its `index_version`. A `ResetTable`
 discards the history along with the indices.
@@ -846,7 +847,12 @@ what it read must declare the read with `AssertCellsUnchanged`. For example,
 `UPDATE t SET a = b` and `UPDATE t SET b = a` from the same snapshot write
 disjoint columns, so without assertions both commit and the columns end up
 swapped, which neither serial order produces (either leaves them equal); each
-declaring the column it read makes the second commit conflict.
+declaring the column it read makes the second commit conflict. Similarly,
+`AddIndexSegment` merges segments sharing a name so disjoint extensions can
+commit concurrently; creating a new index precedes its initial segment(s) with
+`AssertIndexAbsent`, which fails if any segment with that name exists when the
+assertion applies (checked against the manifest at apply time, not across
+intervening history).
 
 ### Compatibility
 

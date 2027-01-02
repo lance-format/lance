@@ -190,6 +190,7 @@ message Action {
     // -- Assertions (preconditions, not deltas) --
     AssertUniqueKeys assert_unique_keys = 19;
     AssertCellsUnchanged assert_cells_unchanged = 21;
+    AssertIndexAbsent assert_index_absent = 28;
   }
 }
 
@@ -858,6 +859,21 @@ message AssertCellsUnchanged {
   repeated FieldRef fields = 1;
   // The rows read, one entry per fragment.
   repeated RowSelection rows = 2;
+}
+
+/*
+ * An assertion (precondition), not a delta: no segment of the logical index
+ * `name` exists in the manifest state when this action applies.
+ *
+ * Absence is checked at apply time, not across intervening history: an index
+ * created and removed before this action applies does not fail the assertion.
+ * `AddIndexSegment` merges segments sharing a name so disjoint extensions can
+ * commit concurrently; creating a new index precedes its initial segment(s)
+ * with this assertion to fail if a concurrent commit already left the name
+ * present. `name` must be non-empty and must not be `__lance_frag_reuse`.
+ */
+message AssertIndexAbsent {
+  string name = 1;
 }
 
 /*
