@@ -24,6 +24,7 @@ use lance_arrow::RecordBatchExt;
 mod brute_force_vector;
 mod dedup_scan;
 mod fts;
+mod fts_memory;
 mod scalar_index;
 mod scan;
 mod vector;
@@ -34,6 +35,7 @@ use crate::dataset::mem_wal::scanner::exec::resolve_pk_indices;
 
 pub use brute_force_vector::MemTableBruteForceVectorExec;
 pub use dedup_scan::MemTableDedupScanExec;
+pub use fts::TransientFtsIndexSpec;
 pub use fts::{FtsIndexExec, SCORE_COLUMN};
 pub use scalar_index::ScalarMemIndexExec;
 #[cfg(test)]
@@ -87,25 +89,27 @@ pub(super) fn take_projected_columns(
     Ok(out)
 }
 
+/// Checked conservative heap size of a hashbrown SwissTable `HashMap<K, V>`
+/// holding `entries` elements, using the same 7/8 load-factor and power-of-two
+/// bucket formula as [`BatchStore::hashbrown_set_bytes`]. Returns `None` on
+/// byte-count overflow.
+#[inline]
+pub fn checked_hashbrown_map_bytes<K, V>(entries: usize) -> Option<usize> {
+    if entries == 0 {
+        return Some(0);
+    }
+    let min_buckets = entries.checked_mul(8)?.div_ceil(7).checked_add(1)?.max(4);
+    let buckets = min_buckets.checked_next_power_of_two()?;
+    let slot_bytes = std::mem::size_of::<(K, V)>().checked_add(1)?;
+    buckets.checked_mul(slot_bytes)?.checked_add(16)
+}
+
 /// Conservative heap size of a hashbrown SwissTable `HashMap<K, V>` holding
 /// `entries` elements, using the same 7/8 load-factor and power-of-two bucket
 /// formula as [`BatchStore::hashbrown_set_bytes`].
 #[inline]
-pub(super) fn hashbrown_map_bytes<K, V>(entries: usize) -> usize {
-    if entries == 0 {
-        return 0;
-    }
-    let min_buckets = entries
-        .saturating_mul(8)
-        .div_ceil(7)
-        .saturating_add(1)
-        .max(4);
-    let buckets = min_buckets
-        .checked_next_power_of_two()
-        .unwrap_or(usize::MAX / 16);
-    buckets
-        .saturating_mul(std::mem::size_of::<(K, V)>().saturating_add(1))
-        .saturating_add(16)
+pub fn hashbrown_map_bytes<K, V>(entries: usize) -> usize {
+    checked_hashbrown_map_bytes::<K, V>(entries).unwrap_or(usize::MAX)
 }
 
 /// Heap bytes allocated by `ScalarValue::try_from_array(array, row)` beyond
@@ -128,21 +132,6 @@ pub(super) fn scalar_var_heap_bytes_at(array: &dyn Array, row: usize) -> usize {
             .saturating_add(std::mem::size_of::<ScalarValue>()),
         _ => 0,
     }
-}
-
-pub(super) fn newest_pk_positions(
-    batch_store: &BatchStore,
-    pk_columns: &[String],
-    readable_count: usize,
-    max_readable_row: u64,
-) -> DataFusionResult<HashSet<u64>> {
-    newest_pk_positions_with_memory(
-        batch_store,
-        pk_columns,
-        readable_count,
-        max_readable_row,
-        None,
-    )
 }
 
 pub(super) fn newest_pk_positions_with_memory(

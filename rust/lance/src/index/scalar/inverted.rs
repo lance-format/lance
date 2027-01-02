@@ -11,7 +11,6 @@ pub(crate) use selection::{
 
 use std::{
     any::Any,
-    borrow::Cow,
     collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
     ops::Range,
     sync::Arc,
@@ -26,6 +25,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
 use datafusion::error::DataFusionError;
 use datafusion::execution::SendableRecordBatchStream;
+use datafusion::execution::memory_pool::MemoryReservation;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use futures::StreamExt;
 use lance_arrow::json::try_decode_json;
@@ -43,9 +43,9 @@ use lance_index::progress::IndexBuildProgress;
 use lance_index::scalar::inverted::builder::doc_file_path;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
-    DELETED_FRAGMENTS_COL, DOCS_FILE, DocumentGranularity, INVERTED_ROW_ADDR_DOMAIN_VERSION,
-    InvertedIndex, InvertedIndexParams, InvertedIndexPlugin, METADATA_FILE, NUM_TOKEN_COL,
-    TOKENS_FILE, doc_index_storage_column,
+    DELETED_FRAGMENTS_COL, DOCS_FILE, DocumentGranularity, FtsSearchMemory, FtsSearchResults,
+    INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams, InvertedIndexPlugin,
+    METADATA_FILE, NUM_TOKEN_COL, TOKENS_FILE, doc_index_storage_column, reserve_bytes,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
@@ -294,20 +294,49 @@ impl ResolvedFtsField {
     }
 
     pub fn documents_from_batch(&self, batch: &RecordBatch) -> Result<Vec<FtsDocument>> {
+        self.documents_from_batch_with_memory(batch, None)
+            .map(|(docs, _)| docs.rows)
+    }
+
+    pub fn documents_from_array(
+        &self,
+        column: &ArrayRef,
+        num_rows: usize,
+    ) -> Result<Vec<FtsDocument>> {
+        self.documents_from_array_with_memory(column, num_rows, None)
+            .map(|(docs, _)| docs.rows)
+    }
+
+    pub(crate) fn documents_from_batch_with_memory(
+        &self,
+        batch: &RecordBatch,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<(FtsSearchResults<FtsDocument>, Option<MemoryReservation>)> {
         let column = batch.column_by_name(&self.root_column).ok_or_else(|| {
             Error::invalid_input(format!(
                 "FTS root column '{}' is missing from the input batch",
                 self.root_column
             ))
         })?;
-        self.documents_from_array(column, batch.num_rows())
+        self.documents_from_array_with_memory(column, batch.num_rows(), memory)
     }
 
-    fn documents_from_array(&self, column: &ArrayRef, num_rows: usize) -> Result<Vec<FtsDocument>> {
-        let mut documents = Vec::new();
-        match self.document_granularity {
+    pub(crate) fn documents_from_array_with_memory(
+        &self,
+        column: &ArrayRef,
+        num_rows: usize,
+        memory: Option<&FtsSearchMemory>,
+    ) -> Result<(FtsSearchResults<FtsDocument>, Option<MemoryReservation>)> {
+        let extract_res = memory.map(FtsSearchMemory::reservation);
+        let mem_pair = memory.zip(extract_res.as_ref());
+        let documents = match self.document_granularity {
             DocumentGranularity::Row => {
-                documents.reserve(num_rows);
+                if memory.is_some() {
+                    num_rows
+                        .checked_mul(std::mem::size_of::<FtsDocument>())
+                        .ok_or_else(|| fts_extract_oom("FTS document vector size overflow"))?;
+                }
+                let mut docs = FtsSearchResults::with_capacity(num_rows, memory)?;
                 for row_index in 0..num_rows {
                     // A NULL JSON value is no document, as the index skips it.
                     // Empty text would still give some tokenizers an empty token.
@@ -316,15 +345,35 @@ impl ResolvedFtsField {
                         continue;
                     }
                     let mut text = String::new();
-                    append_row_text(&self.traversal, column.as_ref(), row_index, &mut text)?;
-                    documents.push(FtsDocument {
+                    append_row_text(
+                        &self.traversal,
+                        column.as_ref(),
+                        row_index,
+                        &mut text,
+                        mem_pair,
+                    )?;
+                    docs.push(FtsDocument {
                         row_index,
                         text,
                         doc_index: Vec::new(),
-                    });
+                    })?;
                 }
+                docs
             }
             DocumentGranularity::ListElement => {
+                let mut docs = FtsSearchResults::with_capacity(0, memory)?;
+                let scratch_res = if let Some(mem) = memory {
+                    let scratch_bytes = self
+                        .list_depth
+                        .checked_mul(std::mem::size_of::<u32>())
+                        .ok_or_else(|| fts_extract_oom("FTS doc_index depth overflow"))?;
+                    let res = mem.reservation();
+                    reserve_bytes(Some(&res), scratch_bytes)?;
+                    Some(res)
+                } else {
+                    None
+                };
+                let mut doc_index = Vec::with_capacity(self.list_depth);
                 for row_index in 0..num_rows {
                     collect_element_documents(
                         &self.traversal,
@@ -333,13 +382,23 @@ impl ResolvedFtsField {
                         row_index,
                         0,
                         self.list_depth,
-                        &mut Vec::with_capacity(self.list_depth),
-                        &mut documents,
+                        &mut doc_index,
+                        &mut docs,
+                        mem_pair,
                     )?;
                 }
+                drop(doc_index);
+                drop(scratch_res);
+                docs
             }
+        };
+        if let Some(res) = extract_res.as_ref()
+            && documents.rows.is_empty()
+            && res.size() > 0
+        {
+            res.free();
         }
-        Ok(documents)
+        Ok((documents, extract_res))
     }
 }
 
@@ -375,17 +434,6 @@ fn string_value(array: &dyn Array, index: usize) -> Result<Option<&str>> {
     }
 }
 
-/// JSON text of a value stored as JSONB, or already converted to text.
-fn json_value(array: &dyn Array, index: usize) -> Result<Option<Cow<'_, str>>> {
-    match array.data_type() {
-        DataType::LargeBinary if array.is_null(index) => Ok(None),
-        DataType::LargeBinary => Ok(Some(Cow::Owned(try_decode_json(
-            array.as_binary::<i64>().value(index),
-        )?))),
-        _ => Ok(string_value(array, index)?.map(Cow::Borrowed)),
-    }
-}
-
 /// For a JSON path without lists (a top-level JSON column or JSON inside
 /// structs), whether the row has no JSON value: the value or a struct above it
 /// is NULL. `None` for other paths, whose rows always keep a document.
@@ -401,11 +449,44 @@ fn missing_json_value(traversal: &FtsTraversal, array: &dyn Array, index: usize)
     }
 }
 
-fn append_text(output: &mut String, text: &str) {
+fn fts_extract_oom(msg: impl Into<String>) -> Error {
+    Error::External {
+        source: Box::new(DataFusionError::ResourcesExhausted(msg.into())),
+    }
+}
+
+fn append_text(
+    output: &mut String,
+    text: &str,
+    extract_res: Option<&MemoryReservation>,
+) -> Result<()> {
+    if let Some(res) = extract_res {
+        let sep = usize::from(!output.is_empty());
+        let add = sep
+            .checked_add(text.len())
+            .ok_or_else(|| fts_extract_oom("FTS extracted document length overflow"))?;
+        let required = output
+            .len()
+            .checked_add(add)
+            .ok_or_else(|| fts_extract_oom("FTS extracted document length overflow"))?;
+        let old_cap = output.capacity();
+        if required > old_cap {
+            let doubled = old_cap.saturating_mul(2);
+            let target_cap = required.max(doubled);
+            let delta = target_cap.saturating_sub(old_cap);
+            reserve_bytes(Some(res), delta)?;
+            output.reserve_exact(target_cap - output.len());
+            let actual_extra = output.capacity().saturating_sub(target_cap);
+            if actual_extra > 0 {
+                reserve_bytes(Some(res), actual_extra)?;
+            }
+        }
+    }
     if !output.is_empty() {
         output.push(' ');
     }
     output.push_str(text);
+    Ok(())
 }
 
 fn append_row_text(
@@ -413,22 +494,65 @@ fn append_row_text(
     array: &dyn Array,
     index: usize,
     output: &mut String,
+    memory: Option<(&FtsSearchMemory, &MemoryReservation)>,
 ) -> Result<()> {
+    let extract_res = memory.map(|(_, res)| res);
     match traversal {
         FtsTraversal::Text => {
             if let Some(text) = string_value(array, index)? {
-                append_text(output, text);
+                append_text(output, text, extract_res)?;
             }
         }
-        FtsTraversal::Json => {
-            if let Some(text) = json_value(array, index)? {
-                append_text(output, &text);
+        FtsTraversal::Json => match array.data_type() {
+            DataType::LargeBinary => {
+                if !array.is_null(index) {
+                    let raw_bytes = array.as_binary::<i64>().value(index);
+                    let decode_scratch_res = if let Some((mem, _)) = memory {
+                        // Pre-admit JSONB decode scratch (6x \u00XX control-char
+                        // escaping + Vec doubling + RawJsonb keys VecDeque).
+                        let decode_est = raw_bytes
+                            .len()
+                            .checked_mul(16)
+                            .and_then(|b| b.checked_add(256))
+                            .ok_or_else(|| fts_extract_oom("JSONB decode size overflow"))?;
+                        let res = mem.reservation();
+                        reserve_bytes(Some(&res), decode_est)?;
+                        Some(res)
+                    } else {
+                        None
+                    };
+                    let decoded = try_decode_json(raw_bytes)?;
+                    if output.is_empty() {
+                        // Zero double-copy move for top-level / Struct->Json documents.
+                        if let Some(res) = extract_res {
+                            reserve_bytes(Some(res), decoded.capacity())?;
+                        }
+                        *output = decoded;
+                        drop(decode_scratch_res);
+                    } else {
+                        // List<Json>: reserve growth while decode_scratch_res is still live.
+                        append_text(output, &decoded, extract_res)?;
+                        drop(decoded);
+                        drop(decode_scratch_res);
+                    }
+                }
             }
-        }
+            _ => {
+                if let Some(text) = string_value(array, index)? {
+                    append_text(output, text, extract_res)?;
+                }
+            }
+        },
         FtsTraversal::Struct { child_index, child } => {
             if !array.is_null(index) {
                 let structs = array.as_struct();
-                append_row_text(child, structs.column(*child_index).as_ref(), index, output)?;
+                append_row_text(
+                    child,
+                    structs.column(*child_index).as_ref(),
+                    index,
+                    output,
+                    memory,
+                )?;
             }
         }
         FtsTraversal::List { child } => match array.data_type() {
@@ -439,7 +563,13 @@ fn append_row_text(
                     let start = offsets[index] as usize;
                     let end = offsets[index + 1] as usize;
                     for element_index in start..end {
-                        append_row_text(child, lists.values().as_ref(), element_index, output)?;
+                        append_row_text(
+                            child,
+                            lists.values().as_ref(),
+                            element_index,
+                            output,
+                            memory,
+                        )?;
                     }
                 }
             }
@@ -450,7 +580,13 @@ fn append_row_text(
                     let start = offsets[index] as usize;
                     let end = offsets[index + 1] as usize;
                     for element_index in start..end {
-                        append_row_text(child, lists.values().as_ref(), element_index, output)?;
+                        append_row_text(
+                            child,
+                            lists.values().as_ref(),
+                            element_index,
+                            output,
+                            memory,
+                        )?;
                     }
                 }
             }
@@ -473,7 +609,8 @@ fn collect_element_documents(
     list_depth: usize,
     boundary_depth: usize,
     doc_index: &mut Vec<u32>,
-    documents: &mut Vec<FtsDocument>,
+    documents: &mut FtsSearchResults<FtsDocument>,
+    memory: Option<(&FtsSearchMemory, &MemoryReservation)>,
 ) -> Result<()> {
     match traversal {
         FtsTraversal::Text | FtsTraversal::Json => Err(Error::internal(
@@ -491,6 +628,7 @@ fn collect_element_documents(
                     boundary_depth,
                     doc_index,
                     documents,
+                    memory,
                 )?;
             }
             Ok(())
@@ -506,12 +644,32 @@ fn collect_element_documents(
                     doc_index.push(ordinal);
                     if list_depth + 1 == boundary_depth {
                         let mut text = String::new();
-                        append_row_text(child, values.as_ref(), element_index, &mut text)?;
+                        append_row_text(child, values.as_ref(), element_index, &mut text, memory)?;
+                        let owned_coord = if let Some((_, extract_res)) = memory {
+                            let coord_bytes = doc_index
+                                .len()
+                                .checked_mul(std::mem::size_of::<u32>())
+                                .ok_or_else(|| {
+                                    fts_extract_oom("FTS doc_index byte size overflow")
+                                })?;
+                            reserve_bytes(Some(extract_res), coord_bytes)?;
+                            let owned = doc_index.clone();
+                            let actual_extra = owned
+                                .capacity()
+                                .saturating_sub(doc_index.len())
+                                .saturating_mul(std::mem::size_of::<u32>());
+                            if actual_extra > 0 {
+                                reserve_bytes(Some(extract_res), actual_extra)?;
+                            }
+                            owned
+                        } else {
+                            doc_index.clone()
+                        };
                         documents.push(FtsDocument {
                             row_index,
                             text,
-                            doc_index: doc_index.clone(),
-                        });
+                            doc_index: owned_coord,
+                        })?;
                     } else {
                         collect_element_documents(
                             child,
@@ -522,6 +680,7 @@ fn collect_element_documents(
                             boundary_depth,
                             doc_index,
                             documents,
+                            memory,
                         )?;
                     }
                     doc_index.pop();

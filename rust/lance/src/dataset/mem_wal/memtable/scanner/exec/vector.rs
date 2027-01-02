@@ -138,12 +138,12 @@ fn field_has_prepared_blob(field: &Field) -> bool {
     }
 }
 
+pub(super) fn schema_has_prepared_blob(schema: &Schema) -> bool {
+    schema.fields().iter().any(|f| field_has_prepared_blob(f))
+}
+
 pub(super) fn batch_has_prepared_blob(batch: &RecordBatch) -> bool {
-    batch
-        .schema()
-        .fields()
-        .iter()
-        .any(|f| field_has_prepared_blob(f))
+    schema_has_prepared_blob(batch.schema().as_ref())
 }
 
 fn estimate_prepared_field_descriptor_bytes(array: &dyn Array, field: &Field) -> usize {
@@ -1282,15 +1282,19 @@ fn array_retained_object_and_container_bytes(array: &dyn Array) -> usize {
 /// capacities, concrete Arrow array structs, `ArcInner` / `Arc<Bytes>` owners,
 /// and container capacities), computed in a single allocation-free pass without
 /// materializing `ArrayData` trees or deduplication hash sets.
-fn batch_retained_bytes(batch: &RecordBatch) -> usize {
-    batch.columns().iter().fold(
+pub(super) fn columns_retained_bytes(columns: &[ArrayRef]) -> usize {
+    columns.iter().fold(
         std::mem::size_of::<RecordBatch>()
-            .saturating_add(vec_capacity_bytes::<ArrayRef>(batch.num_columns())),
+            .saturating_add(vec_capacity_bytes::<ArrayRef>(columns.len())),
         |acc, col| {
             acc.saturating_add(col.get_buffer_memory_size())
                 .saturating_add(array_retained_object_and_container_bytes(col.as_ref()))
         },
     )
+}
+
+pub(super) fn batch_retained_bytes(batch: &RecordBatch) -> usize {
+    columns_retained_bytes(batch.columns())
 }
 
 fn interleave_output_and_workspace_bytes(
