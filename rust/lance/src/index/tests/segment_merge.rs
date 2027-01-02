@@ -6,6 +6,8 @@
 use super::*;
 use crate::index::frag_reuse::{OpenPurpose, SegmentRemappingPlan};
 use crate::index::merge::{resolve_merge_sources, resolve_vector_source_dirs};
+use crate::index::provenance::STAGED_COVERAGE_FILE;
+use crate::utils::test::FailingProxyStore;
 use lance_core::storage::Path;
 
 mod row_address;
@@ -1177,6 +1179,85 @@ async fn write_committed_segment_fixture_rows(
         .await
         .unwrap();
     (dataset, segments)
+}
+
+#[rstest]
+#[case::partial_copy("copy", "_indices/")]
+#[case::second_receipt("put", STAGED_COVERAGE_FILE)]
+#[tokio::test]
+async fn test_commit_index_merge_results_reclaims_unpublished_copies(
+    #[case] method: &'static str,
+    #[case] path: &'static str,
+) {
+    let (mut dataset, _) = write_committed_segment_fixture("memory://", 4).await;
+    let plan = dataset
+        .plan_index_segment_merge("vector_idx", 2, None)
+        .await
+        .unwrap();
+    let mut results = Vec::with_capacity(plan.tasks.len());
+    for task in &plan.tasks {
+        results.push(
+            dataset
+                .execute_index_merge_task(&plan, task.task_id)
+                .await
+                .unwrap(),
+        );
+    }
+    let storage = dataset.storage(None).await.unwrap();
+    let indices = dataset.indices_dir();
+    let index_files = || {
+        storage
+            .list(Some(&indices))
+            .map_ok(|file| (file.location, file.size))
+            .try_collect::<HashSet<_>>()
+    };
+    let before = index_files().await.unwrap();
+    let faults = Arc::new(FailingProxyStore::new());
+    // Leave one file in the first copy, or fail after a whole segment has a receipt.
+    faults.fail_after_n(method, path, 1, "injected publication failure");
+    let mut failing = dataset.with_backend_wrappers([faults as Arc<dyn BackendWrapper>]);
+    let error = failing
+        .commit_index_merge_results(&plan, results.clone())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            (method, &error),
+            ("copy", Error::InvalidInput { .. }) | ("put", Error::IO { .. })
+        ),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("injected publication failure"),
+        "{error}"
+    );
+    assert_eq!(index_files().await.unwrap(), before);
+
+    // Retry the same worker results, then verify exact recall across both outputs.
+    dataset
+        .commit_index_merge_results(&plan, results)
+        .await
+        .unwrap();
+    assert_eq!(
+        dataset
+            .load_indices_by_name("vector_idx")
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let query = Float32Array::from(vec![0.0; 8]);
+    let found = dataset
+        .scan()
+        .fast_search()
+        .nearest("vector", &query, 40)
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let mut ids = found["id"].as_primitive::<Int32Type>().values().to_vec();
+    ids.sort_unstable();
+    assert_eq!(ids, (0..40).collect::<Vec<_>>());
 }
 
 /// A same-name index commit touching none of the planned sources must not
