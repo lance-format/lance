@@ -2789,15 +2789,20 @@ class LanceScanner(pa.dataset.Scanner):
             indices = list(indices)
         if not indices:
             raise ValueError("take requires at least one index")
-        if not ordered_unique and any(
-            not (
-                isinstance(i, int)
-                or (_check_for_numpy(i) and isinstance(i, np.integer))
-            )
-            or i < 0
-            for i in indices
-        ):
-            raise ValueError(f"indices must be non-negative integers, got {indices}")
+        if not ordered_unique:
+            ordered_unique = True
+            previous = -1
+            for i in indices:
+                is_integer = isinstance(i, int) or (
+                    _check_for_numpy(i) and isinstance(i, np.integer)
+                )
+                if not is_integer or i < 0:
+                    raise ValueError(
+                        f"indices must be non-negative integers, got {indices}"
+                    )
+                # Only compare plain ints. Other scalars still need operator.index.
+                ordered_unique = ordered_unique and type(i) is int and previous < i
+                previous = i
 
         # Collect the rows at the requested filtered-relative positions. Rows
         # are gathered in scan order first and re-ordered to the caller's

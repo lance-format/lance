@@ -20123,13 +20123,19 @@ class TestLanceScannerTake:
         ds = self._make_dataset(tmp_path, max_rows_per_file=4)
         scanner = ds.scanner(batch_size=4, strict_batch_size=True)
         positions = [2, 3, 4, 5, 7, 8, 19]
-        assert scanner.take(positions)["id"].to_pylist() == positions
+        selected = scanner.take(positions)["id"]
+        assert selected.to_pylist() == positions
+        assert selected.num_chunks > 1
 
         # Ordered positions need no second gather across the native batches.
         ordered = scanner.take(range(1, 20, 3))
         assert ordered["id"].to_pylist() == list(range(1, 20, 3))
         assert ordered["id"].num_chunks > 1
         assert scanner.take([1, 1, 5])["id"].to_pylist() == [1, 1, 5]
+        repeated = [*positions, 19]
+        assert scanner.take(repeated)["id"].to_pylist() == repeated
+        with pytest.raises(ValueError, match="non-negative"):
+            scanner.take([5, 1, -1])
         assert scanner.take(range(4, 0, -2))["id"].to_pylist() == [4, 2]
 
     @pytest.mark.parametrize(
