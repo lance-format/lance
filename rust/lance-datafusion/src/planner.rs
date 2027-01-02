@@ -15,7 +15,9 @@ use crate::logical_expr::{
     ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
 };
 use crate::membership::protect_memberships;
-use crate::numeric_coercion::{fold_decimal_casts, unwrap_widening_casts};
+use crate::numeric_coercion::{
+    coerce_array_has_numbers, fold_decimal_casts, mark_array_has_numbers, unwrap_widening_casts,
+};
 use crate::signed_zero::{normalize_float_comparisons, rewrite_float_comparisons};
 use crate::sql::{parse_sql_expr, parse_sql_filter};
 use crate::timestamp_coercion::unwrap_timestamp_widening_casts;
@@ -956,6 +958,7 @@ impl Planner {
         };
         let mut function = function;
         let marked = mark_typed_strings(&mut function);
+        mark_array_has_numbers(&mut function);
         let expr = sql_to_rel
             .sql_to_expr(function, &schema, &mut planner_context)
             .map_err(|e| Error::invalid_input(format!("Error parsing function: {e}")))?;
@@ -964,6 +967,8 @@ impl Planner {
         } else {
             expr
         };
+        // Before the filter is typed, which fails on a call DataFusion cannot coerce.
+        let expr = coerce_array_has_numbers(expr, &schema)?;
         // DataFusion keeps the operand of a simple CASE in an argument, which
         // resolution lowers to one equality per WHEN, so reject a volatile
         // operand as `parse_sql_expr` does.

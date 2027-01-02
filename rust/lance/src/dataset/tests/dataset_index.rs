@@ -38,10 +38,11 @@ use arrow_array::{
     Array, BooleanArray, GenericStringArray, LargeListArray, ListArray, StructArray, UInt64Array,
 };
 use arrow_array::{
-    ArrayRef, Float32Array, Int32Array, RecordBatchIterator, StringArray,
+    ArrayRef, Decimal128Array, Float32Array, Int32Array, RecordBatchIterator, StringArray,
     builder::StringDictionaryBuilder,
     types::{Float32Type, Int32Type, Int64Type},
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{
     DataType, Field as ArrowField, Field, Fields as ArrowFields, Schema as ArrowSchema,
 };
@@ -2537,6 +2538,96 @@ async fn test_label_list_index_on_int32_items() {
             uses_index,
             "{filter}: {plan}"
         );
+    }
+}
+
+/// DataFusion has no common type for UInt64 items and the Int64 of a literal, which
+/// must not stop `array_has` from planning, with or without a LabelList index.
+#[tokio::test]
+async fn test_array_has_on_uint64_items() {
+    let labels = ListArray::from_iter_primitive::<UInt64Type, _, _>(vec![
+        Some(vec![Some(1), Some(2)]),
+        Some(vec![Some(u64::MAX)]),
+        Some(vec![None, Some(2)]),
+        None,
+        Some(vec![]),
+    ]);
+    let schema = Arc::new(ArrowSchema::new(vec![
+        ArrowField::new("id", DataType::Int32, false),
+        ArrowField::new("labels", labels.data_type().clone(), true),
+    ]));
+    let batch = RecordBatch::try_new(
+        schema.clone(),
+        vec![
+            Arc::new(Int32Array::from(vec![0, 1, 2, 3, 4])),
+            Arc::new(labels),
+        ],
+    )
+    .unwrap();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+
+    for is_indexed in [false, true] {
+        if is_indexed {
+            dataset
+                .create_index(
+                    &["labels"],
+                    IndexType::LabelList,
+                    Some("labels_idx".to_owned()),
+                    &ScalarIndexParams::default(),
+                    true,
+                )
+                .await
+                .unwrap();
+        }
+        for (filter, expected_ids) in [
+            ("array_has(labels, 2)", vec![0, 2]),
+            ("array_contains(labels, 2)", vec![0, 2]),
+            ("NOT array_has(labels, 2)", vec![1, 4]),
+            ("array_has(labels, 18446744073709551615)", vec![1]),
+            ("array_has(labels, -1)", vec![]),
+            ("NOT array_has(labels, -1)", vec![0, 1, 2, 4]),
+        ] {
+            let mut scanner = dataset.scan();
+            scanner.project(&["id"]).unwrap().filter(filter).unwrap();
+            let batch = scanner.try_into_batch().await.unwrap();
+            let mut ids = batch["id"].as_primitive::<Int32Type>().values().to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, expected_ids, "{filter}, indexed: {is_indexed}");
+        }
+
+        let mut scanner = dataset.scan();
+        scanner.filter("array_has(labels, 2)").unwrap();
+        let plan = scanner.explain_plan(false).await.unwrap();
+        assert_eq!(plan.contains("ScalarIndexQuery"), is_indexed, "{plan}");
+    }
+}
+
+/// The digits of a number that a double would round are kept, so a delete does not
+/// match a list that holds only a nearby decimal.
+#[tokio::test]
+async fn test_array_has_on_decimal_items_keeps_digits() {
+    let items = Decimal128Array::from(vec![100, 200])
+        .with_precision_and_scale(10, 2)
+        .unwrap();
+    let labels = ListArray::new(
+        Arc::new(ArrowField::new("item", items.data_type().clone(), true)),
+        OffsetBuffer::from_lengths([1, 1]),
+        Arc::new(items),
+        None,
+    );
+    let batch = RecordBatch::try_from_iter([("labels", Arc::new(labels) as ArrayRef)]).unwrap();
+    let schema = batch.schema();
+    let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+    let mut dataset = Dataset::write(reader, "memory://", None).await.unwrap();
+
+    for (filter, expected_rows) in [
+        ("array_has(labels, 1.0000000000000001)", 2),
+        ("array_has(labels, 1.00)", 1),
+    ] {
+        dataset.delete(filter).await.unwrap();
+        let rows = dataset.count_rows(None).await.unwrap();
+        assert_eq!(rows, expected_rows, "{filter}");
     }
 }
 
