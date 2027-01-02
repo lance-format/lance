@@ -273,6 +273,42 @@ def test_dot_auto_probe_overrides(tmp_path, monkeypatch, query_scale):
         dataset.to_table(columns=["id"], nearest={**nearest, "maximum_nprobes": 4})
 
 
+@pytest.mark.parametrize("k", [1, 10])
+def test_hamming_auto_probe(tmp_path, k):
+    # The nearest rows are in the partition of the second nearest centroid.
+    rng = np.random.default_rng(2249)
+    centroids = rng.integers(0, 2, (128, 128), dtype=np.uint8)
+    differing = np.flatnonzero(centroids[0] != centroids[1])
+    query = centroids[0].copy()
+    query[differing[:28]] ^= 1
+    vectors = np.repeat(centroids, 32, axis=0)
+    vectors[32:64, differing[28:44]] ^= 1
+    vectors ^= (rng.random(vectors.shape) < 0.02).astype(np.uint8)
+    vectors, centroids, query = (
+        np.packbits(bits, axis=-1) for bits in (vectors, centroids, query)
+    )
+    table = pa.table(
+        {"vector": pa.FixedSizeListArray.from_arrays(pa.array(vectors.ravel()), 16)}
+    )
+    dataset = lance.write_dataset(table, tmp_path)
+    dataset.create_index(
+        "vector",
+        "IVF_FLAT",
+        metric="hamming",
+        num_partitions=128,
+        ivf_centroids=centroids,
+    )
+
+    nearest = {"column": "vector", "q": query, "k": k, "metric": "hamming"}
+    captured = []
+    actual = dataset.scanner(
+        nearest=nearest, scan_stats_callback=captured.append
+    ).to_table()
+    exact = dataset.to_table(nearest={**nearest, "use_index": False})
+    assert actual["_distance"] == exact["_distance"]
+    assert 1 < captured[0].all_counts["partitions_searched"] < 128
+
+
 @pytest.mark.parametrize("metric", ["l2", "cosine", "dot"])
 @pytest.mark.parametrize("k", [100, 101, 1000])
 @pytest.mark.parametrize("segments", [1, 2])

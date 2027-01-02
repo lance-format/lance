@@ -6395,7 +6395,7 @@ mod tests {
     #[case::bounded_dot("bounded_dot", true)]
     #[case::bounded_cosine("bounded_cosine", true)]
     #[case::extrapolated_dot("extrapolated_dot", true)]
-    #[case::hamming("hamming", false)]
+    #[case::hamming("hamming", true)]
     #[case::float16_query("f16", true)]
     #[case::float64_query("query_f64", true)]
     #[case::int8_query("int8", true)]
@@ -6476,14 +6476,7 @@ mod tests {
                     .contains("LANCE_AUTO_PROBE_MARGIN")
             );
         } else {
-            assert_eq!(
-                result.unwrap(),
-                if matches!(scenario, "fixed" | "fixed_dot") {
-                    AutoProbePolicy::Fixed
-                } else {
-                    AutoProbePolicy::Legacy
-                }
-            );
+            assert_eq!(result.unwrap(), AutoProbePolicy::Fixed);
         }
     }
 

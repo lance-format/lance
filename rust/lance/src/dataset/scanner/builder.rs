@@ -1175,7 +1175,7 @@ impl Scanner {
     /// increase it toward all available partitions, subject to
     /// [`Self::maximum_nprobes`]. At 0, at least one available partition is
     /// searched. Later expansion to find enough candidates remains unchanged.
-    /// For L2, cosine and dot with k <= 100000, effort 0.1, 0.25 and 0.5 target
+    /// For every metric with k <= 100000, effort 0.1, 0.25 and 0.5 target
     /// 80%, 90% and 95% mean partition-routing recall, respectively. These are
     /// empirical calibration objectives, not guaranteed end-to-end Recall@k.
     /// This is independent of refinement, HNSW ef and approximation mode, and

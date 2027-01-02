@@ -32,8 +32,9 @@ of each Auto-profile boundary keep interpolation within one underlying profile.
 
 Budgets interpolate geometrically between minimum, 80%, 90%, Auto and maximum
 anchors. Explicit caller bounds constrain all anchors. The initial profile cap
-does not prevent later probing when too few candidates pass a filter. Hamming
-and k>100000 keep their existing uncalibrated interpolation.
+does not prevent later probing when too few candidates pass a filter. k>100000
+keeps its existing uncalibrated interpolation. Hamming is calibrated separately in
+[auto-ivf-hamming](../auto-ivf-hamming/README.md).
 
 ## Calibration evidence
 
@@ -74,7 +75,7 @@ These are strict-ID routing predictions on frozen IVF_FLAT indices, not native
 latency measurements or end-to-end RQ recall. The unchanged default misses the
 nominal target on DINO k=1/10 and FineWeb k=1. Keep these misses visible.
 The matrix does not establish recall for every integer k, other partition counts
-or other corpora. Hamming is not calibrated. These runs used legacy probing above k=100000;
+or other corpora. Hamming is not part of this study. These runs used legacy probing above k=100000;
 100000 is the calibrated range endpoint, not a maximum allowed result count.
 
 Three repeated LAION vectors are excluded before selection. FineWeb's 256
