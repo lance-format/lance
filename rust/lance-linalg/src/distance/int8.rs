@@ -35,11 +35,19 @@ struct DotAndNorm {
 
 lance_core::dispatch! {
     static DOT_I8_BATCH: Dispatch<BatchKernel<i8>> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::DOT_I8_BATCH_AVX512_VNNI,
+                x86::DOT_I8_BATCH_AVX2,
+                DOT_I8_BATCH_SCALAR,
+            ]
+        }
         #[cfg(target_arch = "aarch64")]
         {
             &[arm::DOT_I8_BATCH_DOTPROD, DOT_I8_BATCH_SCALAR]
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[DOT_I8_BATCH_SCALAR]
         }
@@ -48,11 +56,19 @@ lance_core::dispatch! {
 
 lance_core::dispatch! {
     static L2_I8_BATCH: Dispatch<BatchKernel<i8>> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::L2_I8_BATCH_AVX512_VNNI,
+                x86::L2_I8_BATCH_AVX2,
+                L2_I8_BATCH_SCALAR,
+            ]
+        }
         #[cfg(target_arch = "aarch64")]
         {
             &[arm::L2_I8_BATCH_DOTPROD, L2_I8_BATCH_SCALAR]
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[L2_I8_BATCH_SCALAR]
         }
@@ -61,11 +77,19 @@ lance_core::dispatch! {
 
 lance_core::dispatch! {
     static COSINE_I8_BATCH: Dispatch<BatchKernel<i8>> = {
+        #[cfg(target_arch = "x86_64")]
+        {
+            &[
+                x86::COSINE_I8_BATCH_AVX512_VNNI,
+                x86::COSINE_I8_BATCH_AVX2,
+                COSINE_I8_BATCH_SCALAR,
+            ]
+        }
         #[cfg(target_arch = "aarch64")]
         {
             &[arm::COSINE_I8_BATCH_DOTPROD, COSINE_I8_BATCH_SCALAR]
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         {
             &[COSINE_I8_BATCH_SCALAR]
         }
@@ -235,6 +259,968 @@ lance_core::target_kernel! {
     #[candidate(COSINE_I8_BATCH_SCALAR: BatchKernel<i8>)]
     fn cosine_i8_batch_scalar(query: &[i8], batch: &[i8], dim: usize, out: &mut [f32]) {
         cosine_batch_body!(query, batch, dim, out, dot_i8_chunk_scalar, dot_and_norm_i8_chunk_scalar);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use std::arch::x86_64::*;
+
+    use super::{
+        BatchKernel, DotAndNorm, I8_I32_ACCUMULATOR_MAX_LEN, cosine_from_terms,
+        dot_and_norm_i8_chunk_scalar, dot_from_sum, dot_i8_chunk_scalar, l2_from_terms,
+    };
+
+    /// Horizontal sum of all 8 x i32 lanes in a `__m256i`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn hsum_epi32_avx2(v: __m256i) -> i32 {
+        let lo = _mm256_castsi256_si128(v);
+        let hi = _mm256_extracti128_si256(v, 1);
+        let sum128 = _mm_add_epi32(lo, hi);
+        let hi64 = _mm_unpackhi_epi64(sum128, sum128);
+        let sum64 = _mm_add_epi32(sum128, hi64);
+        let hi32 = _mm_shuffle_epi32::<0x01>(sum64);
+        _mm_cvtsi128_si32(_mm_add_epi32(sum64, hi32))
+    }
+
+    /// Vectorized `cosine_from_terms` for 4 rows in exact IEEE-754 `f64`.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn store_cosine_4_avx2(
+        q_norm_sq: f64,
+        dots: [i64; 4],
+        y_norms: [i64; 4],
+        out: &mut [f32],
+    ) {
+        let qv = _mm256_set1_pd(q_norm_sq);
+        let yv = _mm256_set_pd(
+            y_norms[3] as f64,
+            y_norms[2] as f64,
+            y_norms[1] as f64,
+            y_norms[0] as f64,
+        );
+        let dv = _mm256_set_pd(
+            dots[3] as f64,
+            dots[2] as f64,
+            dots[1] as f64,
+            dots[0] as f64,
+        );
+        let denom = _mm256_sqrt_pd(_mm256_mul_pd(qv, yv));
+        let res = _mm256_sub_pd(_mm256_set1_pd(1.0), _mm256_div_pd(dv, denom));
+        let res_f32 = _mm256_cvtpd_ps(res);
+        // SAFETY: Caller passes a 4-element output slice.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), res_f32) };
+    }
+
+    /// AVX2 path: sign-extend `i8 -> i16` (`vpmovsxbw`) and accumulate with `vpmaddwd`.
+    /// 64 elements/iter (2x unrolled), then 16 elements/iter, then scalar tail.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn dot_i8_chunk_avx2(a: &[i8], b: &[i8]) -> i32 {
+        let len = a.len().min(b.len());
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let mut i = 0usize;
+
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+
+        while i + 64 <= len {
+            // SAFETY: `i + 64 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let a0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i) as *const __m128i));
+                let b0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i) as *const __m128i));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(a0, b0));
+
+                let a1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i + 16) as *const __m128i));
+                let b1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i + 16) as *const __m128i));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(a1, b1));
+
+                let a2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i + 32) as *const __m128i));
+                let b2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i + 32) as *const __m128i));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(a2, b2));
+
+                let a3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i + 48) as *const __m128i));
+                let b3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i + 48) as *const __m128i));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(a3, b3));
+            }
+            i += 64;
+        }
+
+        acc0 = _mm256_add_epi32(acc0, acc1);
+
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let av = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i) as *const __m128i));
+                let bv = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i) as *const __m128i));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(av, bv));
+            }
+            i += 16;
+        }
+
+        hsum_epi32_avx2(acc0).wrapping_add(dot_i8_chunk_scalar(&a[i..len], &b[i..len]))
+    }
+
+    /// AVX2 fused `(Σ(a·b), Σ(b²))` path: reuses sign-extended `b` registers for `b²`.
+    /// 32 elements/iter, then 16 elements/iter, then scalar tail.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) fn dot_and_norm_i8_chunk_avx2(a: &[i8], b: &[i8]) -> DotAndNorm {
+        let len = a.len().min(b.len());
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let mut i = 0usize;
+
+        let mut dot0 = _mm256_setzero_si256();
+        let mut dot1 = _mm256_setzero_si256();
+        let mut nb0 = _mm256_setzero_si256();
+        let mut nb1 = _mm256_setzero_si256();
+
+        while i + 32 <= len {
+            // SAFETY: `i + 32 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let a0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i) as *const __m128i));
+                let b0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i) as *const __m128i));
+                dot0 = _mm256_add_epi32(dot0, _mm256_madd_epi16(a0, b0));
+                nb0 = _mm256_add_epi32(nb0, _mm256_madd_epi16(b0, b0));
+
+                let a1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i + 16) as *const __m128i));
+                let b1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i + 16) as *const __m128i));
+                dot1 = _mm256_add_epi32(dot1, _mm256_madd_epi16(a1, b1));
+                nb1 = _mm256_add_epi32(nb1, _mm256_madd_epi16(b1, b1));
+            }
+            i += 32;
+        }
+
+        dot0 = _mm256_add_epi32(dot0, dot1);
+        nb0 = _mm256_add_epi32(nb0, nb1);
+
+        while i + 16 <= len {
+            // SAFETY: `i + 16 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let av = _mm256_cvtepi8_epi16(_mm_loadu_si128(a_ptr.add(i) as *const __m128i));
+                let bv = _mm256_cvtepi8_epi16(_mm_loadu_si128(b_ptr.add(i) as *const __m128i));
+                dot0 = _mm256_add_epi32(dot0, _mm256_madd_epi16(av, bv));
+                nb0 = _mm256_add_epi32(nb0, _mm256_madd_epi16(bv, bv));
+            }
+            i += 16;
+        }
+
+        let tail = dot_and_norm_i8_chunk_scalar(&a[i..len], &b[i..len]);
+        DotAndNorm {
+            dot: hsum_epi32_avx2(dot0).wrapping_add(tail.dot),
+            norm_b_sq: (hsum_epi32_avx2(nb0) as u32).wrapping_add(tail.norm_b_sq),
+        }
+    }
+
+    /// 4-row AVX2 dot kernel sharing `query` sign-extension across 4 batch rows.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn dot_i8_chunk_4rows_avx2(q: &[i8], rows: [&[i8]; 4]) -> [i32; 4] {
+        let len = q.len();
+        let qp = q.as_ptr();
+        let p0 = rows[0].as_ptr();
+        let p1 = rows[1].as_ptr();
+        let p2 = rows[2].as_ptr();
+        let p3 = rows[3].as_ptr();
+        let mut i = 0usize;
+
+        let mut acc0 = _mm256_setzero_si256();
+        let mut acc1 = _mm256_setzero_si256();
+        let mut acc2 = _mm256_setzero_si256();
+        let mut acc3 = _mm256_setzero_si256();
+
+        while i + 16 <= len {
+            // SAFETY: Caller guarantees `q` and all 4 rows have length `len`.
+            unsafe {
+                let qv = _mm256_cvtepi8_epi16(_mm_loadu_si128(qp.add(i) as *const __m128i));
+                let r0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(i) as *const __m128i));
+                let r1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(i) as *const __m128i));
+                let r2 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p2.add(i) as *const __m128i));
+                let r3 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p3.add(i) as *const __m128i));
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(qv, r0));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(qv, r1));
+                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(qv, r2));
+                acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(qv, r3));
+            }
+            i += 16;
+        }
+
+        [
+            hsum_epi32_avx2(acc0).wrapping_add(dot_i8_chunk_scalar(&q[i..], &rows[0][i..])),
+            hsum_epi32_avx2(acc1).wrapping_add(dot_i8_chunk_scalar(&q[i..], &rows[1][i..])),
+            hsum_epi32_avx2(acc2).wrapping_add(dot_i8_chunk_scalar(&q[i..], &rows[2][i..])),
+            hsum_epi32_avx2(acc3).wrapping_add(dot_i8_chunk_scalar(&q[i..], &rows[3][i..])),
+        ]
+    }
+
+    /// 2-row AVX2 fused `(Σ(q·y), Σ(y²))` kernel sharing `query` sign-extension across 2 rows.
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn dot_and_norm_i8_chunk_2rows_avx2(q: &[i8], r0: &[i8], r1: &[i8]) -> [DotAndNorm; 2] {
+        let len = q.len();
+        let qp = q.as_ptr();
+        let p0 = r0.as_ptr();
+        let p1 = r1.as_ptr();
+        let mut i = 0usize;
+
+        let mut d0 = _mm256_setzero_si256();
+        let mut d1 = _mm256_setzero_si256();
+        let mut n0 = _mm256_setzero_si256();
+        let mut n1 = _mm256_setzero_si256();
+
+        while i + 16 <= len {
+            // SAFETY: Caller guarantees `q`, `r0`, and `r1` have length `len`.
+            unsafe {
+                let qv = _mm256_cvtepi8_epi16(_mm_loadu_si128(qp.add(i) as *const __m128i));
+                let y0 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p0.add(i) as *const __m128i));
+                let y1 = _mm256_cvtepi8_epi16(_mm_loadu_si128(p1.add(i) as *const __m128i));
+                d0 = _mm256_add_epi32(d0, _mm256_madd_epi16(qv, y0));
+                n0 = _mm256_add_epi32(n0, _mm256_madd_epi16(y0, y0));
+                d1 = _mm256_add_epi32(d1, _mm256_madd_epi16(qv, y1));
+                n1 = _mm256_add_epi32(n1, _mm256_madd_epi16(y1, y1));
+            }
+            i += 16;
+        }
+
+        let t0 = dot_and_norm_i8_chunk_scalar(&q[i..], &r0[i..]);
+        let t1 = dot_and_norm_i8_chunk_scalar(&q[i..], &r1[i..]);
+        [
+            DotAndNorm {
+                dot: hsum_epi32_avx2(d0).wrapping_add(t0.dot),
+                norm_b_sq: (hsum_epi32_avx2(n0) as u32).wrapping_add(t0.norm_b_sq),
+            },
+            DotAndNorm {
+                dot: hsum_epi32_avx2(d1).wrapping_add(t1.dot),
+                norm_b_sq: (hsum_epi32_avx2(n1) as u32).wrapping_add(t1.norm_b_sq),
+            },
+        ]
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) DOT_I8_BATCH_AVX2: BatchKernel<i8>)]
+        pub(super) fn dot_i8_batch_avx2(query: &[i8], batch: &[i8], dim: usize, out: &mut [f32]) {
+            if out.is_empty() {
+                return;
+            }
+            if dim <= I8_I32_ACCUMULATOR_MAX_LEN {
+                let mut row_idx = 0usize;
+                let n_rows = out.len();
+                while row_idx + 4 <= n_rows {
+                    let base = row_idx * dim;
+                    let dots = dot_i8_chunk_4rows_avx2(
+                        query,
+                        [
+                            &batch[base..base + dim],
+                            &batch[base + dim..base + 2 * dim],
+                            &batch[base + 2 * dim..base + 3 * dim],
+                            &batch[base + 3 * dim..base + 4 * dim],
+                        ],
+                    );
+                    out[row_idx] = dot_from_sum(dots[0] as i64);
+                    out[row_idx + 1] = dot_from_sum(dots[1] as i64);
+                    out[row_idx + 2] = dot_from_sum(dots[2] as i64);
+                    out[row_idx + 3] = dot_from_sum(dots[3] as i64);
+                    row_idx += 4;
+                }
+                for (score, row) in out[row_idx..]
+                    .iter_mut()
+                    .zip(batch[row_idx * dim..].chunks_exact(dim))
+                {
+                    *score = dot_from_sum(dot_i8_chunk_avx2(query, row) as i64);
+                }
+            } else {
+                dot_batch_body!(query, batch, dim, out, dot_i8_chunk_avx2);
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) L2_I8_BATCH_AVX2: BatchKernel<i8>)]
+        pub(super) fn l2_i8_batch_avx2(query: &[i8], batch: &[i8], dim: usize, out: &mut [f32]) {
+            if out.is_empty() {
+                return;
+            }
+            if dim <= I8_I32_ACCUMULATOR_MAX_LEN {
+                let q_norm_sq = dot_i8_chunk_avx2(query, query) as u32 as i64;
+                let mut row_idx = 0usize;
+                let n_rows = out.len();
+                while row_idx + 2 <= n_rows {
+                    let base = row_idx * dim;
+                    let accs = dot_and_norm_i8_chunk_2rows_avx2(
+                        query,
+                        &batch[base..base + dim],
+                        &batch[base + dim..base + 2 * dim],
+                    );
+                    out[row_idx] =
+                        l2_from_terms(q_norm_sq, accs[0].dot as i64, accs[0].norm_b_sq as i64);
+                    out[row_idx + 1] =
+                        l2_from_terms(q_norm_sq, accs[1].dot as i64, accs[1].norm_b_sq as i64);
+                    row_idx += 2;
+                }
+                if row_idx < n_rows {
+                    let acc = dot_and_norm_i8_chunk_avx2(query, &batch[row_idx * dim..]);
+                    out[row_idx] = l2_from_terms(q_norm_sq, acc.dot as i64, acc.norm_b_sq as i64);
+                }
+            } else {
+                l2_batch_body!(
+                    query,
+                    batch,
+                    dim,
+                    out,
+                    dot_i8_chunk_avx2,
+                    dot_and_norm_i8_chunk_avx2
+                );
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx2")]
+        #[candidate(pub(super) COSINE_I8_BATCH_AVX2: BatchKernel<i8>)]
+        pub(super) fn cosine_i8_batch_avx2(query: &[i8], batch: &[i8], dim: usize, out: &mut [f32]) {
+            if out.is_empty() {
+                return;
+            }
+            if dim <= I8_I32_ACCUMULATOR_MAX_LEN {
+                let q_norm_sq = dot_i8_chunk_avx2(query, query) as u32 as i64;
+                if q_norm_sq == 0 {
+                    out.fill(f32::NAN);
+                    return;
+                }
+                let q_norm_sq = q_norm_sq as f64;
+                let mut row_idx = 0usize;
+                let n_rows = out.len();
+                while row_idx + 4 <= n_rows {
+                    let base = row_idx * dim;
+                    let a01 = dot_and_norm_i8_chunk_2rows_avx2(
+                        query,
+                        &batch[base..base + dim],
+                        &batch[base + dim..base + 2 * dim],
+                    );
+                    let a23 = dot_and_norm_i8_chunk_2rows_avx2(
+                        query,
+                        &batch[base + 2 * dim..base + 3 * dim],
+                        &batch[base + 3 * dim..base + 4 * dim],
+                    );
+                    // SAFETY: `row_idx + 4 <= out.len()` and `avx2` is enabled.
+                    unsafe {
+                        store_cosine_4_avx2(
+                            q_norm_sq,
+                            [
+                                a01[0].dot as i64,
+                                a01[1].dot as i64,
+                                a23[0].dot as i64,
+                                a23[1].dot as i64,
+                            ],
+                            [
+                                a01[0].norm_b_sq as i64,
+                                a01[1].norm_b_sq as i64,
+                                a23[0].norm_b_sq as i64,
+                                a23[1].norm_b_sq as i64,
+                            ],
+                            &mut out[row_idx..row_idx + 4],
+                        );
+                    }
+                    row_idx += 4;
+                }
+                for (score, row) in out[row_idx..]
+                    .iter_mut()
+                    .zip(batch[row_idx * dim..].chunks_exact(dim))
+                {
+                    let acc = dot_and_norm_i8_chunk_avx2(query, row);
+                    *score = cosine_from_terms(q_norm_sq, acc.dot as i64, acc.norm_b_sq as i64);
+                }
+            } else {
+                cosine_batch_body!(
+                    query,
+                    batch,
+                    dim,
+                    out,
+                    dot_i8_chunk_avx2,
+                    dot_and_norm_i8_chunk_avx2
+                );
+            }
+        }
+    }
+
+    /// Computes `128 * Σ(q_i)` (mod `2^32`) once per batch for the AVX-512 VNNI dot bias correction.
+    ///
+    /// For every signed `i8` element `x`, `(x ^ 0x80) as u8 == x as i32 + 128`.
+    /// Over `n_vecs = len.div_ceil(64)` zero-padded 64-byte vectors, `vpsadbw(q ^ 0x80, 0)`
+    /// accumulates `Σ(q_i) + n_vecs * 64 * 128`, so `(sad << 7) - (n_vecs << 20)` yields exact
+    /// `128 * Σ(q_i)` mod `2^32` with zero scalar tail.
+    #[target_feature(enable = "avx512f", enable = "avx512bw")]
+    #[inline]
+    fn sum_i8_x128_avx512(a: &[i8]) -> u32 {
+        let len = a.len();
+        if len == 0 {
+            return 0;
+        }
+        let ptr = a.as_ptr();
+        let sign_flip = _mm512_set1_epi8(0x80u8 as i8);
+        let zeros = _mm512_setzero_si512();
+        let mut sad = _mm512_setzero_si512();
+        let mut i = 0usize;
+
+        while i + 64 <= len {
+            // SAFETY: `i + 64 <= len == a.len()`.
+            let v = unsafe { _mm512_loadu_si512(ptr.add(i) as *const __m512i) };
+            sad = _mm512_add_epi32(sad, _mm512_sad_epu8(_mm512_xor_si512(v, sign_flip), zeros));
+            i += 64;
+        }
+        if i < len {
+            let mask = (1u64 << (len - i)) - 1;
+            // SAFETY: `mask` enables only the `len - i` in-bounds lanes.
+            let v = unsafe { _mm512_maskz_loadu_epi8(mask, ptr.add(i)) };
+            sad = _mm512_add_epi32(sad, _mm512_sad_epu8(_mm512_xor_si512(v, sign_flip), zeros));
+        }
+
+        let n_vecs = len.div_ceil(64) as u32;
+        (_mm512_reduce_add_epi32(sad) as u32)
+            .wrapping_shl(7)
+            .wrapping_sub(n_vecs.wrapping_shl(20))
+    }
+
+    /// AVX-512 VNNI path (Ice Lake+, Sapphire Rapids+, Zen 4/5):
+    /// `vpdpbusd(a ^ 0x80, b) - 128 * Σ(b)`, 128 elements/iter with masked 64-byte tail.
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vnni")]
+    #[inline]
+    pub(super) fn dot_i8_chunk_avx512_vnni(a: &[i8], b: &[i8]) -> i32 {
+        let len = a.len().min(b.len());
+        if len == 0 {
+            return 0;
+        }
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let sign_flip = _mm512_set1_epi8(0x80u8 as i8);
+        let zeros = _mm512_setzero_si512();
+
+        let mut dot0 = _mm512_setzero_si512();
+        let mut dot1 = _mm512_setzero_si512();
+        let mut sumb0 = _mm512_setzero_si512();
+        let mut sumb1 = _mm512_setzero_si512();
+        let mut i = 0usize;
+
+        while i + 128 <= len {
+            // SAFETY: `i + 128 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let a0 = _mm512_loadu_si512(a_ptr.add(i) as *const __m512i);
+                let b0 = _mm512_loadu_si512(b_ptr.add(i) as *const __m512i);
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(a0, sign_flip), b0);
+                sumb0 = _mm512_add_epi32(
+                    sumb0,
+                    _mm512_sad_epu8(_mm512_xor_si512(b0, sign_flip), zeros),
+                );
+
+                let a1 = _mm512_loadu_si512(a_ptr.add(i + 64) as *const __m512i);
+                let b1 = _mm512_loadu_si512(b_ptr.add(i + 64) as *const __m512i);
+                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_xor_si512(a1, sign_flip), b1);
+                sumb1 = _mm512_add_epi32(
+                    sumb1,
+                    _mm512_sad_epu8(_mm512_xor_si512(b1, sign_flip), zeros),
+                );
+            }
+            i += 128;
+        }
+
+        dot0 = _mm512_add_epi32(dot0, dot1);
+        sumb0 = _mm512_add_epi32(sumb0, sumb1);
+
+        if i + 64 <= len {
+            // SAFETY: `i + 64 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let av = _mm512_loadu_si512(a_ptr.add(i) as *const __m512i);
+                let bv = _mm512_loadu_si512(b_ptr.add(i) as *const __m512i);
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(av, sign_flip), bv);
+                sumb0 = _mm512_add_epi32(
+                    sumb0,
+                    _mm512_sad_epu8(_mm512_xor_si512(bv, sign_flip), zeros),
+                );
+            }
+            i += 64;
+        }
+
+        if i < len {
+            let mask = (1u64 << (len - i)) - 1;
+            // SAFETY: `mask` enables only the `len - i` in-bounds lanes; masked zero lanes
+            // contribute `(0 ^ 0x80) * 0 = 0` to `dpbusd` and `+128` to `sad_epu8`, matching
+            // a full 64-byte iteration's constant offset.
+            unsafe {
+                let av = _mm512_maskz_loadu_epi8(mask, a_ptr.add(i));
+                let bv = _mm512_maskz_loadu_epi8(mask, b_ptr.add(i));
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(av, sign_flip), bv);
+                sumb0 = _mm512_add_epi32(
+                    sumb0,
+                    _mm512_sad_epu8(_mm512_xor_si512(bv, sign_flip), zeros),
+                );
+            }
+        }
+
+        let bias = (len.div_ceil(64) as u32).wrapping_shl(20);
+        let adj = _mm512_sub_epi32(dot0, _mm512_slli_epi32(sumb0, 7));
+        (_mm512_reduce_add_epi32(adj) as u32).wrapping_add(bias) as i32
+    }
+
+    /// AVX-512 VNNI fused `(Σ(a·b), Σ(b²))` path.
+    ///
+    /// Both `vpdpbusd(a ^ 0x80, b)` and `vpdpbusd(b ^ 0x80, b)` share the exact same
+    /// `128 * Σ(b)` bias correction (including exact handling of `i8::MIN = -128` without
+    /// saturation). 128 elements/iter with masked 64-byte tail.
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vnni")]
+    #[inline]
+    pub(super) fn dot_and_norm_i8_chunk_avx512_vnni(a: &[i8], b: &[i8]) -> DotAndNorm {
+        let len = a.len().min(b.len());
+        if len == 0 {
+            return DotAndNorm {
+                dot: 0,
+                norm_b_sq: 0,
+            };
+        }
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let sign_flip = _mm512_set1_epi8(0x80u8 as i8);
+        let zeros = _mm512_setzero_si512();
+
+        let mut dot0 = _mm512_setzero_si512();
+        let mut dot1 = _mm512_setzero_si512();
+        let mut nb0 = _mm512_setzero_si512();
+        let mut nb1 = _mm512_setzero_si512();
+        let mut sumb0 = _mm512_setzero_si512();
+        let mut sumb1 = _mm512_setzero_si512();
+        let mut i = 0usize;
+
+        while i + 128 <= len {
+            // SAFETY: `i + 128 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let a0 = _mm512_loadu_si512(a_ptr.add(i) as *const __m512i);
+                let b0 = _mm512_loadu_si512(b_ptr.add(i) as *const __m512i);
+                let b0_u = _mm512_xor_si512(b0, sign_flip);
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(a0, sign_flip), b0);
+                nb0 = _mm512_dpbusd_epi32(nb0, b0_u, b0);
+                sumb0 = _mm512_add_epi32(sumb0, _mm512_sad_epu8(b0_u, zeros));
+
+                let a1 = _mm512_loadu_si512(a_ptr.add(i + 64) as *const __m512i);
+                let b1 = _mm512_loadu_si512(b_ptr.add(i + 64) as *const __m512i);
+                let b1_u = _mm512_xor_si512(b1, sign_flip);
+                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_xor_si512(a1, sign_flip), b1);
+                nb1 = _mm512_dpbusd_epi32(nb1, b1_u, b1);
+                sumb1 = _mm512_add_epi32(sumb1, _mm512_sad_epu8(b1_u, zeros));
+            }
+            i += 128;
+        }
+
+        dot0 = _mm512_add_epi32(dot0, dot1);
+        nb0 = _mm512_add_epi32(nb0, nb1);
+        sumb0 = _mm512_add_epi32(sumb0, sumb1);
+
+        if i + 64 <= len {
+            // SAFETY: `i + 64 <= len <= a.len().min(b.len())`.
+            unsafe {
+                let av = _mm512_loadu_si512(a_ptr.add(i) as *const __m512i);
+                let bv = _mm512_loadu_si512(b_ptr.add(i) as *const __m512i);
+                let b_u = _mm512_xor_si512(bv, sign_flip);
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(av, sign_flip), bv);
+                nb0 = _mm512_dpbusd_epi32(nb0, b_u, bv);
+                sumb0 = _mm512_add_epi32(sumb0, _mm512_sad_epu8(b_u, zeros));
+            }
+            i += 64;
+        }
+
+        if i < len {
+            let mask = (1u64 << (len - i)) - 1;
+            // SAFETY: `mask` enables only the `len - i` in-bounds lanes.
+            unsafe {
+                let av = _mm512_maskz_loadu_epi8(mask, a_ptr.add(i));
+                let bv = _mm512_maskz_loadu_epi8(mask, b_ptr.add(i));
+                let b_u = _mm512_xor_si512(bv, sign_flip);
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(av, sign_flip), bv);
+                nb0 = _mm512_dpbusd_epi32(nb0, b_u, bv);
+                sumb0 = _mm512_add_epi32(sumb0, _mm512_sad_epu8(b_u, zeros));
+            }
+        }
+
+        let bias = (len.div_ceil(64) as u32).wrapping_shl(20);
+        let corr = _mm512_slli_epi32(sumb0, 7);
+        DotAndNorm {
+            dot: (_mm512_reduce_add_epi32(_mm512_sub_epi32(dot0, corr)) as u32).wrapping_add(bias)
+                as i32,
+            norm_b_sq: (_mm512_reduce_add_epi32(_mm512_sub_epi32(nb0, corr)) as u32)
+                .wrapping_add(bias),
+        }
+    }
+
+    /// 4-row AVX-512 VNNI dot kernel using precomputed `q_corr = 128 * Σ(q_i)`.
+    ///
+    /// Computing `vpdpbusd(y ^ 0x80, q)` puts the constant bias on `q`, eliminating
+    /// per-row `vpsadbw` instructions completely while sharing `q` loads across 4 rows.
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vnni")]
+    #[inline]
+    fn dot_i8_chunk_4rows_avx512_vnni(q: &[i8], q_corr: u32, rows: [&[i8]; 4]) -> [i32; 4] {
+        let len = q.len();
+        if len == 0 {
+            return [0; 4];
+        }
+        let qp = q.as_ptr();
+        let p0 = rows[0].as_ptr();
+        let p1 = rows[1].as_ptr();
+        let p2 = rows[2].as_ptr();
+        let p3 = rows[3].as_ptr();
+        let sign_flip = _mm512_set1_epi8(0x80u8 as i8);
+
+        let mut d0 = _mm512_setzero_si512();
+        let mut d1 = _mm512_setzero_si512();
+        let mut d2 = _mm512_setzero_si512();
+        let mut d3 = _mm512_setzero_si512();
+        let mut i = 0usize;
+
+        while i + 64 <= len {
+            // SAFETY: Caller guarantees `q` and all 4 rows have length `len`.
+            unsafe {
+                let qv = _mm512_loadu_si512(qp.add(i) as *const __m512i);
+                let y0 = _mm512_loadu_si512(p0.add(i) as *const __m512i);
+                let y1 = _mm512_loadu_si512(p1.add(i) as *const __m512i);
+                let y2 = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+                let y3 = _mm512_loadu_si512(p3.add(i) as *const __m512i);
+                d0 = _mm512_dpbusd_epi32(d0, _mm512_xor_si512(y0, sign_flip), qv);
+                d1 = _mm512_dpbusd_epi32(d1, _mm512_xor_si512(y1, sign_flip), qv);
+                d2 = _mm512_dpbusd_epi32(d2, _mm512_xor_si512(y2, sign_flip), qv);
+                d3 = _mm512_dpbusd_epi32(d3, _mm512_xor_si512(y3, sign_flip), qv);
+            }
+            i += 64;
+        }
+        if i < len {
+            let mask = (1u64 << (len - i)) - 1;
+            // SAFETY: `mask` enables only the `len - i` in-bounds lanes.
+            unsafe {
+                let qv = _mm512_maskz_loadu_epi8(mask, qp.add(i));
+                let y0 = _mm512_maskz_loadu_epi8(mask, p0.add(i));
+                let y1 = _mm512_maskz_loadu_epi8(mask, p1.add(i));
+                let y2 = _mm512_maskz_loadu_epi8(mask, p2.add(i));
+                let y3 = _mm512_maskz_loadu_epi8(mask, p3.add(i));
+                d0 = _mm512_dpbusd_epi32(d0, _mm512_xor_si512(y0, sign_flip), qv);
+                d1 = _mm512_dpbusd_epi32(d1, _mm512_xor_si512(y1, sign_flip), qv);
+                d2 = _mm512_dpbusd_epi32(d2, _mm512_xor_si512(y2, sign_flip), qv);
+                d3 = _mm512_dpbusd_epi32(d3, _mm512_xor_si512(y3, sign_flip), qv);
+            }
+        }
+
+        [
+            (_mm512_reduce_add_epi32(d0) as u32).wrapping_sub(q_corr) as i32,
+            (_mm512_reduce_add_epi32(d1) as u32).wrapping_sub(q_corr) as i32,
+            (_mm512_reduce_add_epi32(d2) as u32).wrapping_sub(q_corr) as i32,
+            (_mm512_reduce_add_epi32(d3) as u32).wrapping_sub(q_corr) as i32,
+        ]
+    }
+
+    /// 4-row AVX-512 VNNI fused `(Σ(q·y), Σ(y²))` kernel sharing `q` and `q ^ 0x80` across 4 rows.
+    #[target_feature(enable = "avx512f", enable = "avx512bw", enable = "avx512vnni")]
+    #[inline]
+    fn dot_and_norm_i8_chunk_4rows_avx512_vnni(q: &[i8], rows: [&[i8]; 4]) -> [DotAndNorm; 4] {
+        let len = q.len();
+        if len == 0 {
+            return [DotAndNorm {
+                dot: 0,
+                norm_b_sq: 0,
+            }; 4];
+        }
+        let qp = q.as_ptr();
+        let p0 = rows[0].as_ptr();
+        let p1 = rows[1].as_ptr();
+        let p2 = rows[2].as_ptr();
+        let p3 = rows[3].as_ptr();
+        let sign_flip = _mm512_set1_epi8(0x80u8 as i8);
+        let zeros = _mm512_setzero_si512();
+
+        let mut d0 = _mm512_setzero_si512();
+        let mut d1 = _mm512_setzero_si512();
+        let mut d2 = _mm512_setzero_si512();
+        let mut d3 = _mm512_setzero_si512();
+        let mut n0 = _mm512_setzero_si512();
+        let mut n1 = _mm512_setzero_si512();
+        let mut n2 = _mm512_setzero_si512();
+        let mut n3 = _mm512_setzero_si512();
+        let mut s0 = _mm512_setzero_si512();
+        let mut s1 = _mm512_setzero_si512();
+        let mut s2 = _mm512_setzero_si512();
+        let mut s3 = _mm512_setzero_si512();
+        let mut i = 0usize;
+
+        while i + 64 <= len {
+            // SAFETY: Caller guarantees `q` and all 4 rows have length `len`.
+            unsafe {
+                let q_u =
+                    _mm512_xor_si512(_mm512_loadu_si512(qp.add(i) as *const __m512i), sign_flip);
+
+                let y0 = _mm512_loadu_si512(p0.add(i) as *const __m512i);
+                let y0_u = _mm512_xor_si512(y0, sign_flip);
+                d0 = _mm512_dpbusd_epi32(d0, q_u, y0);
+                n0 = _mm512_dpbusd_epi32(n0, y0_u, y0);
+                s0 = _mm512_add_epi32(s0, _mm512_sad_epu8(y0_u, zeros));
+
+                let y1 = _mm512_loadu_si512(p1.add(i) as *const __m512i);
+                let y1_u = _mm512_xor_si512(y1, sign_flip);
+                d1 = _mm512_dpbusd_epi32(d1, q_u, y1);
+                n1 = _mm512_dpbusd_epi32(n1, y1_u, y1);
+                s1 = _mm512_add_epi32(s1, _mm512_sad_epu8(y1_u, zeros));
+
+                let y2 = _mm512_loadu_si512(p2.add(i) as *const __m512i);
+                let y2_u = _mm512_xor_si512(y2, sign_flip);
+                d2 = _mm512_dpbusd_epi32(d2, q_u, y2);
+                n2 = _mm512_dpbusd_epi32(n2, y2_u, y2);
+                s2 = _mm512_add_epi32(s2, _mm512_sad_epu8(y2_u, zeros));
+
+                let y3 = _mm512_loadu_si512(p3.add(i) as *const __m512i);
+                let y3_u = _mm512_xor_si512(y3, sign_flip);
+                d3 = _mm512_dpbusd_epi32(d3, q_u, y3);
+                n3 = _mm512_dpbusd_epi32(n3, y3_u, y3);
+                s3 = _mm512_add_epi32(s3, _mm512_sad_epu8(y3_u, zeros));
+            }
+            i += 64;
+        }
+        if i < len {
+            let mask = (1u64 << (len - i)) - 1;
+            // SAFETY: `mask` enables only the `len - i` in-bounds lanes.
+            unsafe {
+                let q_u = _mm512_xor_si512(_mm512_maskz_loadu_epi8(mask, qp.add(i)), sign_flip);
+
+                let y0 = _mm512_maskz_loadu_epi8(mask, p0.add(i));
+                let y0_u = _mm512_xor_si512(y0, sign_flip);
+                d0 = _mm512_dpbusd_epi32(d0, q_u, y0);
+                n0 = _mm512_dpbusd_epi32(n0, y0_u, y0);
+                s0 = _mm512_add_epi32(s0, _mm512_sad_epu8(y0_u, zeros));
+
+                let y1 = _mm512_maskz_loadu_epi8(mask, p1.add(i));
+                let y1_u = _mm512_xor_si512(y1, sign_flip);
+                d1 = _mm512_dpbusd_epi32(d1, q_u, y1);
+                n1 = _mm512_dpbusd_epi32(n1, y1_u, y1);
+                s1 = _mm512_add_epi32(s1, _mm512_sad_epu8(y1_u, zeros));
+
+                let y2 = _mm512_maskz_loadu_epi8(mask, p2.add(i));
+                let y2_u = _mm512_xor_si512(y2, sign_flip);
+                d2 = _mm512_dpbusd_epi32(d2, q_u, y2);
+                n2 = _mm512_dpbusd_epi32(n2, y2_u, y2);
+                s2 = _mm512_add_epi32(s2, _mm512_sad_epu8(y2_u, zeros));
+
+                let y3 = _mm512_maskz_loadu_epi8(mask, p3.add(i));
+                let y3_u = _mm512_xor_si512(y3, sign_flip);
+                d3 = _mm512_dpbusd_epi32(d3, q_u, y3);
+                n3 = _mm512_dpbusd_epi32(n3, y3_u, y3);
+                s3 = _mm512_add_epi32(s3, _mm512_sad_epu8(y3_u, zeros));
+            }
+        }
+
+        let bias = (len.div_ceil(64) as u32).wrapping_shl(20);
+        let c0 = _mm512_slli_epi32(s0, 7);
+        let c1 = _mm512_slli_epi32(s1, 7);
+        let c2 = _mm512_slli_epi32(s2, 7);
+        let c3 = _mm512_slli_epi32(s3, 7);
+        [
+            DotAndNorm {
+                dot: (_mm512_reduce_add_epi32(_mm512_sub_epi32(d0, c0)) as u32).wrapping_add(bias)
+                    as i32,
+                norm_b_sq: (_mm512_reduce_add_epi32(_mm512_sub_epi32(n0, c0)) as u32)
+                    .wrapping_add(bias),
+            },
+            DotAndNorm {
+                dot: (_mm512_reduce_add_epi32(_mm512_sub_epi32(d1, c1)) as u32).wrapping_add(bias)
+                    as i32,
+                norm_b_sq: (_mm512_reduce_add_epi32(_mm512_sub_epi32(n1, c1)) as u32)
+                    .wrapping_add(bias),
+            },
+            DotAndNorm {
+                dot: (_mm512_reduce_add_epi32(_mm512_sub_epi32(d2, c2)) as u32).wrapping_add(bias)
+                    as i32,
+                norm_b_sq: (_mm512_reduce_add_epi32(_mm512_sub_epi32(n2, c2)) as u32)
+                    .wrapping_add(bias),
+            },
+            DotAndNorm {
+                dot: (_mm512_reduce_add_epi32(_mm512_sub_epi32(d3, c3)) as u32).wrapping_add(bias)
+                    as i32,
+                norm_b_sq: (_mm512_reduce_add_epi32(_mm512_sub_epi32(n3, c3)) as u32)
+                    .wrapping_add(bias),
+            },
+        ]
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512bw", "avx512vnni")]
+        #[candidate(pub(super) DOT_I8_BATCH_AVX512_VNNI: BatchKernel<i8>)]
+        pub(super) fn dot_i8_batch_avx512_vnni(
+            query: &[i8],
+            batch: &[i8],
+            dim: usize,
+            out: &mut [f32],
+        ) {
+            if out.is_empty() {
+                return;
+            }
+            if dim <= I8_I32_ACCUMULATOR_MAX_LEN {
+                let q_corr = sum_i8_x128_avx512(query);
+                let mut row_idx = 0usize;
+                let n_rows = out.len();
+                while row_idx + 4 <= n_rows {
+                    let base = row_idx * dim;
+                    let dots = dot_i8_chunk_4rows_avx512_vnni(
+                        query,
+                        q_corr,
+                        [
+                            &batch[base..base + dim],
+                            &batch[base + dim..base + 2 * dim],
+                            &batch[base + 2 * dim..base + 3 * dim],
+                            &batch[base + 3 * dim..base + 4 * dim],
+                        ],
+                    );
+                    out[row_idx] = dot_from_sum(dots[0] as i64);
+                    out[row_idx + 1] = dot_from_sum(dots[1] as i64);
+                    out[row_idx + 2] = dot_from_sum(dots[2] as i64);
+                    out[row_idx + 3] = dot_from_sum(dots[3] as i64);
+                    row_idx += 4;
+                }
+                for (score, row) in out[row_idx..]
+                    .iter_mut()
+                    .zip(batch[row_idx * dim..].chunks_exact(dim))
+                {
+                    *score = dot_from_sum(dot_i8_chunk_avx512_vnni(query, row) as i64);
+                }
+            } else {
+                dot_batch_body!(query, batch, dim, out, dot_i8_chunk_avx512_vnni);
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512bw", "avx512vnni")]
+        #[candidate(pub(super) L2_I8_BATCH_AVX512_VNNI: BatchKernel<i8>)]
+        pub(super) fn l2_i8_batch_avx512_vnni(
+            query: &[i8],
+            batch: &[i8],
+            dim: usize,
+            out: &mut [f32],
+        ) {
+            if out.is_empty() {
+                return;
+            }
+            if dim <= I8_I32_ACCUMULATOR_MAX_LEN {
+                let q_norm_sq = dot_i8_chunk_avx512_vnni(query, query) as u32 as i64;
+                let mut row_idx = 0usize;
+                let n_rows = out.len();
+                while row_idx + 4 <= n_rows {
+                    let base = row_idx * dim;
+                    let accs = dot_and_norm_i8_chunk_4rows_avx512_vnni(
+                        query,
+                        [
+                            &batch[base..base + dim],
+                            &batch[base + dim..base + 2 * dim],
+                            &batch[base + 2 * dim..base + 3 * dim],
+                            &batch[base + 3 * dim..base + 4 * dim],
+                        ],
+                    );
+                    out[row_idx] =
+                        l2_from_terms(q_norm_sq, accs[0].dot as i64, accs[0].norm_b_sq as i64);
+                    out[row_idx + 1] =
+                        l2_from_terms(q_norm_sq, accs[1].dot as i64, accs[1].norm_b_sq as i64);
+                    out[row_idx + 2] =
+                        l2_from_terms(q_norm_sq, accs[2].dot as i64, accs[2].norm_b_sq as i64);
+                    out[row_idx + 3] =
+                        l2_from_terms(q_norm_sq, accs[3].dot as i64, accs[3].norm_b_sq as i64);
+                    row_idx += 4;
+                }
+                for (score, row) in out[row_idx..]
+                    .iter_mut()
+                    .zip(batch[row_idx * dim..].chunks_exact(dim))
+                {
+                    let acc = dot_and_norm_i8_chunk_avx512_vnni(query, row);
+                    *score = l2_from_terms(q_norm_sq, acc.dot as i64, acc.norm_b_sq as i64);
+                }
+            } else {
+                l2_batch_body!(
+                    query,
+                    batch,
+                    dim,
+                    out,
+                    dot_i8_chunk_avx512_vnni,
+                    dot_and_norm_i8_chunk_avx512_vnni
+                );
+            }
+        }
+    }
+
+    lance_core::target_kernel! {
+        #[target_features("avx512f", "avx512bw", "avx512vnni")]
+        #[candidate(pub(super) COSINE_I8_BATCH_AVX512_VNNI: BatchKernel<i8>)]
+        pub(super) fn cosine_i8_batch_avx512_vnni(
+            query: &[i8],
+            batch: &[i8],
+            dim: usize,
+            out: &mut [f32],
+        ) {
+            if out.is_empty() {
+                return;
+            }
+            if dim <= I8_I32_ACCUMULATOR_MAX_LEN {
+                let q_norm_sq = dot_i8_chunk_avx512_vnni(query, query) as u32 as i64;
+                if q_norm_sq == 0 {
+                    out.fill(f32::NAN);
+                    return;
+                }
+                let q_norm_sq = q_norm_sq as f64;
+                let mut row_idx = 0usize;
+                let n_rows = out.len();
+                while row_idx + 4 <= n_rows {
+                    let base = row_idx * dim;
+                    let accs = dot_and_norm_i8_chunk_4rows_avx512_vnni(
+                        query,
+                        [
+                            &batch[base..base + dim],
+                            &batch[base + dim..base + 2 * dim],
+                            &batch[base + 2 * dim..base + 3 * dim],
+                            &batch[base + 3 * dim..base + 4 * dim],
+                        ],
+                    );
+                    // SAFETY: `row_idx + 4 <= out.len()` and `avx512f` implies `avx2`.
+                    unsafe {
+                        store_cosine_4_avx2(
+                            q_norm_sq,
+                            [
+                                accs[0].dot as i64,
+                                accs[1].dot as i64,
+                                accs[2].dot as i64,
+                                accs[3].dot as i64,
+                            ],
+                            [
+                                accs[0].norm_b_sq as i64,
+                                accs[1].norm_b_sq as i64,
+                                accs[2].norm_b_sq as i64,
+                                accs[3].norm_b_sq as i64,
+                            ],
+                            &mut out[row_idx..row_idx + 4],
+                        );
+                    }
+                    row_idx += 4;
+                }
+                for (score, row) in out[row_idx..]
+                    .iter_mut()
+                    .zip(batch[row_idx * dim..].chunks_exact(dim))
+                {
+                    let acc = dot_and_norm_i8_chunk_avx512_vnni(query, row);
+                    *score = cosine_from_terms(q_norm_sq, acc.dot as i64, acc.norm_b_sq as i64);
+                }
+            } else {
+                cosine_batch_body!(
+                    query,
+                    batch,
+                    dim,
+                    out,
+                    dot_i8_chunk_avx512_vnni,
+                    dot_and_norm_i8_chunk_avx512_vnni
+                );
+            }
+        }
     }
 }
 
@@ -777,6 +1763,140 @@ mod tests {
                     arm::dot_and_norm_i8_chunk_dotprod(&a, &b),
                     dot_and_norm_i8_chunk_scalar(&a[..n], &b[..n])
                 );
+            }
+        }
+    }
+
+    /// Guards against tests silently skipping the x86 SIMD kernels and checks every
+    /// length 0..=1100 (including unaligned slices, extremes, and unequal lengths).
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn x86_simd_selection_and_chunk_parity() {
+        let has_avx512_vnni = std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vnni");
+        let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
+
+        if has_avx512_vnni {
+            assert_eq!(
+                DOT_I8_BATCH.selected().name(),
+                x86::DOT_I8_BATCH_AVX512_VNNI.name()
+            );
+            assert_eq!(
+                L2_I8_BATCH.selected().name(),
+                x86::L2_I8_BATCH_AVX512_VNNI.name()
+            );
+            assert_eq!(
+                COSINE_I8_BATCH.selected().name(),
+                x86::COSINE_I8_BATCH_AVX512_VNNI.name()
+            );
+        } else if has_avx2 {
+            assert_eq!(
+                DOT_I8_BATCH.selected().name(),
+                x86::DOT_I8_BATCH_AVX2.name()
+            );
+            assert_eq!(L2_I8_BATCH.selected().name(), x86::L2_I8_BATCH_AVX2.name());
+            assert_eq!(
+                COSINE_I8_BATCH.selected().name(),
+                x86::COSINE_I8_BATCH_AVX2.name()
+            );
+        }
+
+        let min_buf = vec![i8::MIN; 1104];
+        let max_buf = vec![i8::MAX; 1104];
+        for len in 0..=1100 {
+            let a_raw = random_i8(len + 3, 2 * len as u32);
+            let b_raw = random_i8(len + 5, 2 * len as u32 + 1);
+            let a = &a_raw[1..1 + len];
+            let b = &b_raw[3..3 + len];
+            if has_avx2 {
+                // SAFETY: `avx2` was checked above.
+                unsafe {
+                    assert_eq!(
+                        x86::dot_i8_chunk_avx2(a, b),
+                        dot_i8_chunk_scalar(a, b),
+                        "avx2 dot random len={len}"
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx2(a, b),
+                        dot_and_norm_i8_chunk_scalar(a, b),
+                        "avx2 dot_and_norm random len={len}"
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx2(&min_buf[1..1 + len], &min_buf[3..3 + len]),
+                        dot_and_norm_i8_chunk_scalar(&min_buf[1..1 + len], &min_buf[3..3 + len]),
+                        "avx2 dot_and_norm min-min len={len}"
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx2(&min_buf[1..1 + len], &max_buf[3..3 + len]),
+                        dot_and_norm_i8_chunk_scalar(&min_buf[1..1 + len], &max_buf[3..3 + len]),
+                        "avx2 dot_and_norm min-max len={len}"
+                    );
+                }
+            }
+            if has_avx512_vnni {
+                // SAFETY: `avx512f`, `avx512bw`, and `avx512vnni` were checked above.
+                unsafe {
+                    assert_eq!(
+                        x86::dot_i8_chunk_avx512_vnni(a, b),
+                        dot_i8_chunk_scalar(a, b),
+                        "avx512vnni dot random len={len}"
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx512_vnni(a, b),
+                        dot_and_norm_i8_chunk_scalar(a, b),
+                        "avx512vnni dot_and_norm random len={len}"
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx512_vnni(
+                            &min_buf[1..1 + len],
+                            &min_buf[3..3 + len]
+                        ),
+                        dot_and_norm_i8_chunk_scalar(&min_buf[1..1 + len], &min_buf[3..3 + len]),
+                        "avx512vnni dot_and_norm min-min len={len}"
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx512_vnni(
+                            &min_buf[1..1 + len],
+                            &max_buf[3..3 + len]
+                        ),
+                        dot_and_norm_i8_chunk_scalar(&min_buf[1..1 + len], &max_buf[3..3 + len]),
+                        "avx512vnni dot_and_norm min-max len={len}"
+                    );
+                }
+            }
+        }
+
+        // Unequal lengths crossing 128/64/32/16-byte SIMD strides use the common prefix.
+        for (a_len, b_len) in [(193usize, 65usize), (65, 193)] {
+            let a = random_i8(a_len, 7);
+            let b = random_i8(b_len, 11);
+            let n = a_len.min(b_len);
+            if has_avx2 {
+                // SAFETY: `avx2` was checked above.
+                unsafe {
+                    assert_eq!(
+                        x86::dot_i8_chunk_avx2(&a, &b),
+                        dot_i8_chunk_scalar(&a[..n], &b[..n])
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx2(&a, &b),
+                        dot_and_norm_i8_chunk_scalar(&a[..n], &b[..n])
+                    );
+                }
+            }
+            if has_avx512_vnni {
+                // SAFETY: `avx512f`, `avx512bw`, and `avx512vnni` were checked above.
+                unsafe {
+                    assert_eq!(
+                        x86::dot_i8_chunk_avx512_vnni(&a, &b),
+                        dot_i8_chunk_scalar(&a[..n], &b[..n])
+                    );
+                    assert_eq!(
+                        x86::dot_and_norm_i8_chunk_avx512_vnni(&a, &b),
+                        dot_and_norm_i8_chunk_scalar(&a[..n], &b[..n])
+                    );
+                }
             }
         }
     }
