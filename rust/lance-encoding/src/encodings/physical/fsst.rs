@@ -15,8 +15,13 @@
 //!
 //! FSST encoding is transparent.
 
+use std::sync::Arc;
+
 use arrow_array::OffsetSizeTrait;
-use fsst::fsst::FsstDecompressor;
+use fsst::fsst::{FSST_SYMBOL_TABLE_SIZE, FsstCompressor, FsstDecompressor};
+use futures::FutureExt;
+use futures::future::try_join_all;
+use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
 
 use crate::{
@@ -31,7 +36,7 @@ use crate::{
             fullzip::{PerValueCompressor, PerValueDataBlock},
             miniblock::{MiniBlockCompressed, MiniBlockCompressionContext, MiniBlockCompressor},
         },
-        physical::block::BufferCompressor,
+        physical::block::{BufferCompressor, LargePagesInFlight, chunk_bounds},
     },
     format::{
         EncodingUtils,
@@ -364,6 +369,159 @@ impl PerValueCompressor for FsstPerValueEncoder {
             EncodingUtils::fsst(binary_array_encoding, compressed.symbol_table),
         ))
     }
+
+    /// Trains one symbol table for the page, then compresses its value ranges on
+    /// several CPU tasks with that table.
+    ///
+    /// Every value is compressed independently with the same table, so the
+    /// concatenated ranges are byte-identical to [`Self::compress`] while the
+    /// page keeps one symbol table and one page.
+    fn compress_with_validity_async(
+        self: Arc<Self>,
+        data: DataBlock,
+        _validity: Option<arrow_buffer::BooleanBuffer>,
+    ) -> futures::future::BoxFuture<'static, Result<(PerValueDataBlock, CompressiveEncoding)>> {
+        async move {
+            let values = match data {
+                DataBlock::VariableWidth(values) => values,
+                other => {
+                    let fallback = self.clone();
+                    return spawn_cpu(move || fallback.compress(other)).await;
+                }
+            };
+            let total = values.data.len();
+            // Share the large-page gate with general per-value compression: a
+            // page fans out only while at most half the pool is claimed by
+            // other large pages, so concurrent wide columns do not each stage
+            // a full set of chunks.
+            let gate = LargePagesInFlight::enter(total);
+            let chunks = gate.parallelism(total);
+            if chunks <= 1 {
+                let fallback = self.clone();
+                return spawn_cpu(move || fallback.compress(DataBlock::VariableWidth(values)))
+                    .await;
+            }
+
+            let bits_per_offset = values.bits_per_offset;
+            let offsets = values.offsets.clone();
+            let data_bytes = values.data.clone();
+            let (compressor, symbol_table, bounds) = {
+                let data = data_bytes.clone();
+                let offsets = offsets.clone();
+                spawn_cpu(move || train_fsst_page(bits_per_offset, &data, &offsets, chunks)).await?
+            };
+
+            let (compressed, out_offsets) = match bits_per_offset {
+                32 => compress_fsst_chunks::<i32>(compressor, data_bytes, offsets, bounds).await?,
+                64 => compress_fsst_chunks::<i64>(compressor, data_bytes, offsets, bounds).await?,
+                bits => {
+                    return Err(Error::invalid_input(format!(
+                        "FSST per-value encoding does not support {bits}-bit offsets"
+                    )));
+                }
+            };
+
+            let compressed = VariableWidthBlock {
+                data: LanceBuffer::from(compressed),
+                bits_per_offset,
+                offsets: out_offsets,
+                num_values: values.num_values,
+                block_info: BlockInfo::new(),
+            };
+            let (binary_compressed, binary_array_encoding) =
+                spawn_cpu(move || self.inner.compress(DataBlock::VariableWidth(compressed)))
+                    .await?;
+
+            Ok((
+                binary_compressed,
+                EncodingUtils::fsst(binary_array_encoding, symbol_table),
+            ))
+        }
+        .boxed()
+    }
+}
+
+/// Trains the page's symbol table and returns it with the value-range
+/// boundaries to compress in parallel.
+fn train_fsst_page(
+    bits_per_offset: u8,
+    data: &LanceBuffer,
+    offsets: &LanceBuffer,
+    chunks: usize,
+) -> Result<(Arc<FsstCompressor>, Vec<u8>, Vec<usize>)> {
+    let mut symbol_table = vec![0_u8; FSST_SYMBOL_TABLE_SIZE];
+    let compressor = match bits_per_offset {
+        32 => {
+            let offsets = offsets.borrow_to_typed_slice::<i32>();
+            FsstCompressor::train(data.as_ref(), offsets.as_ref()).map_err(map_fsst_error)?
+        }
+        64 => {
+            let offsets = offsets.borrow_to_typed_slice::<i64>();
+            FsstCompressor::train(data.as_ref(), offsets.as_ref()).map_err(map_fsst_error)?
+        }
+        bits => {
+            return Err(Error::invalid_input(format!(
+                "FSST per-value encoding does not support {bits}-bit offsets"
+            )));
+        }
+    };
+    compressor.export_symbol_table(&mut symbol_table);
+
+    let bounds = match bits_per_offset {
+        32 => chunk_bounds(offsets.borrow_to_typed_slice::<i32>().as_ref(), chunks),
+        _ => chunk_bounds(offsets.borrow_to_typed_slice::<i64>().as_ref(), chunks),
+    };
+    Ok((Arc::new(compressor), symbol_table, bounds))
+}
+
+async fn compress_fsst_chunks<T: OffsetSizeTrait + Send + Sync + 'static>(
+    compressor: Arc<FsstCompressor>,
+    data: LanceBuffer,
+    offsets: LanceBuffer,
+    bounds: Vec<usize>,
+) -> Result<(Vec<u8>, LanceBuffer)> {
+    let ranges = bounds.windows(2).map(|w| (w[0], w[1]));
+    let tasks = ranges.map(|(start, end)| {
+        let compressor = compressor.clone();
+        let data = data.clone();
+        let offsets = offsets.clone();
+        spawn_cpu(move || -> Result<(Vec<u8>, Vec<T>)> {
+            let offsets = offsets.borrow_to_typed_slice::<T>();
+            let range = &offsets.as_ref()[start..=end];
+            let input_bytes = range
+                .last()
+                .map(|last| last.as_usize())
+                .unwrap_or_default()
+                .saturating_sub(
+                    range
+                        .first()
+                        .map(|first| first.as_usize())
+                        .unwrap_or_default(),
+                );
+            let mut out = Vec::with_capacity(input_bytes);
+            let mut out_offsets = Vec::with_capacity(range.len());
+            compressor
+                .compress_into(data.as_ref(), range, &mut out, &mut out_offsets)
+                .map_err(map_fsst_error)?;
+            Ok((out, out_offsets))
+        })
+    });
+    let parts = try_join_all(tasks).await?;
+
+    let mut merged = Vec::new();
+    let mut merged_offsets = Vec::with_capacity(bounds.last().copied().unwrap_or_default() + 1);
+    for (index, part) in parts.into_iter().enumerate() {
+        let (chunk, chunk_offsets) = part;
+        let base = T::from_usize(merged.len()).ok_or_else(|| {
+            Error::internal("FSST compressed page exceeds the offset type".to_string())
+        })?;
+        // Every range starts its offsets at zero; the first one keeps that
+        // zero, later ones continue from the merged length.
+        let skip = usize::from(index > 0);
+        merged_offsets.extend(chunk_offsets[skip..].iter().map(|offset| *offset + base));
+        merged.extend_from_slice(&chunk);
+    }
+    Ok((merged, LanceBuffer::reinterpret_vec(merged_offsets)))
 }
 
 /// String bytes sampled to compare FSST with per-value general compression.
@@ -802,13 +960,20 @@ impl MiniBlockDecompressor for FsstMiniBlockDecompressor {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::num::NonZeroUsize;
+    use std::sync::Arc;
 
-    use arrow_array::StringArray;
+    use arrow_array::{LargeStringArray, StringArray};
     use fsst::fsst::{FSST_SYMBOL_TABLE_SIZE, compress, decompress};
     use lance_core::Error;
+    use lance_core::utils::tokio::with_compute_concurrency;
     use lance_datagen::{ByteCount, RowCount};
 
-    use super::{FsstBlockEncoder, FsstMiniBlockDecompressor, map_fsst_error};
+    use super::{
+        FsstBlockEncoder, FsstMiniBlockDecompressor, FsstPerValueEncoder, VariableEncoder,
+        map_fsst_error,
+    };
+    use crate::encodings::logical::primitive::fullzip::PerValueCompressor;
     use crate::{
         buffer::LanceBuffer,
         compression::{
@@ -1373,5 +1538,117 @@ mod tests {
             .decompress_range(vec![LanceBuffer::from(vec![0_u8; 16])], 4, 0..2)
             .unwrap_err();
         assert!(matches!(err, Error::CorruptFile { .. }), "{err}");
+    }
+
+    /// Distinct, incompressible ASCII values so dictionary/constant detection
+    /// cannot shorten the encode and FSST has to do real work.
+    fn varied_values(count: usize, width: usize) -> Vec<String> {
+        (0..count)
+            .map(|row| {
+                let mut state = (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+                let mut value = String::with_capacity(width);
+                for _ in 0..width {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    value.push((b'a' + (state % 26) as u8) as char);
+                }
+                value
+            })
+            .collect()
+    }
+
+    fn assert_same_per_value(
+        actual: &super::PerValueDataBlock,
+        expected: &super::PerValueDataBlock,
+    ) {
+        let (
+            super::PerValueDataBlock::Variable(actual),
+            super::PerValueDataBlock::Variable(expected),
+        ) = (actual, expected)
+        else {
+            panic!("expected variable per-value blocks, got {actual:?} / {expected:?}");
+        };
+        assert_eq!(actual.bits_per_offset, expected.bits_per_offset);
+        assert_eq!(actual.num_values, expected.num_values);
+        assert_eq!(actual.data.as_ref(), expected.data.as_ref());
+        assert_eq!(actual.offsets.as_ref(), expected.offsets.as_ref());
+    }
+
+    /// The chunked async path must produce exactly the bytes of the single-task
+    /// path, including the symbol table, for both offset widths.
+    #[rstest::rstest]
+    #[case::utf8(false)]
+    #[case::large_utf8(true)]
+    #[tokio::test]
+    async fn test_chunked_fsst_matches_sync(#[case] large_utf8: bool) {
+        let values = varied_values(4_096, 512);
+        let block = if large_utf8 {
+            DataBlock::from_array(LargeStringArray::from_iter_values(values))
+        } else {
+            DataBlock::from_array(StringArray::from_iter_values(values))
+        };
+        let compressor = Arc::new(FsstPerValueEncoder::new(Box::new(
+            VariableEncoder::default(),
+        )));
+
+        let (sync_block, sync_encoding) = compressor.compress(block.clone()).unwrap();
+        let (async_block, async_encoding) = with_compute_concurrency(
+            NonZeroUsize::new(4).unwrap(),
+            compressor.clone().compress_with_validity_async(block, None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sync_encoding, async_encoding);
+        assert_same_per_value(&async_block, &sync_block);
+    }
+
+    /// Empty and repeated values still split into ranges and must round-trip
+    /// byte-for-byte, offsets included.
+    #[tokio::test]
+    async fn test_chunked_fsst_matches_sync_with_empty_and_repeated_values() {
+        let mut values: Vec<String> = (0..2_400)
+            .map(|row| format!("{:0>width$}", row % 97, width = 512))
+            .collect();
+        values[0].clear();
+        values[1_000].clear();
+        let block = DataBlock::from_array(StringArray::from_iter_values(values));
+        let compressor = Arc::new(FsstPerValueEncoder::new(Box::new(
+            VariableEncoder::default(),
+        )));
+
+        let (sync_block, sync_encoding) = compressor.compress(block.clone()).unwrap();
+        let (async_block, async_encoding) = with_compute_concurrency(
+            NonZeroUsize::new(4).unwrap(),
+            compressor.clone().compress_with_validity_async(block, None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sync_encoding, async_encoding);
+        assert_same_per_value(&async_block, &sync_block);
+    }
+
+    /// A page below the parallel floor keeps the single-task path and still
+    /// matches the synchronous encode.
+    #[tokio::test]
+    async fn test_small_fsst_page_matches_sync() {
+        let values = varied_values(128, 256);
+        let block = DataBlock::from_array(StringArray::from_iter_values(values));
+        let compressor = Arc::new(FsstPerValueEncoder::new(Box::new(
+            VariableEncoder::default(),
+        )));
+
+        let (sync_block, sync_encoding) = compressor.compress(block.clone()).unwrap();
+        let (async_block, async_encoding) = with_compute_concurrency(
+            NonZeroUsize::new(4).unwrap(),
+            compressor.clone().compress_with_validity_async(block, None),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(sync_encoding, async_encoding);
+        assert_same_per_value(&async_block, &sync_block);
     }
 }

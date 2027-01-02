@@ -888,9 +888,13 @@ fn compress_bulk<T: OffsetSizeTrait>(
     }
 
     // Worst-case expansion is 2 bytes per input byte (every byte escaped), plus 1 byte of
-    // speculative lookahead on the final symbol write.
-    let needed_out = strs
-        .len()
+    // speculative lookahead on the final symbol write. Size it from the byte range the
+    // offsets actually cover: a caller compressing one range of a page must not reserve
+    // twice the whole page, or the per-page chunk fan-out multiplies the reservation.
+    let first = offset_to_usize(offsets[0])?;
+    let last = offset_to_usize(offsets[offsets.len() - 1])?;
+    let range_bytes = last.saturating_sub(first);
+    let needed_out = range_bytes
         .checked_mul(2)
         .and_then(|n| n.checked_add(2))
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "FSST input size overflow"))?;
@@ -1511,6 +1515,84 @@ pub fn compress_into<T: OffsetSizeTrait>(
     Ok((out_buf, out_offsets_buf))
 }
 
+/// A trained FSST symbol table that can compress several value ranges with
+/// the same table.
+///
+/// [`compress_into`] trains a table and compresses the whole input in one call.
+/// A caller that wants to compress one page on several threads can instead
+/// train once with [`FsstCompressor::train`], share the compressor, and call
+/// [`FsstCompressor::compress_into`] on each value range. The concatenated
+/// per-range output is identical to the single call, because every value is
+/// compressed independently with the same table.
+#[derive(Clone)]
+pub struct FsstCompressor {
+    st: Option<Box<SymbolTable>>,
+}
+
+impl FsstCompressor {
+    /// Trains a symbol table the way [`compress_into`] does: on the whole input
+    /// when it fits the sample target, otherwise on a bounded sample.
+    ///
+    /// Inputs that [`compress_into`] leaves uncompressed (fewer than two
+    /// values, or under [`FSST_LEAST_INPUT_SIZE`] bytes) produce a compressor
+    /// whose [`Self::compress_into`] copies the input through.
+    pub fn train<T: OffsetSizeTrait>(in_buf: &[u8], in_offsets: &[T]) -> io::Result<Self> {
+        if in_offsets.len() <= 1 || in_buf.len() < FSST_LEAST_INPUT_SIZE {
+            return Ok(Self { st: None });
+        }
+        let mut rng = SmallRng::seed_from_u64(0x4653_5354_2026_0001 ^ (in_buf.len() as u64));
+        let st = if in_buf.len() <= FSST_SAMPLETARGET {
+            build_symbol_table(in_buf, in_offsets)?
+        } else {
+            let (sample, sample_offsets) = make_sample(in_buf, in_offsets, &mut rng);
+            build_symbol_table(&sample, &sample_offsets)?
+        };
+        Ok(Self { st: Some(st) })
+    }
+
+    /// Whether [`Self::compress_into`] compresses with a symbol table. When
+    /// false the input is copied through and the exported table is empty.
+    pub fn is_enabled(&self) -> bool {
+        self.st.is_some()
+    }
+
+    /// Writes the serialized symbol table into `symbol_table`.
+    ///
+    /// The buffer must be [`FSST_SYMBOL_TABLE_SIZE`] bytes, like the one
+    /// [`compress_into`] fills.
+    pub fn export_symbol_table(&self, symbol_table: &mut [u8]) {
+        export_symbol_table(self.st.as_deref(), self.st.is_some(), symbol_table);
+    }
+
+    /// Compresses one range of values with the trained table, appending to
+    /// `out` and `out_offsets`.
+    ///
+    /// `in_offsets` are relative to `in_buf` and start at zero, and
+    /// `out_offsets` begins with a zero too, so a caller concatenating ranges
+    /// adds the previous output length to every offset after the first.
+    pub fn compress_into<T: OffsetSizeTrait>(
+        &self,
+        in_buf: &[u8],
+        in_offsets: &[T],
+        out: &mut Vec<u8>,
+        out_offsets: &mut Vec<T>,
+    ) -> io::Result<()> {
+        validate_offsets(in_offsets, in_buf.len())?;
+        match self.st.as_deref() {
+            Some(st) => compress_bulk(st, in_buf, in_offsets, out, out_offsets),
+            None => {
+                if in_offsets.is_empty() {
+                    out_offsets.clear();
+                    return Ok(());
+                }
+                out.extend_from_slice(in_buf);
+                out_offsets.extend_from_slice(in_offsets);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// This is the public API for the FSST compression, when the in_buf is less than FSST_LEAST_INPUT_SIZE, we put the FSST_MAGIC header and then copy the input to the output
 /// we check to make sure the out_buf's size is at least the same as the in_buf's size, otherwise Err is returned, this is actually
 /// risky as in some randomly generated data, the output size can be larger than the input size.
@@ -1612,6 +1694,39 @@ pub fn decompress<T: OffsetSizeTrait>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compress_range_reserves_headroom_for_the_range_only() {
+        // 8 MiB of distinct 1 KiB values, but compress only the first 64 values.
+        let value_bytes = 1024;
+        let values = 8 * 1024;
+        let mut data = vec![0_u8; values * value_bytes];
+        for (row, chunk) in data.chunks_exact_mut(value_bytes).enumerate() {
+            let mut state = (row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+            for byte in chunk {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *byte = b'a' + (state % 26) as u8;
+            }
+        }
+        let offsets: Vec<i32> = (0..=values).map(|row| (row * value_bytes) as i32).collect();
+        let compressor = FsstCompressor::train(&data, &offsets).unwrap();
+        assert!(compressor.is_enabled());
+
+        let mut out = Vec::new();
+        let mut out_offsets = Vec::new();
+        compressor
+            .compress_into(&data, &offsets[..=64], &mut out, &mut out_offsets)
+            .unwrap();
+
+        // Before sizing headroom from the range, this reserved 2 * 8 MiB.
+        assert!(
+            out.capacity() < 1024 * 1024,
+            "reserved {} bytes for a 64 KiB range",
+            out.capacity()
+        );
+    }
+
     use crate::fsst::*;
     use arrow_array::StringArray;
 
