@@ -159,6 +159,7 @@ message Field {
    * * "decimal:128:{precision}:{scale}" / "decimal:256:{precision}:{scale}"
    * * "decimal:32:{precision}:{scale}" / "decimal:64:{precision}:{scale}", only in
    *   file version 2.3 or later, where 0 <= scale <= precision
+   * * "map:sorted", only in file version 2.3 or later, with strictly ascending unique keys
    * * "time32:s" / "time32:ms"
    * * "time64:us" / "time64:ns"
    * * "duration:{unit}" / "timestamp:{unit}:{timezone}", where unit is
