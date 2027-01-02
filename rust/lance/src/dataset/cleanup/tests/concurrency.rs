@@ -595,6 +595,77 @@ fn test_calculate_duration() {
     assert_eq!(calculate_duration(2_000_000_000), Duration::from_nanos(1));
 }
 
+#[tokio::test]
+async fn cascaded_cleanup_protects_child_during_delete() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let mut parent = f.load().await?;
+    let mut deleting_client = parent.clone();
+    let mut child = f.create_branch_and_load(&mut parent, "fork", 1u64).await?;
+    child
+        .update_config([
+            ("lance.auto_cleanup.interval", "1"),
+            ("lance.auto_cleanup.retain_versions", "1"),
+        ])
+        .await?;
+    child.append(some_batch(), None).await?;
+    parent.append(some_batch(), None).await?;
+
+    let child_base = child.table_state.base.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+    let resume_rx = Mutex::new(resume_rx);
+    let paused = Arc::new(AtomicBool::new(false));
+    let pause_once = paused.clone();
+    let pause_store = MockStorage::new();
+    pause_store.policy.lock().unwrap().set_before_policy(
+        "pause_cascaded_manifest_delete",
+        Arc::new(move |operation, path| {
+            if operation == "delete"
+                && path.prefix_matches(&child_base)
+                && path.extension() == Some("manifest")
+                && !pause_once.swap(true, Ordering::SeqCst)
+            {
+                started_tx.send(()).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let mut store = parent.table_state.storage.as_ref().clone();
+    store.apply_wrapper(&pause_store);
+    let store = Arc::new(store);
+    parent.table_state.storage = store.clone();
+    parent.refs.rebind(store, parent.commit_handler());
+    let policy = CleanupPolicy {
+        clean_referenced_branches: true,
+        ..expire_below(parent.version_id(), false)
+    };
+    let cleanup_thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move { parent.cleanup(policy).execute().await })
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let delete_result = deleting_client.delete_branch("fork").await;
+    resume_tx.send(()).unwrap();
+    let cleanup_result = cleanup_thread.join().unwrap();
+    assert!(
+        matches!(delete_result, Err(Error::RefConflict { .. })),
+        "cascaded branch deletion during cleanup returned {delete_result:?}"
+    );
+    assert!(cleanup_result?.old_versions > 0);
+    deleting_client.delete_branch("fork").await?;
+    Ok(())
+}
+
 #[rstest]
 #[case::single(None, Some(1), false, None, false)]
 #[case::single_unlimited(None, None, false, None, false)]
@@ -704,7 +775,11 @@ async fn test_cleanup_with_rate_limit(
     mock_store.policy.lock().unwrap().set_before_policy(
         "record_deletes",
         Arc::new(move |operation, path| {
-            if operation == "delete" {
+            let components = path.as_ref().split('/').collect::<Vec<_>>();
+            let is_intent = components
+                .windows(2)
+                .any(|parts| parts == ["_refs", "intents"]);
+            if operation == "delete" && !is_intent {
                 recorded
                     .lock()
                     .unwrap()

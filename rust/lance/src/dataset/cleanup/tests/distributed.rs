@@ -342,6 +342,88 @@ async fn retention_and_lineage() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn distributed_finalizer_protects_named_owner_during_delete() -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let mut main = f.load().await?;
+    let mut branch = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    branch.append(some_batch(), None).await?;
+    branch.append(some_batch(), None).await?;
+    let operation = branch.cleanup(expire_below(branch.version_id(), true));
+    let ready = prepare(&operation, None).await?;
+    drop(operation);
+
+    let intents = main.refs.root()?.path.join("_refs").join("intents");
+    assert!(
+        main.table_state
+            .storage
+            .list(Some(&intents))
+            .try_collect::<Vec<_>>()
+            .await?
+            .is_empty(),
+        "planning and scanning must not register branch intents"
+    );
+    let branch_base = branch.table_state.base.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+    let resume_rx = Mutex::new(resume_rx);
+    let paused = Arc::new(AtomicBool::new(false));
+    let pause_once = paused.clone();
+    let pause_store = MockStorage::new();
+    pause_store.policy.lock().unwrap().set_before_policy(
+        "pause_distributed_manifest_delete",
+        Arc::new(move |operation, path| {
+            if operation == "delete"
+                && path.prefix_matches(&branch_base)
+                && path.extension() == Some("manifest")
+                && !pause_once.swap(true, Ordering::SeqCst)
+            {
+                started_tx.send(()).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    let mut store = branch.table_state.storage.as_ref().clone();
+    store.apply_wrapper(&pause_store);
+    let store = Arc::new(store);
+    branch.table_state.storage = store.clone();
+    branch.refs.rebind(store, branch.commit_handler());
+    let cleanup_thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move { ready.execute(&branch, Arc::new(Fence)).await })
+    });
+
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let delete_result = main.delete_branch("fork").await;
+    resume_tx.send(()).unwrap();
+    let cleanup_result = cleanup_thread.join().unwrap();
+    assert!(
+        matches!(delete_result, Err(Error::RefConflict { .. })),
+        "distributed branch deletion during cleanup returned {delete_result:?}"
+    );
+    assert!(cleanup_result?.stats.old_versions > 0);
+    assert!(
+        main.table_state
+            .storage
+            .list(Some(&intents))
+            .try_collect::<Vec<_>>()
+            .await?
+            .is_empty(),
+        "successful finalization must release branch intents"
+    );
+    main.delete_branch("fork").await?;
+    Ok(())
+}
+
 fn tight() -> PayloadMergeConfig {
     PayloadMergeConfig {
         memory_budget_bytes: 1,

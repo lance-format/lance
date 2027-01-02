@@ -110,164 +110,180 @@ pub async fn execute_delete_plan(
         permits: Semaphore::new(header.options.concurrency),
         limiter: create_delete_limiter(header.options.rate),
         fence: Some(fence),
+        submitted: std::sync::atomic::AtomicBool::new(false),
     });
-    let mut datasets = Vec::with_capacity(header.owners.len());
-    for owner in &header.owners {
-        let ds = owner.open(dataset).await?;
-        let locations = anchors
-            .get(&ds.table_state.base)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        crate::dataset::version_retention::verify_cleanup_snapshot(&ds, locations).await?;
-        datasets.push(ds);
-    }
-    let mut sweeps = BTreeMap::new();
-    for (owner, ds) in header.owners.iter().zip(&datasets) {
-        let mut task = header.task(ds, owner)?;
-        task.action = CleanupAction::Execute;
-        task.delete_execution = Some(execution.clone());
-        task.tags = tags.clone();
-        let safety = &summary.owners[&owner.id];
-        let mut inspection = CleanupInspection {
-            skip_empty_dir_prune: safety.skip_empty_dir_prune,
-            mem_wal_skip_blobs_orphan_gc: safety.skip_mem_wal_blobs_orphan_gc,
-            ..Default::default()
-        };
-        inspection.referenced_files.sidecar_owners = safety
-            .data_dirs
-            .iter()
-            .map(Path::parse)
-            .collect::<std::result::Result<_, _>>()?;
-        inspection
-            .referenced_files
-            .index_uuids
-            .extend(safety.index_dirs.iter().cloned());
-        let state = task.delete_state(&inspection, safety.unresolved)?;
-        sweeps.insert(
-            owner.id,
-            Sweep {
-                task,
-                state,
-                inspection,
-                threshold: owner.verification_threshold,
-            },
-        );
-    }
-    let mut bytes = Vec::new();
-    for stage in [
-        DeleteStage::Payloads,
-        DeleteStage::DescriptorsAndAux,
-        DeleteStage::Manifests,
-    ] {
-        let _phase = telemetry::PhaseTimer::start(stage.name());
-        execution.check().await?;
-        let mut remaining = counts[stage as usize];
-        while remaining > 0 {
-            let mut batches = BTreeMap::<Uuid, Vec<_>>::new();
-            let batch_size = remaining.min(BULK_DELETE_BATCH_FILES as u64);
-            remaining -= batch_size;
-            for _ in 0..batch_size {
-                let len = spool.read_u32().await? as usize;
-                if len > wire::MAX_FRAME_BYTES {
-                    return Err(Error::invalid_input("Invalid cleanup spool frame size"));
-                }
-                bytes.resize(len, 0);
-                spool.read_exact(&mut bytes).await?;
-                let record = CleanupDeleteRecord::decode(header, &bytes)?;
-                let sweep = sweeps
-                    .get_mut(&record.owner)
-                    .ok_or_else(|| Error::invalid_input("Unknown cleanup sweep"))?;
-                let path = Path::parse(&record.path)?;
-                let classified = sweep.task.classify_path(&path).map(|f| f.reference);
-                let domain = match &classified {
-                    Some(file_verdict::FileReference::RowMapId(_)) => b'r',
-                    Some(file_verdict::FileReference::DataFile(_)) => b'd',
-                    Some(
-                        file_verdict::FileReference::ManagedBlob(_)
-                        | file_verdict::FileReference::BlobSidecar { .. },
-                    ) => b'p',
-                    _ => b'f',
-                };
-                let safety = &summary.owners[&record.owner];
-                let blobs_dir = sweep.task.dataset.table_state.base.clone().join("_blobs");
-                if safety.vetoes(domain, stage)
-                    || (safety.skip_mem_wal_blobs_orphan_gc
-                        && record.unverified
-                        && (matches!(
-                            classified,
-                            Some(file_verdict::FileReference::ManagedBlob(_))
-                        ) || path.prefix_matches(&blobs_dir)))
-                {
-                    continue;
-                }
-                if let Some(manifest) = record.manifest {
-                    let ds = sweep.task.dataset;
-                    if let Some(identity) = manifest.identity {
-                        ensure_storage_cleanup_supported(ds)?;
-                        sweep
-                            .inspection
-                            .retired_records
-                            .insert(manifest.version, identity);
+    let mut guard = lance_table_runtime::refs::BranchGuard::new(&dataset.refs)?;
+    let result = async {
+        let mut datasets = Vec::with_capacity(header.owners.len());
+        for owner in &header.owners {
+            let ds = owner.open(dataset).await?;
+            guard
+                .protect(
+                    ds.manifest.branch.as_deref(),
+                    &ds.table_state.branch_identifier,
+                )
+                .await?;
+            let locations = anchors
+                .get(&ds.table_state.base)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            crate::dataset::version_retention::verify_cleanup_snapshot(&ds, locations).await?;
+            datasets.push(ds);
+        }
+        let mut sweeps = BTreeMap::new();
+        for (owner, ds) in header.owners.iter().zip(&datasets) {
+            let mut task = header.task(ds, owner)?;
+            task.action = CleanupAction::Execute;
+            task.delete_execution = Some(execution.clone());
+            task.tags = tags.clone();
+            let safety = &summary.owners[&owner.id];
+            let mut inspection = CleanupInspection {
+                skip_empty_dir_prune: safety.skip_empty_dir_prune,
+                mem_wal_skip_blobs_orphan_gc: safety.skip_mem_wal_blobs_orphan_gc,
+                ..Default::default()
+            };
+            inspection.referenced_files.sidecar_owners = safety
+                .data_dirs
+                .iter()
+                .map(Path::parse)
+                .collect::<std::result::Result<_, _>>()?;
+            inspection
+                .referenced_files
+                .index_uuids
+                .extend(safety.index_dirs.iter().cloned());
+            let state = task.delete_state(&inspection, safety.unresolved)?;
+            sweeps.insert(
+                owner.id,
+                Sweep {
+                    task,
+                    state,
+                    inspection,
+                    threshold: owner.verification_threshold,
+                },
+            );
+        }
+        let mut bytes = Vec::new();
+        for stage in [
+            DeleteStage::Payloads,
+            DeleteStage::DescriptorsAndAux,
+            DeleteStage::Manifests,
+        ] {
+            let _phase = telemetry::PhaseTimer::start(stage.name());
+            execution.check().await?;
+            let mut remaining = counts[stage as usize];
+            while remaining > 0 {
+                let mut batches = BTreeMap::<Uuid, Vec<_>>::new();
+                let batch_size = remaining.min(BULK_DELETE_BATCH_FILES as u64);
+                remaining -= batch_size;
+                for _ in 0..batch_size {
+                    let len = spool.read_u32().await? as usize;
+                    if len > wire::MAX_FRAME_BYTES {
+                        return Err(Error::invalid_input("Invalid cleanup spool frame size"));
                     }
-                    sweep.inspection.old_manifests.insert(
-                        path.clone(),
-                        ExpiredManifest {
-                            version: manifest.version,
-                            size_bytes: Some(record.size),
-                            cache_location: None,
-                        },
-                    );
+                    bytes.resize(len, 0);
+                    spool.read_exact(&mut bytes).await?;
+                    let record = CleanupDeleteRecord::decode(header, &bytes)?;
+                    let sweep = sweeps
+                        .get_mut(&record.owner)
+                        .ok_or_else(|| Error::invalid_input("Unknown cleanup sweep"))?;
+                    let path = Path::parse(&record.path)?;
+                    let classified = sweep.task.classify_path(&path).map(|f| f.reference);
+                    let domain = match &classified {
+                        Some(file_verdict::FileReference::RowMapId(_)) => b'r',
+                        Some(file_verdict::FileReference::DataFile(_)) => b'd',
+                        Some(
+                            file_verdict::FileReference::ManagedBlob(_)
+                            | file_verdict::FileReference::BlobSidecar { .. },
+                        ) => b'p',
+                        _ => b'f',
+                    };
+                    let safety = &summary.owners[&record.owner];
+                    let blobs_dir = sweep.task.dataset.table_state.base.clone().join("_blobs");
+                    if safety.vetoes(domain, stage)
+                        || (safety.skip_mem_wal_blobs_orphan_gc
+                            && record.unverified
+                            && (matches!(
+                                classified,
+                                Some(file_verdict::FileReference::ManagedBlob(_))
+                            ) || path.prefix_matches(&blobs_dir)))
+                    {
+                        continue;
+                    }
+                    if let Some(manifest) = record.manifest {
+                        let ds = sweep.task.dataset;
+                        if let Some(identity) = manifest.identity {
+                            ensure_storage_cleanup_supported(ds)?;
+                            sweep
+                                .inspection
+                                .retired_records
+                                .insert(manifest.version, identity);
+                        }
+                        sweep.inspection.old_manifests.insert(
+                            path.clone(),
+                            ExpiredManifest {
+                                version: manifest.version,
+                                size_bytes: Some(record.size),
+                                cache_location: None,
+                            },
+                        );
+                    }
+                    batches
+                        .entry(record.owner)
+                        .or_default()
+                        .push(Ok(CleanupFile {
+                            path,
+                            kind: record.kind,
+                            size_bytes: record.size,
+                            unverified: record.unverified,
+                        }));
                 }
-                batches
-                    .entry(record.owner)
-                    .or_default()
-                    .push(Ok(CleanupFile {
-                        path,
-                        kind: record.kind,
-                        size_bytes: record.size,
-                        unverified: record.unverified,
-                    }));
-            }
-            for (id, files) in batches {
-                let sweep = &sweeps[&id];
-                sweep
-                    .task
-                    .delete_stage(
-                        &sweep.state,
-                        &sweep.inspection,
-                        stage,
-                        stream::iter(files).boxed(),
-                    )
-                    .await?;
+                for (id, files) in batches {
+                    let sweep = &sweeps[&id];
+                    sweep
+                        .task
+                        .delete_stage(
+                            &sweep.state,
+                            &sweep.inspection,
+                            stage,
+                            stream::iter(files).boxed(),
+                        )
+                        .await?;
+                }
             }
         }
-    }
-    execution.check().await?;
-    for sweep in sweeps.values() {
-        sweep
-            .task
-            .forget_versions(&sweep.state, &sweep.inspection)
-            .await?;
-    }
-    let mut result = CleanupRunResult::default();
-    for (id, sweep) in sweeps {
-        if ensure_storage_cleanup_supported(sweep.task.dataset).is_err() {
-            // An empty sweep is allowed in a catalog-managed namespace.
-            result.unresolved_local_reference |= summary.owners[&id].unresolved;
-            result.mem_wal_blobs_orphan_gc_skipped |=
-                summary.owners[&id].skip_mem_wal_blobs_orphan_gc;
-            continue;
-        }
-        result.merge(
+        execution.check().await?;
+        for sweep in sweeps.values() {
             sweep
                 .task
-                .finish_deletion(sweep.state, sweep.threshold)
-                .await?,
-            None,
-        );
+                .forget_versions(&sweep.state, &sweep.inspection)
+                .await?;
+        }
+        let mut result = CleanupRunResult::default();
+        for (id, sweep) in sweeps {
+            if ensure_storage_cleanup_supported(sweep.task.dataset).is_err() {
+                // An empty sweep is allowed in a catalog-managed namespace.
+                result.unresolved_local_reference |= summary.owners[&id].unresolved;
+                result.mem_wal_blobs_orphan_gc_skipped |=
+                    summary.owners[&id].skip_mem_wal_blobs_orphan_gc;
+                continue;
+            }
+            result.merge(
+                sweep
+                    .task
+                    .finish_deletion(sweep.state, sweep.threshold)
+                    .await?,
+                None,
+            );
+        }
+        Ok(CleanupReport {
+            warnings: result.warnings(),
+            stats: result.stats,
+        })
     }
-    Ok(CleanupReport {
-        warnings: result.warnings(),
-        stats: result.stats,
-    })
+    .await;
+    let uncertain = match &result {
+        Ok(report) => report.stats.failed_deletes > 0,
+        Err(_) => execution.has_submitted(),
+    };
+    guard.finish(result, uncertain).await
 }

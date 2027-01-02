@@ -179,6 +179,118 @@ async fn retention_rejects_recreated_branch() -> Result<()> {
         Err(Error::RefNotFound { .. })
     ));
     assert_eq!(deletes.load(Ordering::Relaxed), 0);
+    main.delete_branch("fork").await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cleanup_retains_branch_protection_after_failed_delete() -> Result<()> {
+    let mut f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let mut main = f.load().await?;
+    let mut branch = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    branch.append(some_batch(), None).await?;
+    f.block_delete_manifest();
+
+    let stats = branch
+        .cleanup(expire_below(branch.version_id(), true))
+        .execute()
+        .await?;
+    assert_eq!(stats.failed_deletes, 1);
+    assert_eq!(stats.old_versions, 0);
+    let delete_result = main.delete_branch("fork").await;
+    assert!(
+        matches!(delete_result, Err(Error::RefConflict { .. })),
+        "branch deletion after an uncertain cleanup returned {delete_result:?}"
+    );
+    Ok(())
+}
+
+#[rstest]
+#[case::explicit_versions(true)]
+#[case::before_timestamp(false)]
+#[tokio::test]
+async fn cleanup_protects_branch_from_recreation_during_delete(
+    #[case] explicit_versions: bool,
+) -> Result<()> {
+    let f = MockDatasetFixture::try_new_in_memory()?;
+    f.create_some_data().await?;
+    let mut main = f.load().await?;
+    let rows_per_batch = main.count_rows(None).await?;
+    let mut branch = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    for _ in 0..3 {
+        branch.append(some_batch(), None).await?;
+    }
+
+    let policy = if explicit_versions {
+        CleanupPolicy {
+            versions: Some(HashSet::from([2, 3])),
+            ..Default::default()
+        }
+    } else {
+        CleanupPolicy {
+            before_timestamp: Some(utc_now() + TimeDelta::days(1)),
+            ..Default::default()
+        }
+    };
+    let branch_base = branch.table_state.base.clone();
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = std::sync::mpsc::sync_channel(1);
+    let resume_rx = Mutex::new(resume_rx);
+    let paused = Arc::new(AtomicBool::new(false));
+    let pause_once = paused.clone();
+    let pause_store = MockStorage::new();
+    pause_store.policy.lock().unwrap().set_before_policy(
+        "pause_branch_manifest_delete",
+        Arc::new(move |operation, path| {
+            if operation == "delete"
+                && path.prefix_matches(&branch_base)
+                && path.extension() == Some("manifest")
+                && !pause_once.swap(true, Ordering::SeqCst)
+            {
+                started_tx.send(()).unwrap();
+                resume_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .unwrap();
+            }
+            Ok(())
+        }),
+    );
+    // Keep the paused cleanup policy independent from the deleting client:
+    // ProxyBackend holds its policy mutex for the duration of this callback.
+    let mut store = branch.table_state.storage.as_ref().clone();
+    store.apply_wrapper(&pause_store);
+    let store = Arc::new(store);
+    branch.table_state.storage = store.clone();
+    branch.refs.rebind(store, branch.commit_handler());
+
+    let cleanup_thread = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move { branch.cleanup(policy).execute().await })
+    });
+    started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+    let delete_result = main.delete_branch("fork").await;
+    resume_tx.send(()).unwrap();
+    let cleanup_result = cleanup_thread.join().unwrap();
+    assert!(
+        matches!(delete_result, Err(Error::RefConflict { .. })),
+        "branch deletion during cleanup returned {delete_result:?}"
+    );
+    let stats = cleanup_result?;
+    assert_eq!(stats.old_versions, if explicit_versions { 2 } else { 3 });
+
+    main.delete_branch("fork").await?;
+    let mut recreated = f.create_branch_and_load(&mut main, "fork", 1u64).await?;
+    recreated.append(some_batch(), None).await?;
+    recreated.append(some_batch(), None).await?;
+    assert_eq!(recreated.version_id(), 3);
+    assert_eq!(recreated.count_versions().await?, 3);
+    assert_eq!(recreated.count_rows(None).await?, 3 * rows_per_batch);
     Ok(())
 }
 
@@ -1397,6 +1509,8 @@ async fn cleanup_local_storage_staging_files(
         "data/unrelated#".to_string(),
         "_versions/unrelated.manifest#1x".to_string(),
         "_refs/tags/unrelated.json#suffix".to_string(),
+        // Active branch intents are ordinary objects, not local staging files.
+        "_refs/intents/branch-hash/publish-active".to_string(),
         "_mem_wal_backup/abandoned.bin#12".to_string(),
         format!("{legacy_mem_wal}/unrelated#"),
         "user/notes#1".to_string(),
