@@ -184,6 +184,10 @@ pub struct CompactionOptions {
     /// The batch size to use when scanning the input fragments.  If not
     /// specified then the default (see
     /// `LANCE_DEFAULT_BATCH_SIZE`) will be used.
+    ///
+    /// When neither is set, a rewrite lowers the row count for wide rows so
+    /// that one batch decodes to about 16 MiB.  Setting either keeps that
+    /// exact row count, whatever the rows weigh.
     pub batch_size: Option<usize>,
     /// The number of bytes to allow to queue up in the I/O buffer when scanning
     /// the input fragments.  Column repacks read with it too; binary-copy
