@@ -88,6 +88,59 @@ use wiremock::matchers::{method, path_regex};
 use wiremock::{Mock, MockServer, Request as MockRequest, ResponseTemplate};
 
 #[rstest]
+#[case::legacy(false)]
+#[case::nested_v2(true)]
+#[tokio::test]
+async fn test_take_scan_declares_blob_descriptions(#[case] nested_v2: bool) {
+    let test_dir = TempStrDir::default();
+    let (batch, version) =
+        if nested_v2 {
+            let mut blobs = BlobArrayBuilder::new(3);
+            for value in [b"a".as_slice(), b"bb", b"ccc"] {
+                blobs.push_bytes(value).unwrap();
+            }
+            let (_, batch) = nested_blob_v2_batch(blobs.finish().unwrap());
+            (batch, LanceFileVersion::V2_2)
+        } else {
+            let field = Field::new("blob", DataType::LargeBinary, true).with_metadata(
+                HashMap::from([(BLOB_META_KEY.to_string(), "true".to_string())]),
+            );
+            let blobs = LargeBinaryArray::from_iter_values([b"a".as_slice(), b"bb", b"ccc"]);
+            let schema = Arc::new(Schema::new(vec![field]));
+            let batch = RecordBatch::try_new(schema, vec![Arc::new(blobs) as ArrayRef]).unwrap();
+            (batch, LanceFileVersion::V2_1)
+        };
+    let schema = batch.schema();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(batch)], schema),
+        &test_dir,
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+
+    let stream = dataset.take_scan(
+        futures::stream::iter([Ok(0..2), Ok(2..3)]).boxed(),
+        Arc::new(dataset.schema().clone()),
+        2,
+    );
+    let declared = stream.schema();
+    let batches = stream.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(batches.len(), 2);
+    for batch in &batches {
+        assert_eq!(batch.schema(), declared);
+    }
+    let expected = dataset
+        .take(&[0, 1], dataset.schema().clone())
+        .await
+        .unwrap();
+    assert_eq!(batches[0], expected);
+}
+
+#[rstest]
 #[case::inline("blob.kind = 0", vec![Some(1), None, Some(2)])]
 #[case::null("blob.kind IS NULL", vec![Some(1), Some(0), Some(0), Some(2), Some(0)])]
 #[tokio::test]
