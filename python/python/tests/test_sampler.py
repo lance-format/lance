@@ -118,13 +118,30 @@ def test_consecutive_index_blocks(
     assert seen == set(range(total_rows))
 
 
+@pytest.mark.parametrize("sampler_cls", [ShardedFragmentSampler, ShardedBatchSampler])
+@pytest.mark.parametrize(
+    "rank,world_size,error",
+    [
+        (0, 0, "^world_size must be positive"),
+        (-1, -1, "^world_size must be positive"),
+        (-1, 2, "^rank must satisfy"),
+        (2, 2, "^rank must satisfy"),
+    ],
+)
+def test_sharded_sampler_invalid_configuration(sampler_cls, rank, world_size, error):
+    with pytest.raises(ValueError, match=error):
+        sampler_cls(rank, world_size)
+
+
 @pytest.mark.parametrize(
     "rank,world_size,batch_size,total_rows,error",
     [
         (0, 0, 2, 5, "world_size"),
         (0, -1, 2, 5, "world_size"),
+        (-1, 0, -1, -1, "^world_size must be positive"),
         (-1, 4, 2, 5, "rank"),
         (4, 4, 2, 5, "rank"),
+        (4, 4, -1, -1, "^rank must satisfy"),
         (0, 4, 2, -1, "total_num_rows"),
         (0, 4, 0, 5, "batch_size"),
         (0, 4, -1, 5, "batch_size"),
