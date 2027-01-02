@@ -178,12 +178,14 @@ Creates or completely overwrites the table with new data, schema, and configurat
 An overwrite operation completely overwrites the table. Generally, we do not care what has happened since
 the read version.
 
-However, the overwrite does not necessarily rewrite the table config. As a result, we consider the following
-to be retryable conflicts:
+An overwrite preserves config keys it does not upsert. When a pending overwrite rebases,
+the following named operations can conflict with it.
 
-- UpdateConfig (only if the two operations modify the same config key)
-- Overwrite (always)
-- UpdateMemWalState (always)
+- An UpdateConfig that explicitly sets or deletes a dataset config key the overwrite upserts is incompatible.
+  An overwrite without config upserts can proceed after a config update.
+- Concurrent overwrites are retryable unless they upsert the same config key,
+  in which case they are incompatible.
+- A concurrent UpdateMemWalState is incompatible.
 
 ### CreateIndex
 
@@ -487,11 +489,17 @@ Modifies table configuration, table metadata, schema metadata, or field metadata
 An UpdateConfig operation does not change data and tends to be compatible with other operations. Here
 are the operations that conflict with UpdateConfig:
 
-- Overwrite
+- Overwrite (if the pending UpdateConfig changes schema or field metadata, or explicitly sets or deletes
+  a dataset config key that the overwrite upserts)
 - Restore (only if the UpdateConfig changes schema or field metadata, or changes table
   metadata by setting `table_metadata_updates.replace` or providing an `update_entries`
   entry)
 - UpdateConfig (only if the two operations modify the same config)
+
+A writer that checks only the keys listed in `config_updates.update_entries` can miss a conflict when
+replacing the whole map. If an overwrite sets `k`, a pending update that explicitly deletes `k` is
+incompatible. A stale full replacement (`config_updates.replace = true`) with no entries can pass
+that check, rebase over the overwrite, and clear `k`.
 
 ### DataReplacement
 
