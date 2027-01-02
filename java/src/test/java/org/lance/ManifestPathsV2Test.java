@@ -26,6 +26,7 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -111,5 +112,18 @@ public class ManifestPathsV2Test {
             "Manifest should use V2 naming scheme");
       }
     }
+  }
+
+  @Test
+  void testWriteParamsEnableV2ManifestPathsDefaultsToEmptyOptional() {
+    WriteParams defaults = new WriteParams.Builder().build();
+    assertEquals(Optional.empty(), defaults.getEnableV2ManifestPaths());
+    assertEquals(false, defaults.getEnableV2ManifestPaths().orElse(false));
+
+    WriteParams enabled = new WriteParams.Builder().withEnableV2ManifestPaths(true).build();
+    assertEquals(Optional.of(true), enabled.getEnableV2ManifestPaths());
+
+    WriteParams disabled = new WriteParams.Builder().withEnableV2ManifestPaths(false).build();
+    assertEquals(Optional.of(false), disabled.getEnableV2ManifestPaths());
   }
 }
