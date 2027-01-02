@@ -350,10 +350,10 @@ impl FtsQueryNode for FtsQuery {
 }
 
 impl FtsQuery {
-    /// Validate the targets of literal JSON-path match queries against a schema.
+    /// Validate the targets of literal JSON-path match and phrase queries against a schema.
     ///
     /// Resolve missing query columns before calling this method. It checks every
-    /// match leaf, including negative clauses and per-column multi-match queries,
+    /// match and phrase leaf, including negative clauses and per-column multi-match queries,
     /// so all execution paths reject JSON-path queries against ordinary text.
     ///
     /// ```
@@ -368,14 +368,12 @@ impl FtsQuery {
     /// # }
     /// ```
     pub fn validate_json_path_targets(&self, schema: &Schema) -> Result<()> {
-        fn validate_match(query: &MatchQuery, schema: &Schema) -> Result<()> {
-            if !is_json_path_query(&query.terms) {
+        fn validate_leaf(column: Option<&str>, terms: &str, schema: &Schema) -> Result<()> {
+            if !is_json_path_query(terms) {
                 return Ok(());
             }
-            let column = query
-                .column
-                .as_deref()
-                .ok_or_else(|| Error::invalid_input("json_path requires a target column"))?;
+            let column =
+                column.ok_or_else(|| Error::invalid_input("json_path requires a target column"))?;
             let field = schema.field(column).ok_or_else(|| {
                 Error::invalid_input(format!("json_path target column {column:?} does not exist"))
             })?;
@@ -390,10 +388,11 @@ impl FtsQuery {
         }
 
         match self {
-            Self::Match(query) => validate_match(query, schema),
+            Self::Match(query) => validate_leaf(query.column.as_deref(), &query.terms, schema),
+            Self::Phrase(query) => validate_leaf(query.column.as_deref(), &query.terms, schema),
             Self::MultiMatch(query) => {
                 for child in &query.match_queries {
-                    validate_match(child, schema)?;
+                    validate_leaf(child.column.as_deref(), &child.terms, schema)?;
                 }
                 Ok(())
             }
@@ -412,7 +411,7 @@ impl FtsQuery {
                 }
                 Ok(())
             }
-            Self::Phrase(_) | Self::CombinedFields(_) => Ok(()),
+            Self::CombinedFields(_) => Ok(()),
         }
     }
 
@@ -828,6 +827,26 @@ impl PhraseQuery {
     pub fn with_allow_text_fallback(mut self, allow_text_fallback: bool) -> Self {
         self.allow_text_fallback = allow_text_fallback;
         self
+    }
+
+    /// Match this phrase at a JSON path without triplet-syntax escaping.
+    ///
+    /// The path and phrase may contain commas, semicolons, and quotes. This
+    /// form must target a JSON column with a whole-column INVERTED index that
+    /// stores positions. It uses the existing index token encoding.
+    ///
+    /// ```
+    /// use lance_index::scalar::inverted::query::PhraseQuery;
+    /// # fn example() -> lance_core::Result<()> {
+    /// let query = PhraseQuery::new("red fox;".to_string())
+    ///     .with_column(Some("document".to_string()))
+    ///     .with_json_path("a,b")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_json_path(mut self, json_path: &str) -> Result<Self> {
+        self.terms = encode_json_query(json_path, &self.terms)?;
+        Ok(self)
     }
 
     pub fn with_document_granularity(mut self, document_granularity: DocumentGranularity) -> Self {

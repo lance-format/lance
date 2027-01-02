@@ -107,7 +107,8 @@ impl DocType {
 /// Search text and indexed documents can require different tokenization. For JSON:
 /// 1. Legacy query text uses `path,type,value` triplets separated by `;`.
 ///    [`MatchQuery::with_json_path`](crate::scalar::inverted::query::MatchQuery::with_json_path)
-///    keeps literal string queries separate from their JSON paths.
+///    and [`PhraseQuery::with_json_path`](crate::scalar::inverted::query::PhraseQuery::with_json_path)
+///    keep literal string queries separate from their JSON paths.
 /// 2. Document text is a json string.
 pub trait LanceTokenizer: Send + Sync + std::fmt::Debug {
     /// Tokenize query text for search.
@@ -770,7 +771,7 @@ impl TokenStream for OwnedTokenStream {
 
 #[cfg(test)]
 mod tests {
-    use crate::scalar::inverted::query::{MatchQuery, try_collect_query_tokens};
+    use crate::scalar::inverted::query::{MatchQuery, PhraseQuery, try_collect_query_tokens};
     use crate::scalar::inverted::tokenizer::document_tokenizer::{
         DocType, JsonTokenizer, JsonTokenizerMode, LanceTokenizer, flatten_json, flatten_triplet,
     };
@@ -909,6 +910,22 @@ mod tests {
             assert_eq!(tokens.get_token(index), token.text);
             assert_eq!(tokens.position(index) as usize, token.position);
         }
+    }
+
+    #[test]
+    fn test_structured_json_phrase_query_keeps_positions() {
+        let query = PhraseQuery::new("red fox;".to_string())
+            .with_json_path("a,b")
+            .unwrap();
+        let mut tokenizer: Box<dyn LanceTokenizer> = Box::new(JsonTokenizer::new(
+            TextAnalyzer::builder(SimpleTokenizer::default()).build(),
+        ));
+        let tokens = try_collect_query_tokens(&query.terms, &mut tokenizer).unwrap();
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens.get_token(0), "a,b,str,red");
+        assert_eq!(tokens.get_token(1), "a,b,str,fox");
+        assert_eq!(tokens.position(0), 0);
+        assert_eq!(tokens.position(1), 1);
     }
 
     #[rstest]
