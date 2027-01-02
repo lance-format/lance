@@ -42,9 +42,24 @@ Each branch metadata file is a JSON file with the following fields:
 |------------------|--------|----------|--------------------------------------------------------------------------------|
 | `parentBranch`   | string | Yes      | Name of the branch this was created from. `null` indicates branched from the default branch. |
 | `parentVersion`  | number |          | Version number of the parent branch at the time this branch was created.       |
+| `identifier`     | object | Yes      | Persisted branch identity. Required for [branch append publication](transaction.md#branch-append-publication). |
 | `createAt`       | number |          | Unix timestamp (seconds since epoch) when the branch was created.              |
 | `manifestSize`   | number |          | Size of the initial manifest file in bytes.                                    |
 | `metadata`       | object | Yes      | String key/value metadata map. If absent, it is treated as an empty object.    |
+
+The `identifier` object contains `version_mapping`, a JSON array of
+two-element arrays `[parentVersion, generation]` in ancestry order.
+Main has an empty mapping. A child copies its parent's mapping and
+appends the parent's version at the fork (an unsigned 64-bit integer)
+and the new branch's generation (a nonempty string) as one pair.
+A direct child of main therefore has exactly one pair. A zero version
+in a legacy ancestry prefix indicates a synthetic identity.
+
+Each generation MUST remain stable for the lifetime of the branch and
+be unique across all branch incarnations in the table. Recreating a
+branch with the same name and fork version requires a new generation. The
+reference writer uses a random UUID encoded as 32 lowercase hexadecimal
+digits.
 
 ### Branch Dataset Layout
 
