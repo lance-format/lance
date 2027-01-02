@@ -51,7 +51,7 @@ Decoding an inline transaction while opening a manifest is an optional cache opt
 The commit process attempts to atomically write a new manifest file using the storage primitives described above.
 When concurrent writers conflict, the system loads transaction files to detect conflicts and attempts to rebase the transaction if possible.
 If the atomic commit fails, the process retries with updated transaction state.
-For detailed conflict detection and resolution mechanisms, see the [Conflict Resolution](#conflict-resolution) section.
+See [Conflict Resolution](#conflict-resolution) for the possible outcomes.
 
 ### Validation
 
@@ -78,13 +78,14 @@ against the version it rebased onto.
 The authoritative specification for transaction types is defined in [`protos/transaction/`](https://github.com/lancedb/lance/tree/main/protos/transaction).
 
 Each transaction contains a `read_version` field indicating the table version from which the transaction was built,
-a `uuid` field uniquely identifying the transaction, and an `operation` field specifying one of the following transaction types:
+a `uuid` field uniquely identifying the transaction, and an `operation` field specifying the type of change.
 
-In the following section, we will describe each transaction type and its compatibility with other transaction types. This
-compatibility is not always bi-directional. We are describing it from the perspective of the operation being committed. For example, we say that an Append is not compatible with an Overwrite which means that if we are trying to commit an Append, and an
-Overwrite has already been committed (since we started the Append), then the Append will fail. On the other hand, when describing the
-Overwrite operation, we say that it does not conflict with Append. This is because, if we are trying to commit an Overwrite, and an
-Append operation has occurred in the meantime, we still allow the Overwrite to proceed.
+For a named operation, its Compatibility section defines when it can
+rebase over commits since `read_version` and what the result must preserve.
+Read these rules from the perspective of the pending operation.
+A pending [Append](#append-compatibility) conflicts with a committed
+Overwrite, but a pending [Overwrite](#overwrite-compatibility) can commit
+over an Append.
 
 ### Append
 
@@ -146,19 +147,21 @@ A delete can rebase over an overlapping DataReplacement with `data_change` set t
 values used by the delete predicate and the physical row offsets used by the deletion vector. For each fragment the
 delete updates, the rebased transaction uses the current data files.
 
-These operations conflict with delete but can potentially be rebased. Two Deletes
-may merge their deletion vectors; if either operation is an Update, overlapping
-rows are a retryable conflict.
+When two Deletes affect the same fragment, the conflict is retryable if the
+committed Delete removed the fragment. A fragment that remains in the manifest
+with a deletion vector still exists even if the vector covers every row.
 
-- Delete: two Deletes that modify the same fragment may merge their deletion
-  vectors even when both delete the same rows. The merged vector must be the
-  union of the two, so each row appears once. A Delete keeps the fragment when the
-  fragment remains in the manifest with a deletion vector, even if that vector
-  covers every row. If the union covers every physical row, the rebased Delete may
-  remove the fragment. An implementation may return a retryable conflict instead.
-- Update: a Delete and an Update that modified the same rows must not merge. The
-  conflict is retryable, because the Update may have moved or changed the rows the
-  Delete predicate selected on.
+If the committed Delete kept the fragment, the pending Delete may rebase
+when it can identify the affected rows at the same physical offsets. This
+includes a pending Delete that selected the entire fragment for removal.
+The merged deletion vector must be the union of the two sets of deleted
+rows, counting each row only once. If the union covers every physical row,
+the rebased Delete may remove the fragment. An implementation may return
+a retryable conflict instead of merging.
+
+A Delete and an Update that modify the same rows must not merge. The conflict
+is retryable because the Update may have moved or changed the rows the Delete
+predicate selected. See [Update Compatibility](#update-compatibility).
 
 ### Overwrite
 
@@ -226,11 +229,13 @@ that are retryable conflicts with index creation:
 - Rewrite (only if overlapping fragments, no stable row ids, and no fragment reuse index)
 - DataReplacement (only if the column being replaced is being indexed and `data_change` is not false)
 
-Some indices are special singleton indices. For example, the fragment reuse index and the mem wal index. If a conflict occurs
-between two operations that are modifying the same singleton index, then we must rebase the operation and merge the indexes.
-As a result, these are the operations that are rebaseable conflicts with index creation:
+Singleton indices have their own retry rules.
 
-- CreateIndex (only if both operations are modifying the same singleton index)
+- If both CreateIndex operations publish the fragment reuse index, or both
+  publish the MemWal index, the conflict is retryable.
+- A pending CreateIndex that trims version 1 fragment reuse history must
+  retry if a committed CreateIndex added, replaced, or removed the fragment
+  reuse index. This includes two trims that both remove the entire entry.
 
 ### Rewrite
 
@@ -273,16 +278,26 @@ As a result, here are the operations that are retryable conflicts with Rewrite:
 - DataReplacement (only if overlapping fragments)
 - Delete (only if overlapping fragments)
 - Update (only if overlapping fragments)
-- Rewrite (if overlapping fragments or both carry a fragment reuse index)
+- Rewrite (overlapping fragments, subject to the transition rule below)
 - CreateIndex (overlapping fragments and no fragment reuse index or stable row ids)
 
-There is one case where a Rewrite will rebase. This is when the Rewrite operation has a fragment reuse index and there is
-a CreateIndex operation that is writing the fragment reuse index. In this case the Rewrite will rebase and update its
-fragment reuse index to include the conflicting fragment reuse index.
+A Rewrite that defers index remapping can rebase over a CreateIndex whose
+only change is to trim the fragment reuse history. On rebase, the Rewrite
+must append its mappings exactly once to the history in the current manifest.
+This preserves concurrent additions without restoring trimmed mappings.
 
-As a result, these are the operations that are rebaseable conflicts with Rewrite:
+When two concurrent Rewrites record mappings, the outcome depends on the
+[fragment reuse index version](../index/system/frag_reuse.md#fri-index-versions).
 
-- CreateIndex (if the CreateIndex is writing the fragment reuse index and the Rewrite is carrying a fragment reuse index)
+- If both use version 0, the conflict is retryable even for disjoint fragments.
+- If either uses version 1, the pending Rewrite can rebase when the fragments
+  are disjoint. A pending version 0 compaction that rebases onto version 1
+  records its new mappings as ordered compaction transitions.
+
+If a committed Rewrite consumed a source or destination of a pending
+version 1 transition, the conflict is incompatible. The writer must rebuild
+the transition against the new fragments. This applies even if the committed
+Rewrite recorded no mapping.
 
 ### Merge
 
@@ -872,8 +887,8 @@ fails closed: the commit is rejected as a conflict rather than compared.
 
 ### Terminology
 
-When concurrent transactions attempt to commit against the same read version, Lance employs conflict resolution to determine whether the transactions can coexist.
-Three outcomes are possible:
+When a pending transaction conflicts with a commit after its read version,
+the conflict has one of three outcomes.
 
 - **Rebasable**: The transaction can be modified to incorporate concurrent changes while preserving its semantic intent.
   The transaction is transformed to account for the concurrent modification, then the commit is retried automatically within the commit layer.
@@ -886,25 +901,10 @@ Three outcomes are possible:
   The commit fails with a non-retryable error.
   Callers should proceed with extreme caution if they decide to retry, as the transaction may produce different output than originally intended.
 
-### Rebase Mechanism
-
-The `TransactionRebase` structure tracks the state necessary to rebase a transaction against concurrent commits:
-
-1. **Fragment tracking**: Maintains a map of fragments as they existed at the transaction's read version, marking which require rewriting
-2. **Modification detection**: Tracks the set of fragment IDs that have been modified or deleted
-3. **Affected rows**: For Delete and Update operations, stores the specific rows affected by the operation for fine-grained conflict detection
-4. **Fragment reuse indices**: Accumulates fragment reuse index metadata from concurrent Rewrite operations
-
-When a concurrent transaction is detected, the rebase process:
-
-1. Compares fragment modifications to determine if there is overlap
-2. On overlapping rows, applies the [Delete Compatibility](#delete-compatibility) and
-   [Update Compatibility](#update-compatibility) rules
-3. Merges deletion vectors when both transactions delete rows from the same fragment, including rows both delete
-4. Accumulates fragment reuse index updates when concurrent Rewrites change fragment IDs
-5. Modifies the transaction if rebasable, or returns a retryable/incompatible conflict error
-
 ### Conflict Scenarios
+
+These non-normative examples illustrate the compatibility rules for
+[Delete](#delete-compatibility) and [Update](#update-compatibility).
 
 #### Rebasable Conflict Example
 
