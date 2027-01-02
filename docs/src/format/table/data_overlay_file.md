@@ -109,10 +109,12 @@ A single overlay is one of two shapes:
 Overlays reuse the dataset version as their ordering clock rather than
 introducing a separate generation counter.
 
-`committed_version` is the dataset version at which an overlay **became
+`committed_version` is the dataset version at which an appended overlay **became
 effective** — the version of the commit that introduced it, **not** the version
 it was read from. It is stamped at commit time and re-stamped if the commit is
 retried, in the same way as the created-at / last-updated-at version sequences.
+A [replacement](transaction.md#replacing-overlays) retains the maximum
+`committed_version` of its inputs, even on retry.
 
 This single value drives every ordering decision:
 
@@ -169,7 +171,7 @@ Exclusion is always *sufficient* because a write changes a cell only by adding a
 overlay, and that overlay's `committed_version` — the version of the commit that
 adds it — necessarily exceeds the `dataset_version` of any pre-existing index. So
 every cell a write changes is guaranteed to fall in that index's exclusion set.
-Compaction may remove an overlay only if no index still relies on it for exclusion
+Compaction must preserve any exclusions still needed by an index
 (see [Compaction](#compaction)).
 
 ## Compaction
@@ -180,8 +182,10 @@ file to open, and additional work to interleave values. Compaction bounds that c
 - **Overlay → overlay.** Merge several overlays into fewer, computing the
   post-image per `(offset, field)` by walking the merged overlays newest-first.
   The merged overlay takes the **maximum** `committed_version` of its inputs, so
-  the exclusion semantics are preserved. The merged overlays must be **contiguous
-  in `committed_version`** — with overlays at v10, v30, and v50 you cannot merge
+  if any input exceeds a segment's `dataset_version`, the result does too.
+  Taking the union of offsets per field ensures the exclusion set cannot shrink.
+  The merged overlays must be **contiguous in the fragment's oldest-first list**,
+  even when versions tie. With overlays at v10, v30, and v50 you cannot merge
   just v10 and v50, because stamping the result v50 would incorrectly promote
   v10's values above the intervening v30 for any cell v30 also covers. Indexes can
   still be re-used, but they may now need to exclude more rows. This is cheap to
@@ -211,10 +215,11 @@ it does today.
 
 ## Row lineage
 
-An overlay write updates the `last_updated_at_version` of every covered row, so
+Appending an overlay updates the `last_updated_at_version` of every covered row, so
 change-data-feed and time-travel queries observe the update. Because overlays are
 addressed by physical offset, they do **not** require stable row IDs to be
 enabled; lineage updates apply only when those features are on.
+Replacing overlays leaves row versions unchanged.
 
 ## Worked example
 

@@ -280,10 +280,11 @@ pub struct DataOverlayFile {
     /// field in `data_file.fields`. No row-offset key column is stored.
     #[prost(message, optional, tag = "1")]
     pub data_file: ::core::option::Option<DataFile>,
-    /// The dataset version at which this overlay became effective: the version of
+    /// For an appended overlay, the effective dataset version is the version of
     /// the commit that introduced it, NOT the version it was read from. It is
     /// stamped at commit time and re-stamped if the commit is retried, in the same
     /// way as the created-at / last-updated-at version sequences.
+    /// ReplaceOverlays preserves the maximum input version, even on retry.
     ///
     /// This drives two orderings:
     ///   * Versus index builds: an index whose `dataset_version` >= this value

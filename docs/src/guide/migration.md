@@ -28,6 +28,11 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* Rust callers that exhaustively match the generated protobuf enum
+  `lance_table::format::pb_actions::action::Action` must add a
+  `ReplaceOverlays(_)` arm. Decoders that do not support this action must
+  reject the entire transaction.
+
 * Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
   merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
   an `Index` arm. Python callers that validate the `strategy` field in

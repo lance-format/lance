@@ -282,7 +282,7 @@ impl ::prost::Name for UserStep {
 pub struct Action {
     #[prost(
         oneof = "action::Action",
-        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
+        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 30, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
     )]
     pub action: ::core::option::Option<action::Action>,
 }
@@ -315,6 +315,8 @@ pub mod action {
         ConfigUpdate(super::ConfigUpdate),
         #[prost(message, tag = "9")]
         AddOverlays(super::AddOverlays),
+        #[prost(message, tag = "30")]
+        ReplaceOverlays(super::ReplaceOverlays),
         #[prost(message, tag = "10")]
         RefreshRowVersionMetadata(super::RefreshRowVersionMetadata),
         /// Named `update_compacted_ss_tables` rather than `..._sstables` so the
@@ -796,6 +798,60 @@ impl ::prost::Name for AddOverlays {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.AddOverlays".into()
+    }
+}
+/// Merge consecutive overlays in place without changing cell values or row versions.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReplaceOverlays {
+    /// The fragment must exist at the transaction's read version.
+    #[prost(uint64, tag = "1")]
+    pub fragment_id: u64,
+    /// At least two entries in oldest-first order. They must identify a unique
+    /// run after preceding actions apply to the read snapshot. On replay the
+    /// run may move, but each source must retain its live field mappings and
+    /// coverage.
+    #[prost(message, repeated, tag = "2")]
+    pub sources: ::prost::alloc::vec::Vec<replace_overlays::Source>,
+    /// Required. Each live input field occurs exactly once, with the union of
+    /// its covered offsets and the last value for each cell. No other fields
+    /// are allowed. Apply ignores the supplied committed_version and sets it
+    /// to the maximum source version. Any base_id must exist at the read version.
+    #[prost(message, optional, tag = "3")]
+    pub replacement: ::core::option::Option<crate::format::pb::DataOverlayFile>,
+}
+/// Nested message and enum types in `ReplaceOverlays`.
+pub mod replace_overlays {
+    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+    pub struct Source {
+        /// The source overlay's data_file.path as stored in the manifest.
+        #[prost(string, tag = "1")]
+        pub path: ::prost::alloc::string::String,
+        /// Present for a registered base, absent for the table's own data directory.
+        #[prost(uint32, optional, tag = "2")]
+        pub base_id: ::core::option::Option<u32>,
+        /// The source overlay's effective version.
+        #[prost(uint64, tag = "3")]
+        pub committed_version: u64,
+    }
+    impl ::prost::Name for Source {
+        const NAME: &'static str = "Source";
+        const PACKAGE: &'static str = "lance.transaction";
+        fn full_name() -> ::prost::alloc::string::String {
+            "lance.transaction.ReplaceOverlays.Source".into()
+        }
+        fn type_url() -> ::prost::alloc::string::String {
+            "/lance.transaction.ReplaceOverlays.Source".into()
+        }
+    }
+}
+impl ::prost::Name for ReplaceOverlays {
+    const NAME: &'static str = "ReplaceOverlays";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.ReplaceOverlays".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.ReplaceOverlays".into()
     }
 }
 ///

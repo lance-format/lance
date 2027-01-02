@@ -746,6 +746,50 @@ correctness. Apply rejects an unchanged tombstone whose fields are not all
 re-bound that way, and an `AddDataFile` whose `data_unchanged` differs from
 that of the tombstone it re-binds.
 
+### Replacing overlays
+
+`ReplaceOverlays` merges a contiguous run of at least two
+[overlays](data_overlay_file.md#compaction) on a committed fragment into one.
+After the preceding actions apply to the read snapshot, `sources` must match
+exactly one run, oldest first, by path, optional `base_id` and effective
+`committed_version`.
+
+On replay, apply the preceding actions to the new snapshot. The run may move,
+but `sources` must still match it uniquely and each source must retain its
+live field mappings and coverage.
+
+A field is live if its id is nonnegative and present in the schema.
+The replacement must list each live input field id exactly once and no others.
+For each field, take the union of covered physical offsets and the last
+value in the run at each offset, including explicit nulls and values at
+deleted offsets. Preserve the run's effect on ancestor struct validity at
+each offset, even when different overlays cover different children. Any
+`base_id` must exist at the read version.
+
+Apply ignores the supplied `replacement.committed_version` and sets it to the
+maximum effective version of the matched sources, even on retry.
+The replacement takes the run's position. All other overlays, including
+concurrent appends, stay unchanged and in order.
+
+The source files remain intact for older snapshots. The action preserves
+base files, row addresses, deletion files, row ids and row versions and
+produces no change-data-capture events.
+
+#### Concurrent writes and index builds
+
+When rebasing over one or more `ReplaceOverlays` actions, a pending write
+must supersede exactly the overlay values it would have superseded without
+those replacements. This applies to each cell, including nested fields.
+If the writer cannot preserve that result, it must return a
+[retryable conflict](#terminology).
+
+For example, merging a v10 overlay on `x` with a v11 overlay covering only
+`y` gives the merged overlay version 11. If a writer replacing `x` from v10 keeps
+the entire merged overlay, the old `x` value shadows the new base value.
+
+`ReplaceOverlays` preserves index coverage and cannot shrink any segment's
+[exclusion set](data_overlay_file.md#compaction).
+
 ### Fragment Reuse History
 
 The [fragment reuse history](../index/system/frag_reuse.md) is not an index in
