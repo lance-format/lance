@@ -83,6 +83,7 @@ Also see directory-specific guidelines: [rust/](rust/AGENTS.md) | [python/](pyth
 - **Prefer unit tests.** Test a decision where it's made. If a test needs a table or index only to reach a branch, move that logic into a function and test it directly.
 - Add an end-to-end test only when the behavior depends on several components working together, usually one per feature or bug. Put the case matrix in unit tests, not in the end-to-end test.
 - Keep local unit tests lightweight: each test case should finish within one second on typical developer hardware. Split independent parameter matrices and use the smallest fixture or model that preserves the asserted behavior; do not relax assertions, coverage, or recall thresholds to meet the budget.
+- CI kills any Rust test that runs over 10 seconds (`slow-timeout` in `.config/nextest.toml`). Never add a test to that file's exception list; make the test faster instead. The list exists only for tests that predate the limit, and it only shrinks: remove an entry once its test is fast.
 - Use `rstest` (Rust) or `@pytest.mark.parametrize` (Python) for tests that differ only in inputs. Use `#[case::{name}(...)]` for readable case names.
 - Replace `print()` in tests with `assert` — prints don't catch regressions.
 - Extend existing tests instead of adding overlapping new ones. Add to existing test files.
