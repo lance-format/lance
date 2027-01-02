@@ -6950,6 +6950,10 @@ mod tests {
             "description".to_string(),
             InvertedIndexParams::code()
                 .with_position(true)
+                // The long_token case needs its token dropped by the length
+                // filter; pin that limit so the case does not depend on the
+                // code profile's default.
+                .max_token_length(Some(40))
                 .split_identifiers(split_identifiers)
                 .remove_stop_words(remove_stop_words),
         );
