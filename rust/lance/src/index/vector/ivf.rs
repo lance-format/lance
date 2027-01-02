@@ -20,9 +20,7 @@ use super::{
     utils::PartitionLoadLock,
 };
 use crate::dataset::index::dataset_format_version;
-use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
-use crate::index::vector::open_index_file;
 use crate::index::vector::utils::{get_vector_dim, get_vector_type};
 use crate::{
     dataset::Dataset,
@@ -2539,23 +2537,12 @@ pub(crate) async fn remap_index_file(
     transforms: Vec<pb::Transform>,
 ) -> Result<IndexFile> {
     let storage = dataset.table_state.storage.as_ref();
-    let old_path = dataset
-        .indices_dir()
-        .join(old_uuid.to_string())
-        .join(INDEX_FILE_NAME);
     let new_path = dataset
         .indices_dir()
         .join(new_uuid.to_string())
         .join(INDEX_FILE_NAME);
 
-    let file_sizes = dataset
-        .load_index(old_uuid)
-        .await?
-        .map(|index| index.file_size_map())
-        .unwrap_or_default();
-    let reader: Arc<dyn Reader> = open_index_file(storage, &old_path, INDEX_FILE_NAME, &file_sizes)
-        .await?
-        .into();
+    let reader = io::open_index_to_remap(dataset, old_uuid).await?;
     let mut writer = storage.create(&new_path).await?;
 
     let tasks = generate_remap_tasks(&index.ivf.offsets, &index.ivf.lengths)?;
