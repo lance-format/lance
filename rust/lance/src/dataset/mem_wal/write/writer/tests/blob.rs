@@ -441,24 +441,32 @@ async fn test_failed_shared_blob_pack_prepare_poisons_writer() {
         followup_err.to_string().matches("Writer fenced").count() <= 1,
         "poison message should not double-nest 'Writer fenced': {followup_err}"
     );
+
+    // Finalizing the abandoned pack (the WAL flush / close path) must also
+    // surface a single-nested PersistenceFailure error.
+    let active_store = writer
+        .memtable_state_lock()
+        .unwrap()
+        .read()
+        .await
+        .memtable
+        .batch_store();
+    let finish_err = active_store.finish_blob_pack().await.unwrap_err();
+    assert_eq!(
+        finish_err.fence_reason(),
+        Some(lance_core::FenceReason::PersistenceFailure),
+        "expected finish_blob_pack to surface PersistenceFailure, got: {finish_err}"
+    );
+    assert_eq!(
+        finish_err.to_string().matches("Writer fenced").count(),
+        1,
+        "finish_blob_pack should not double-nest 'Writer fenced': {finish_err}"
+    );
 }
 
 #[test]
-fn test_writer_poison_for_preserves_fence_reason_and_caller_data_classification() {
+fn test_writer_poison_for_preserves_fence_reason_without_double_nesting() {
     use crate::dataset::mem_wal::wal::WalFlushFailure;
-
-    // Caller-data errors stay distinguishable so callers do not blindly reopen
-    // and retry invalid input in a loop.
-    assert!(is_caller_data_error(&Error::invalid_input("bad blob")));
-    assert!(is_caller_data_error(&Error::schema("bad schema")));
-    assert!(is_caller_data_error(&Error::not_supported_source(
-        "unsupported".into()
-    )));
-    // Storage/transport errors (including NotFound from an object store) are
-    // persistence failures, not caller-data errors.
-    assert!(!is_caller_data_error(&Error::io("transient put error")));
-    assert!(!is_caller_data_error(&Error::not_found("missing upload")));
-    assert!(!is_caller_data_error(&Error::writer_poisoned("poisoned")));
 
     // Untyped errors become PersistenceFailure; existing fenced errors preserve
     // their original FenceReason and inner message without double-nesting.
@@ -477,9 +485,11 @@ fn test_writer_poison_for_preserves_fence_reason_and_caller_data_classification(
     );
     assert_eq!(peer_poison.to_string().matches("Writer fenced").count(), 1);
 
-    // Round-tripping through WalFlushFailure preserves the fence reason and
-    // does not prepend another "Writer fenced" prefix.
-    let roundtripped = WalFlushFailure::from_error(&io_poison).into_error();
+    // Round-tripping through WalFlushFailure keeps `message` intact while
+    // avoiding a duplicate `"Writer fenced"` prefix on `into_error()`.
+    let flush_failure = WalFlushFailure::from_error(&io_poison);
+    assert!(flush_failure.message.starts_with("Writer fenced"));
+    let roundtripped = flush_failure.into_error();
     assert_eq!(
         roundtripped.fence_reason(),
         Some(lance_core::FenceReason::PersistenceFailure)

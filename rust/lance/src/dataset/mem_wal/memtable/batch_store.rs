@@ -93,7 +93,14 @@ impl BlobPreprocessorState {
         if let Some(preprocessor) = self.preprocessor.as_mut() {
             preprocessor.abort();
         }
-        self.failure = Some(error.to_string());
+        // Unwrap an already-fenced error's inner message so `finish_blob_pack`,
+        // `get_or_insert_with`, and `begin_operation` do not double-nest the
+        // `"Writer fenced"` prefix when rebuilding `Error::writer_poisoned`.
+        let message = match error.find_root() {
+            crate::Error::Fenced { message, .. } => message.clone(),
+            _ => error.to_string(),
+        };
+        self.failure = Some(message);
     }
 
     /// Mark a shared-pack mutation as incomplete until its future returns.

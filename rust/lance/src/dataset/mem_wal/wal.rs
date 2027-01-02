@@ -99,21 +99,32 @@ pub struct WalFlushFailure {
 
 impl WalFlushFailure {
     pub(crate) fn from_error(error: &Error) -> Self {
-        let message = match error.find_root() {
-            Error::Fenced { message, .. } => message.clone(),
-            _ => error.to_string(),
-        };
         Self {
             fence_reason: error.fence_reason(),
-            message,
+            message: error.to_string(),
         }
     }
 
     /// Rebuild a typed `Error`, restoring the fence reason when present.
     pub(crate) fn into_error(self) -> Error {
+        // Strip the `"Writer fenced (...): "` prefix that `Error::Fenced::Display`
+        // already included in `self.message` so rebuilding `Error::Fenced` does
+        // not double-nest the prefix.
         match self.fence_reason {
-            Some(FenceReason::PeerClaimedEpoch) => Error::fenced_by_peer(self.message),
-            Some(FenceReason::PersistenceFailure) => Error::writer_poisoned(self.message),
+            Some(FenceReason::PeerClaimedEpoch) => {
+                let msg = self
+                    .message
+                    .strip_prefix("Writer fenced (peer claimed epoch): ")
+                    .unwrap_or(&self.message);
+                Error::fenced_by_peer(msg)
+            }
+            Some(FenceReason::PersistenceFailure) => {
+                let msg = self
+                    .message
+                    .strip_prefix("Writer fenced (persistence failure): ")
+                    .unwrap_or(&self.message);
+                Error::writer_poisoned(msg)
+            }
             None => Error::io(self.message),
         }
     }

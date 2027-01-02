@@ -535,16 +535,6 @@ struct SharedWriterState {
     stop_flush_retries: CancellationToken,
 }
 
-/// Whether `error` is a deterministic caller-data rejection that should be
-/// returned to the failing put as-is so callers do not reopen and retry the
-/// same invalid request in a loop.
-fn is_caller_data_error(error: &Error) -> bool {
-    matches!(
-        error.find_root(),
-        Error::InvalidInput { .. } | Error::Schema { .. } | Error::NotSupported { .. }
-    )
-}
-
 /// Build a typed fence error for poisoning the writer without double-wrapping
 /// an error that already carries a [`FenceReason`].
 fn writer_poison_for(context: &str, error: &Error) -> Error {
@@ -698,11 +688,7 @@ impl SharedWriterState {
                 );
                 guard.fail(&poison);
                 self.wal_flusher.poison(&poison);
-                if is_caller_data_error(&error) {
-                    Err(error)
-                } else {
-                    Err(poison)
-                }
+                Err(poison)
             }
         }
     }
@@ -2111,9 +2097,6 @@ impl ShardWriter {
                         );
                         batch_store.fail_blob_pack(&poison).await;
                         writer_state.wal_flusher.poison(&poison);
-                        if is_caller_data_error(&error) {
-                            return Err(error);
-                        }
                         return Err(poison);
                     }
                     return Err(error);
