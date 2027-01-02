@@ -165,8 +165,11 @@ impl DirectoryNamespace {
         page_token: Option<String>,
         limit: Option<i32>,
     ) -> Option<String> {
-        // Sort alphabetically for consistent ordering
+        // Sort and deduplicate names before computing page boundaries. The
+        // manifest and directory listing can expose the same logical table name
+        // at different locations.
         names.sort();
+        names.dedup();
 
         // Apply page_token filtering (start_after semantics)
         if let Some(start_after) = page_token {

@@ -8,7 +8,7 @@ use lance_io::storage::Storage;
 use lance_table::format::{IndexMetadata, Manifest};
 use lance_table::io::commit::InitialHistoryLock;
 use lance_table::system_index::is_system_index;
-use lance_table::transaction::Operation;
+use lance_table::transaction::{Operation, Transaction};
 use roaring::RoaringBitmap;
 
 use crate::Table;
@@ -44,6 +44,18 @@ pub trait CommitIndexHook: Send + Sync {
         None
     }
 
+    /// Whether two serialized vector index detail payloads represent compatible
+    /// logical vector configurations for disjoint untagged `CreateIndex`
+    /// rebasing. Implementations must fail closed on non-vector, legacy,
+    /// malformed, or unrecognized payloads and ignore per-segment routing
+    /// fingerprints.
+    #[doc(hidden)]
+    fn vector_details_compatibility_predicate(
+        &self,
+    ) -> fn(&prost_types::Any, &prost_types::Any) -> bool {
+        |_, _| false
+    }
+
     /// Fill in legacy details when they can be inferred from the index files.
     /// Leave indices whose details are unknown or unreadable alone.
     async fn infer_legacy_details(&self, table: &Table, indices: &mut [IndexMetadata]);
@@ -51,6 +63,12 @@ pub trait CommitIndexHook: Send + Sync {
     /// Recover fragment coverage from a user index's files.
     async fn recover_coverage(&self, table: &Table, index: &IndexMetadata)
     -> Result<RoaringBitmap>;
+
+    /// Called once per commit, before its first attempt, with the table at
+    /// the version the transaction read. Checks an attempt would otherwise
+    /// start from scratch can be begun here, outside the retry timeout and
+    /// the first-attempt time that sizes the retry backoff.
+    async fn prepare_new_segments(&self, _read: &Table, _transaction: &Transaction) {}
 
     /// Check the segments created by the operation against the candidate
     /// manifest, resolving newly added fields and bases through that manifest.

@@ -25,7 +25,7 @@ use datafusion::{
     execution::{
         TaskContext,
         context::{SessionConfig, SessionContext},
-        memory_pool::{MemoryLimit, PeakRecordingPool},
+        memory_pool::{MemoryLimit, MemoryPool, PeakRecordingPool},
         runtime_env::RuntimeEnv,
     },
     logical_expr::LogicalPlan,
@@ -46,6 +46,11 @@ pub use lance_datafusion_exec::exec::{
     HardCapBatchSizeExec, LanceExecutionOptions, OneShotExec, OperatorMetrics, RecordBatchExec,
     StrictBatchSizeExec, collect_execution_metrics, collect_operator_metrics,
     execute_plan_with_context, execute_plan_with_diagnostics, into_single_partition,
+};
+#[doc(hidden)]
+pub use lance_datafusion_exec::exec::{
+    execute_plan_with_pool, new_runtime_env_with_pool, new_scalar_build_memory_pool,
+    new_task_context_with_pool, new_tracked_memory_pool, resolve_scalar_pool_bytes,
 };
 use lance_datafusion_exec::exec::{new_runtime_env, new_session_config, track_execution_memory};
 
@@ -337,6 +342,29 @@ pub fn get_task_context(
     // the whole state (every function map, rule list and option) only to drop
     // it, which is a measurable share of CPU for short queries.
     let task_ctx = track_execution_memory(TaskContext::from(session_ctx), options);
+    let Some(batch_size) = options.validated_batch_size()? else {
+        return Ok(Arc::new(task_ctx));
+    };
+    let batch_size = ConfigNonZeroUsize::try_new(batch_size).map_err(|_| {
+        Error::invalid_input(format!(
+            "LanceExecutionOptions.batch_size must be greater than 0, got {batch_size}"
+        ))
+    })?;
+    let mut session_config = task_ctx.session_config().clone();
+    session_config.options_mut().execution.batch_size = batch_size;
+    Ok(Arc::new(task_ctx.with_session_config(session_config)))
+}
+
+/// Build a task context with Lance functions registered, sharing an existing
+/// `memory_pool` without wrapping it in a second [`PeakRecordingPool`].
+#[doc(hidden)]
+pub fn new_session_task_context_with_pool(
+    options: &LanceExecutionOptions,
+    memory_pool: Arc<dyn MemoryPool>,
+) -> Result<Arc<TaskContext>> {
+    let runtime = new_runtime_env_with_pool(options, memory_pool);
+    let session_ctx = new_session_context_with_runtime(options, runtime);
+    let task_ctx = TaskContext::from(&session_ctx);
     let Some(batch_size) = options.validated_batch_size()? else {
         return Ok(Arc::new(task_ctx));
     };

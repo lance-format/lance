@@ -176,10 +176,7 @@ impl Scanner {
             TrackTotalHits::UpTo(cap) => cap.get(),
             _ => u64::MAX,
         };
-        let targets = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+        let targets = self.load_target_fragments().await?;
         let mut residual: RoaringBitmap = targets.iter().map(|f| f.id as u32).collect();
         // Ambiguous, overlay-affected and legacy fragments are verified against
         // visible values, so there is no cross-segment set of visited row IDs.
@@ -219,6 +216,7 @@ impl Scanner {
                 let stored_ref = stored.as_slice();
                 let schedulers = IndexReadSchedulers::default();
                 let schedulers_ref = &schedulers;
+                let live = self.dataset.load_all_fragments().await?;
                 let wave_size = match mode {
                     TrackTotalHits::UpTo(_) => cap_concurrency,
                     _ => cap_concurrency.saturating_mul(4).max(cap_concurrency),
@@ -269,7 +267,10 @@ impl Scanner {
                                 if id != hi.fragment_id() || !owned.contains(id) {
                                     return None;
                                 }
-                                let fragment = self.dataset.find_fragment(u64::from(id))?;
+                                // Missing one in an unsorted legacy list only skips this shortcut.
+                                let id = u64::from(id);
+                                let position = live.partition_point(|fragment| fragment.id < id);
+                                let fragment = live.get(position).filter(|f| f.id == id)?;
                                 if hi.row_offset() as usize >= fragment.physical_rows? {
                                     return None;
                                 }
@@ -424,10 +425,7 @@ impl Scanner {
         context: Arc<TaskContext>,
     ) -> Result<u64> {
         let mut scope = self.clone();
-        let targets = self
-            .fragments
-            .as_deref()
-            .unwrap_or_else(|| self.dataset.fragments());
+        let targets = self.load_target_fragments().await?;
         scope.with_fragments(
             targets
                 .iter()
@@ -481,24 +479,23 @@ async fn build_wave_unfiltered_masks(
     primary_io_parallelism: usize,
 ) -> Result<Vec<Arc<RowAddrMask>>> {
     let trust_physical_rows = dataset.manifest.writer_version.is_some();
-    let mut needs_io = BTreeSet::new();
+    let mut wave = Vec::with_capacity(wave_owned.len());
     for owned in wave_owned {
-        for frag_id in owned.iter() {
-            let Some(fragment) = dataset.find_fragment(u64::from(frag_id)) else {
-                continue;
-            };
-            if fragment.deletion_file.is_some()
+        let ids: Vec<u64> = owned.iter().map(u64::from).collect();
+        wave.push(dataset.load_fragments(&ids).await?);
+    }
+    let needs_io: Vec<u32> = wave
+        .iter()
+        .flatten()
+        .flatten()
+        .filter(|fragment| {
+            fragment.deletion_file.is_some()
                 || !trust_physical_rows
                 || fragment.physical_rows.is_none()
-            {
-                needs_io.insert(frag_id);
-            }
-        }
-    }
-    let fragments_needing_io: Vec<_> = needs_io
-        .into_iter()
-        .filter_map(|frag_id| dataset.get_fragment(frag_id as usize))
+        })
+        .map(|fragment| fragment.id as u32)
         .collect();
+    let fragments_needing_io = dataset.load_file_fragments_by_ids(&needs_io, false).await?;
     let fetched: HashMap<u32, RoaringBitmap> = if fragments_needing_io.is_empty() {
         HashMap::new()
     } else {
@@ -518,13 +515,11 @@ async fn build_wave_unfiltered_masks(
             .await?
     };
 
-    let mut masks = Vec::with_capacity(wave_owned.len());
-    for owned in wave_owned {
+    let mut masks = Vec::with_capacity(wave.len());
+    for fragments in &wave {
         let mut allowed = RowAddrTreeMap::new();
-        for frag_id in owned.iter() {
-            let Some(fragment) = dataset.find_fragment(u64::from(frag_id)) else {
-                continue;
-            };
+        for fragment in fragments.iter().flatten() {
+            let frag_id = fragment.id as u32;
             if let Some(live_rows) = fetched.get(&frag_id) {
                 allowed.insert_bitmap(frag_id, live_rows.clone());
             } else if let Some(num_rows) = trust_physical_rows

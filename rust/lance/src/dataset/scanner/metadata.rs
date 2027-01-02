@@ -416,11 +416,11 @@ impl Scanner {
             ));
         }
         if let Some(fragments) = &self.fragments {
+            let ids: Vec<u64> = fragments.iter().map(|fragment| fragment.id).collect();
+            let current = self.dataset.load_fragments(&ids).await?;
             let mut seen = std::collections::HashSet::new();
-            for fragment in fragments {
-                if !seen.insert(fragment.id)
-                    || self.dataset.find_fragment(fragment.id) != Some(fragment)
-                {
+            for (fragment, current) in fragments.iter().zip(&current) {
+                if !seen.insert(fragment.id) || current.as_deref() != Some(fragment) {
                     return Err(MetadataExecutionError::UnsupportedMetadata(
                         "fragment scope must contain unique fragments from this read view".into(),
                     ));
@@ -504,12 +504,9 @@ impl Scanner {
             && scope.physical_row_addr_prefilter.is_none()
         {
             return Ok(async move {
-                let fragments = scope
-                    .fragments
-                    .as_deref()
-                    .unwrap_or(scope.dataset.fragments());
+                let fragments = scope.load_target_fragments().await?;
                 let mut count = 0;
-                for fragment in fragments {
+                for fragment in fragments.iter() {
                     count += match fragment.num_rows() {
                         Some(rows) => rows,
                         None => {

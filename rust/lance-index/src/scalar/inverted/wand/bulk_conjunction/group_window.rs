@@ -27,12 +27,11 @@ use crate::scalar::inverted::search_memory::{reserve_bytes, reserve_vec};
 use crate::scalar::inverted::wand::bounds::{
     next_up_f32, score_sum_cannot_compete, score_sum_upper_bound_factor, widened_score_sum,
 };
-use crate::scalar::inverted::wand::collector::TopKCollector;
 use crate::scalar::inverted::wand::conjunction::member_split_rule;
 use crate::scalar::inverted::wand::doc_source::{DocCandidate, WandDocuments};
 use crate::scalar::inverted::wand::posting::PostingIterator;
 use crate::scalar::inverted::wand::{TERMINATED_DOC_ID, Wand};
-use crate::scalar::inverted::{DocInfo, FtsSearchMemory, PostingList, RawDocInfo};
+use crate::scalar::inverted::{DocInfo, FtsSearchMemory, QueryPosting, RawDocInfo};
 
 use super::clause_score;
 
@@ -152,7 +151,31 @@ impl GroupAccumulator {
         base: u32,
         end: u64,
     ) {
-        let PostingList::Compressed(ref list) = member.list else {
+        if let QueryPosting::Singleton(ref singleton) = member.list {
+            if member.current_doc_id().is_some_and(|doc| doc < end) {
+                member.block_idx = 0;
+                let bound = member.block_max_score(scorer);
+                debug_assert!(
+                    singleton.doc_id >= base,
+                    "a member is moved to the window first"
+                );
+                let slot = (singleton.doc_id - base) as u16;
+                self.slots.push(slot);
+                self.freqs.push(singleton.frequency);
+                if self.non_essential != 0 {
+                    self.bounds.push(bound);
+                }
+                let slot = usize::from(slot);
+                self.members_on[slot] |= bit;
+                self.bound_sums[slot] += f64::from(bound);
+                self.occupied[slot / 64] |= 1 << (slot % 64);
+                member.index = 1;
+                member.block_idx = 0;
+                member.current_doc = None;
+            }
+            return;
+        }
+        let QueryPosting::Compressed(ref list) = member.list else {
             unreachable!("a window group's members are compressed");
         };
         let shift = list.block_shift();
@@ -504,14 +527,7 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
         )?;
         let num_docs = (self.documents.len() as u64).max(1);
         let upper_bound_factor = score_sum_upper_bound_factor(num_lists);
-        let mut candidates = TopKCollector::new_with_search_after(
-            limit,
-            std::cmp::min(limit, BLOCK_SIZE * 10),
-            self.search_after,
-            self.tiebreak_coordinates,
-            self.memory,
-            self.candidate_memory,
-        );
+        let mut candidates = self.new_collector(limit, std::cmp::min(limit, BLOCK_SIZE * 10));
         let mut num_comparisons: usize = 0;
         let mut norm_k = None;
         let (mut split_misses, mut windows_to_skip) = (0_u32, 0_u32);
@@ -522,19 +538,31 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
             return Ok(vec![]);
         };
         'window: loop {
+            if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+                break;
+            }
             #[cfg(test)]
             {
                 self.and_window_stats.windows_sliced += 1;
             }
             self.raise_to_shared_floor(params.wand_factor);
+            if self.cursor_tie_prunes_remaining() {
+                break;
+            }
             if self.threshold > 0.0 {
                 target = self.and_advance_target(target);
+            }
+            if self.max_doc_id_exclusive.is_some_and(|max| target >= max) {
+                break;
             }
             // Past the last document: `TERMINATED_DOC_ID`, or a window end at 2^32.
             let Ok(base) = u32::try_from(target) else {
                 break;
             };
-            let end = (target + WINDOW_DOCS as u64).min(u64::from(u32::MAX) + 1);
+            let mut end = (target + WINDOW_DOCS as u64).min(u64::from(u32::MAX) + 1);
+            if let Some(max) = self.max_doc_id_exclusive {
+                end = end.min(max);
+            }
             // A window that does not split reads every member, so skipping the
             // test changes no result; a skipped window follows one that did not
             // split, whose test left every group's non-essential set empty.
@@ -745,9 +773,12 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
                         norm.1,
                         u64::from(doc),
                         pairs.iter().copied(),
-                    )? && let Some(kth) = candidates.kth_score_if_full()
+                    )? && self.on_candidate_inserted(&candidates, params.wand_factor)
                     {
-                        self.update_threshold(kth, params.wand_factor);
+                        for group in &mut groups {
+                            group.clear();
+                        }
+                        break 'window;
                     }
                 }
             }
@@ -767,6 +798,6 @@ impl<'a, S: Scorer, D: WandDocuments> Wand<'a, S, D> {
 
         metrics.record_comparisons(num_comparisons);
 
-        candidates.into_candidates(|key| self.documents.candidate_from_key(key))
+        self.finish_collector(candidates)
     }
 }

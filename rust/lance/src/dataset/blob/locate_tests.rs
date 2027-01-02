@@ -174,9 +174,12 @@ async fn test_blob_locator_locates_each_kind() {
         assert_eq!(file.uri(), uri, "{blob:?}");
     }
 
-    assert_eq!(locator.managed_base(None, row_addr).unwrap(), Some(1));
-    assert_eq!(locator.managed_base(Some(2), row_addr).unwrap(), Some(2));
-    let (sidecar_base, relative) = locator.sidecar(row_addr, 7).unwrap();
+    assert_eq!(locator.managed_base(None, row_addr).await.unwrap(), Some(1));
+    assert_eq!(
+        locator.managed_base(Some(2), row_addr).await.unwrap(),
+        Some(2)
+    );
+    let (sidecar_base, relative) = locator.sidecar(row_addr, 7).await.unwrap();
     assert_eq!(sidecar_base, Some(1));
     assert_eq!(
         Path::from_iter(base_root.parts().chain(relative.parts())),

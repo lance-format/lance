@@ -251,8 +251,9 @@ impl IndexDescriptionImpl {
                 "Unknown".to_string()
             };
 
-        let mut fragment_rows = HashMap::with_capacity(dataset.manifest.fragments.len());
-        for fragment in dataset.iter_fragments() {
+        let fragments = dataset.load_all_fragments().await?;
+        let mut fragment_rows = HashMap::with_capacity(fragments.len());
+        for fragment in fragments.iter() {
             fragment_rows.insert(
                 fragment.id as u32,
                 fragment_logical_rows_from_metadata(fragment)?,
@@ -585,13 +586,14 @@ async fn collect_segment_formats(
         .await?
         .iter()
         .any(lance_table::system_index::frag_reuse::metadata::is_tagged);
+    let live = ds.load_fragment_bitmap().await?;
     let mut num_segments_behind = 0;
     for metadata in metadatas {
         // A segment without live coverage has nothing to rebuild.
         let behind = segment_is_behind(&ds.manifest, metadata)
             && (tagged
                 || metadata
-                    .effective_fragment_bitmap(ds.fragment_bitmap())
+                    .effective_fragment_bitmap(&live)
                     .is_none_or(|coverage| !coverage.is_empty()));
         num_segments_behind += behind as usize;
         segment_formats.push(json!({
@@ -964,7 +966,7 @@ async fn gather_fragment_statistics(
         ));
     };
 
-    let num_unindexed_fragments = ds.fragments().len() - num_indexed_fragments;
+    let num_unindexed_fragments = ds.count_fragments() - num_indexed_fragments;
     let num_indexed_rows: usize = num_indexed_rows_per_delta.iter().sum();
 
     drop(indexed_fragments_per_delta);

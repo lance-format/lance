@@ -2,8 +2,9 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use std::{
+    collections::HashMap,
     ops::Range,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{Arc, Mutex, Weak, atomic::AtomicBool},
 };
 
 use arrow_schema::DataType;
@@ -36,9 +37,17 @@ enum PageInspectionError {
 }
 
 #[derive(Default)]
-struct DictionarySizing {
+struct PageSizingPolicy {
     force_selected_keys: bool,
     used_largest_entry: bool,
+    force_selected_plain_miniblocks: bool,
+    used_whole_page_plain_miniblock: bool,
+}
+
+impl PageSizingPolicy {
+    fn can_retry_narrower(&self) -> bool {
+        self.used_largest_entry || self.used_whole_page_plain_miniblock
+    }
 }
 
 impl From<PageInspectionError> for Error {
@@ -49,10 +58,34 @@ impl From<PageInspectionError> for Error {
     }
 }
 
+pub(super) struct CachedAdmittedRange {
+    bytes: Bytes,
+    _hold: Arc<dyn EncodingsIo>,
+}
+
+type InflightRangeCell = tokio::sync::OnceCell<CachedAdmittedRange>;
+type InflightRangeMap = HashMap<(u64, u64), Weak<InflightRangeCell>>;
+
+/// Per-reader in-flight single-flight cache of admitted prefetched metadata
+/// ranges (`chunk_metadata`). Stores only `Weak` pointers so all
+/// `PayloadReadBudget` reservations release immediately when the last
+/// overlapping admitted reader (and its returned batches) drops.
+#[derive(Default, Clone)]
+pub(super) struct AdmittedInflightRangeCache {
+    inflight: Arc<Mutex<InflightRangeMap>>,
+}
+
+impl std::fmt::Debug for AdmittedInflightRangeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmittedInflightRangeCache").finish()
+    }
+}
+
 #[derive(Default)]
 struct PrefetchedBuffers {
     entries: Vec<(Range<u64>, Bytes)>,
     holds: Vec<Arc<dyn EncodingsIo>>,
+    shared_holds: Vec<Arc<dyn Send + Sync>>,
 }
 
 impl PrefetchedBuffers {
@@ -89,6 +122,7 @@ impl PrefetchedBuffers {
             inner,
             entries: self.entries.into(),
             holds: self.holds.into(),
+            shared_holds: self.shared_holds.into(),
             batch_workspace,
         })
     }
@@ -99,6 +133,7 @@ struct PrefetchedRangesIo {
     inner: Arc<dyn EncodingsIo>,
     entries: Arc<[(Range<u64>, Bytes)]>,
     holds: Arc<[Arc<dyn EncodingsIo>]>,
+    shared_holds: Arc<[Arc<dyn Send + Sync>]>,
     batch_workspace: BatchDecodeWorkspace,
 }
 
@@ -131,6 +166,7 @@ impl PrefetchedRangesIo {
             inner,
             entries: self.entries.clone(),
             holds: self.holds.clone(),
+            shared_holds: self.shared_holds.clone(),
             batch_workspace: self.batch_workspace,
         })
     }
@@ -150,12 +186,13 @@ impl EncodingsIo for PrefetchedRangesIo {
     }
 
     fn decode_reservation(&self) -> Option<Arc<dyn Send + Sync>> {
-        if self.holds.is_empty() {
+        if self.holds.is_empty() && self.shared_holds.is_empty() {
             return self.inner.decode_reservation();
         }
         Some(Arc::new((
             self.inner.decode_reservation(),
             self.holds.clone(),
+            self.shared_holds.clone(),
         )))
     }
 
@@ -303,7 +340,7 @@ impl FileReader {
     ) -> Result<Option<Self>> {
         if !self.core.scheduler.has_payload_read_budget()
             || self.core.scheduler.decode_reservation().is_some()
-            || self.core.admitted_flat_scope.is_some()
+            || self.core.admitted_flat_scope().is_some()
         {
             return Ok(None);
         }
@@ -314,7 +351,7 @@ impl FileReader {
             return Err(unsupported_layout());
         }
         if let Some(reader) = self
-            .admit_flat_index_ranges_once(ranges, projection, DictionarySizing::default())
+            .admit_flat_index_ranges_once(ranges, projection, PageSizingPolicy::default())
             .await?
         {
             return Ok(Some(reader));
@@ -323,20 +360,22 @@ impl FileReader {
         self.admit_flat_index_ranges_once(
             ranges,
             projection,
-            DictionarySizing {
+            PageSizingPolicy {
                 force_selected_keys: true,
                 used_largest_entry: false,
+                force_selected_plain_miniblocks: true,
+                used_whole_page_plain_miniblock: false,
             },
         )
         .await
     }
 
-    // None asks the caller to retry a refused aggregate with selected keys.
+    // None asks the caller to retry a refused aggregate with tighter selected-page sizing.
     async fn admit_flat_index_ranges_once(
         &self,
         ranges: &[Range<usize>],
         projection: &ReaderProjection,
-        mut dictionary_sizing: DictionarySizing,
+        mut policy: PageSizingPolicy,
     ) -> Result<Option<Self>> {
         let fields = &projection.schema.fields;
         if fields.len() != projection.column_indices.len() {
@@ -393,6 +432,13 @@ impl FileReader {
             }
         }
 
+        let batch_workspace = batch_decode_workspace(fields.iter().map(|field| field.data_type()))?;
+        let min_batch_bytes = batch_workspace
+            .scratch
+            .checked_add(batch_workspace.retained)
+            .ok_or_else(unsupported_layout)?;
+        let mut touched_pages = 0u64;
+        let mut touched_encoded_sum = 0u64;
         let mut prefetched = PrefetchedBuffers::default();
         for (field, &physical) in fields.iter().zip(&projection.column_indices) {
             let (leaf, list) = match (field.logical_type.as_str(), field.children.as_slice()) {
@@ -448,16 +494,52 @@ impl FileReader {
                     })
                     .collect();
                 if !page_ranges.is_empty() {
+                    touched_pages = touched_pages
+                        .checked_add(1)
+                        .ok_or_else(unsupported_layout)?;
+                    let page_encoded = page
+                        .buffer_offsets_and_sizes
+                        .iter()
+                        .try_fold(0u64, |total, &(_, size)| {
+                            total.checked_add(size).ok_or_else(unsupported_layout)
+                        })?;
+                    touched_encoded_sum = touched_encoded_sum
+                        .checked_add(page_encoded)
+                        .ok_or_else(unsupported_layout)?;
                     let page_selected_rows = ranges.iter().fold(0u64, |sum, range| {
                         let lo = (range.start as u64).max(start);
                         let hi = (range.end as u64).min(end);
                         sum.saturating_add(hi.saturating_sub(lo))
                     });
+                    let is_selected_plain_miniblock = !list
+                        && is_selected_plain_fixed_miniblock_page(page, &data_type, &page_ranges);
+                    // On large plain fixed-width mini-block pages (> 1 MiB encoded),
+                    // sparse selections (< 50% of page rows) go directly to
+                    // selected-chunk sizing instead of reserving the whole page
+                    // (avoiding hundreds of MiB of transient pool reservations per
+                    // concurrent read while reusing prefetched `chunk_metadata`
+                    // with zero extra I/O).
+                    const SPARSE_DIRECT_MINIBLOCK_PAGE_BYTES: u64 = 1024 * 1024;
+                    let direct_selected_miniblock = is_selected_plain_miniblock
+                        && (policy.force_selected_plain_miniblocks
+                            || (page_encoded > SPARSE_DIRECT_MINIBLOCK_PAGE_BYTES
+                                && page_selected_rows.saturating_mul(2) < page.num_rows));
                     let bytes = if list {
                         list_page_workspace(page, &data_type)?
+                    } else if direct_selected_miniblock {
+                        self.admit_selected_plain_miniblock_page(
+                            page,
+                            &data_type,
+                            &page_ranges,
+                            page_selected_rows,
+                            min_batch_bytes,
+                            &mut prefetched,
+                        )
+                        .await?
                     } else if let Some(plain_bytes) =
                         try_plain_page_workspace(page, &data_type, &page_ranges)?
                     {
+                        policy.used_whole_page_plain_miniblock |= is_selected_plain_miniblock;
                         plain_bytes
                     } else {
                         self.admit_compressed_flat_page(
@@ -466,7 +548,7 @@ impl FileReader {
                             &page_ranges,
                             page_selected_rows,
                             &mut prefetched,
-                            &mut dictionary_sizing,
+                            &mut policy,
                         )
                         .await?
                     };
@@ -499,10 +581,41 @@ impl FileReader {
         workspace = workspace
             .checked_add(scope_bytes)
             .ok_or_else(unsupported_layout)?;
+        // When Pass 1 used the whole-page plain mini-block overestimate, verify
+        // that downstream batch-assembly and worst-case intra-page physical I/O
+        // reservations (`2 * physical + logical <= 3 * encoded`) ALSO fit
+        // alongside `workspace`. Otherwise drop immediately to Pass 2 so larger
+        // pools never suffer a budget-inversion failure after Pass-1 admission.
+        if policy.used_whole_page_plain_miniblock {
+            let max_batches = touched_pages.max(1);
+            let batch_headroom = batch_workspace
+                .scratch
+                .checked_mul(max_batches.saturating_mul(2))
+                .and_then(|bytes| {
+                    bytes.checked_add(
+                        batch_workspace
+                            .retained
+                            .checked_mul(max_batches.saturating_add(1))?,
+                    )
+                })
+                .ok_or_else(unsupported_layout)?;
+            let io_headroom = touched_encoded_sum
+                .checked_mul(3)
+                .ok_or_else(unsupported_layout)?;
+            let probe_bytes = workspace
+                .checked_add(batch_headroom)
+                .and_then(|bytes| bytes.checked_add(io_headroom))
+                .ok_or_else(unsupported_layout)?;
+            match self.with_decode_budget(probe_bytes) {
+                Ok(Some(probe)) => drop(probe),
+                Ok(None) => return Err(unsupported_layout()),
+                Err(_) => return Ok(None),
+            }
+        }
         let mut reader = match self.with_decode_budget(workspace) {
             Ok(Some(reader)) => reader,
             Ok(None) => return Err(unsupported_layout()),
-            Err(_) if dictionary_sizing.used_largest_entry => return Ok(None),
+            Err(_) if policy.can_retry_narrower() => return Ok(None),
             Err(error) => return Err(error),
         };
         let scope = Arc::new(AdmittedFlatReadScope {
@@ -519,10 +632,9 @@ impl FileReader {
         reader.core.page_pool = Arc::new(StructuralPageSchedulerPool::new_with_file_scoped_cache(
             no_cache,
         ));
-        let batch_workspace = batch_decode_workspace(fields.iter().map(|field| field.data_type()))?;
         let scheduler = prefetched.into_io(reader.core.scheduler.clone(), batch_workspace);
         reader = reader.with_scheduler(scheduler);
-        reader.core.admitted_flat_scope = Some(scope);
+        reader.core.set_admitted_flat_scope(scope);
         Ok(Some(reader))
     }
 
@@ -604,6 +716,153 @@ impl FileReader {
         Ok(())
     }
 
+    /// Prefetch a single immutable metadata range (`chunk_metadata`), sharing
+    /// the admitted buffer single-flight across overlapping concurrent reads
+    /// on the same `FileReader` while releasing its `PayloadReadBudget` hold
+    /// immediately once the last overlapping admitted reader drops.
+    async fn prefetch_shared_admitted_range(
+        &self,
+        prefetched: &mut PrefetchedBuffers,
+        range: Range<u64>,
+        priority: u64,
+    ) -> Result<()> {
+        if range.is_empty() || prefetched.contains(&range) {
+            return Ok(());
+        }
+        let vec_bytes = (4 * std::mem::size_of::<(Range<u64>, Bytes)>()
+            + std::mem::size_of::<Arc<dyn Send + Sync>>()
+            + 256) as u64;
+        let vec_hold = self
+            .core
+            .scheduler
+            .with_decode_budget(vec_bytes)?
+            .ok_or_else(unsupported_layout)?;
+
+        let key = (range.start, range.end);
+        let cell = {
+            let mut map = self
+                .core
+                .admitted_inflight_ranges()
+                .inflight
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            map.retain(|_, weak| weak.strong_count() > 0);
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let cell = Arc::new(tokio::sync::OnceCell::new());
+                map.insert(key, Arc::downgrade(&cell));
+                cell
+            }
+        };
+
+        let cached = cell
+            .get_or_try_init(|| async {
+                let len = range.end - range.start;
+                let hold = self
+                    .core
+                    .scheduler
+                    .with_decode_budget(len)?
+                    .ok_or_else(unsupported_layout)?;
+                let mut buffers = self
+                    .core
+                    .scheduler
+                    .submit_request(vec![range.clone()], priority)
+                    .await?;
+                if buffers.len() != 1 {
+                    return Err(Error::internal(
+                        "admitted index range read returned mismatched buffer count",
+                    ));
+                }
+                let bytes = buffers.pop().ok_or_else(|| {
+                    Error::internal("admitted index range read returned empty buffer vec")
+                })?;
+                if bytes.len() as u64 != len {
+                    return Err(Error::corrupt_file_named(
+                        "index_page",
+                        "short read during admitted index inspection",
+                    ));
+                }
+                Ok::<_, Error>(CachedAdmittedRange { bytes, _hold: hold })
+            })
+            .await?;
+
+        prefetched
+            .entries
+            .try_reserve(1)
+            .map_err(|_| unsupported_layout())?;
+        prefetched
+            .holds
+            .try_reserve(1)
+            .map_err(|_| unsupported_layout())?;
+        prefetched
+            .shared_holds
+            .try_reserve(1)
+            .map_err(|_| unsupported_layout())?;
+        prefetched.entries.push((range, cached.bytes.clone()));
+        prefetched.holds.push(vec_hold);
+        prefetched.shared_holds.push(cell as Arc<dyn Send + Sync>);
+        Ok(())
+    }
+
+    /// Tighten plain fixed-width mini-block admission when the zero-I/O
+    /// whole-page bound (plus downstream I/O and batch headroom) did not fit
+    /// the caller's pool. Prefetches only the page's chunk metadata (reused by
+    /// `MiniBlockScheduler::initialize`) and delegates touched-chunk + codec
+    /// scratch sizing directly to `lance-encoding`'s
+    /// `bounded_page_ranges_decode_bytes`.
+    async fn admit_selected_plain_miniblock_page(
+        &self,
+        page: &PageInfo,
+        data_type: &DataType,
+        page_ranges: &[Range<u64>],
+        page_selected_rows: u64,
+        min_batch_bytes: u64,
+        prefetched: &mut PrefetchedBuffers,
+    ) -> Result<u64> {
+        let PageEncoding::Structural(layout) = &page.encoding else {
+            return Err(unsupported_layout());
+        };
+        let Some(Layout::MiniBlockLayout(layout)) = &layout.layout else {
+            return Err(unsupported_layout());
+        };
+        let width = data_type.primitive_width().ok_or_else(unsupported_layout)? as u64;
+        let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, layout)?;
+        if buffers.num_chunks() > page.num_rows {
+            return Err(unsupported_layout());
+        }
+        // Refuse before issuing chunk-metadata I/O when even a zero-I/O lower
+        // bound (batch handoff + selected output + staging) exceeds the budget.
+        let min_floor = page_selected_rows
+            .checked_add(1)
+            .and_then(|rows| rows.checked_mul((width + 1) * 3))
+            .and_then(|bytes| bytes.checked_add(min_batch_bytes))
+            .ok_or_else(unsupported_layout)?;
+        let probe = self
+            .core
+            .scheduler
+            .with_decode_budget(min_floor)?
+            .ok_or_else(unsupported_layout)?;
+        drop(probe);
+
+        let (meta_start, meta_size) = buffers.chunk_metadata;
+        let meta_end = meta_start
+            .checked_add(meta_size)
+            .ok_or_else(unsupported_layout)?;
+        self.prefetch_shared_admitted_range(prefetched, meta_start..meta_end, page.priority)
+            .await?;
+        let (scratch, output) = self.measure_page_with_budget(
+            data_type,
+            page,
+            page_ranges,
+            0,
+            prefetched,
+            PageDecodeSizing::Conservative,
+            true,
+        )?;
+        scratch.checked_add(output).ok_or_else(unsupported_layout)
+    }
+
     async fn admit_compressed_flat_page(
         &self,
         page: &PageInfo,
@@ -611,7 +870,7 @@ impl FileReader {
         page_ranges: &[Range<u64>],
         page_selected_rows: u64,
         prefetched: &mut PrefetchedBuffers,
-        dictionary_sizing: &mut DictionarySizing,
+        dictionary_sizing: &mut PageSizingPolicy,
     ) -> Result<u64> {
         let PageEncoding::Structural(layout) = &page.encoding else {
             return Err(unsupported_layout());
@@ -677,6 +936,7 @@ impl FileReader {
                         encoded,
                         prefetched,
                         PageDecodeSizing::Conservative,
+                        false,
                     ) {
                         Ok((scratch, output)) => {
                             dictionary_sizing.used_largest_entry |= can_refine;
@@ -738,6 +998,7 @@ impl FileReader {
                         encoded,
                         prefetched,
                         sizing,
+                        false,
                     )
                 };
                 let (scratch, output) = if can_refine
@@ -831,6 +1092,7 @@ impl FileReader {
                     } else {
                         PageDecodeSizing::Conservative
                     },
+                    false,
                 )?;
                 let decode_range_workspace = (page_ranges.len() as u64)
                     .checked_mul(512)
@@ -848,6 +1110,7 @@ impl FileReader {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn measure_page_with_budget(
         &self,
         data_type: &DataType,
@@ -856,6 +1119,7 @@ impl FileReader {
         encoded: u64,
         prefetched: &PrefetchedBuffers,
         sizing: PageDecodeSizing,
+        selected_rows_only: bool,
     ) -> std::result::Result<(u64, u64), PageInspectionError> {
         let measure = |trial| {
             bounded_page_ranges_decode_bytes_with_sizing(
@@ -869,7 +1133,7 @@ impl FileReader {
             )
         };
         let row_bytes = data_type.primitive_width().map_or(24, |w| w as u64 + 1);
-        let rows = if sizing == PageDecodeSizing::FullZipFsstFrames {
+        let rows = if selected_rows_only || sizing == PageDecodeSizing::FullZipFsstFrames {
             page_ranges
                 .iter()
                 .map(|range| range.end - range.start)
@@ -954,6 +1218,38 @@ pub(super) fn is_inspection_budget_error(err: &Error, trial: u64) -> bool {
         return true;
     }
     false
+}
+
+fn is_selected_plain_fixed_miniblock_page(
+    page: &PageInfo,
+    data_type: &DataType,
+    page_ranges: &[Range<u64>],
+) -> bool {
+    if page_ranges == [0..page.num_rows] {
+        return false;
+    }
+    let Some(width) = data_type.primitive_width() else {
+        return false;
+    };
+    let bits = width as u64 * 8;
+    let PageEncoding::Structural(layout) = &page.encoding else {
+        return false;
+    };
+    matches!(
+        &layout.layout,
+        Some(Layout::MiniBlockLayout(layout))
+            if layout.num_items == page.num_rows
+                && layout.num_buffers == 1
+                && layout.rep_compression.is_none()
+                && layout.def_compression.as_ref().is_none_or(plain_levels)
+                && layout.dictionary.is_none()
+                && layout.repetition_index_depth == 0
+                && flat_item_layer(&layout.layers)
+                && layout
+                    .value_compression
+                    .as_ref()
+                    .is_some_and(|codec| plain_codec(codec, Some(bits)))
+    )
 }
 
 fn try_plain_page_workspace(
@@ -3623,10 +3919,854 @@ mod tests {
             inner: Arc::new(StubIo),
             entries: Arc::from([]),
             holds: Arc::from([]),
+            shared_holds: Arc::from([]),
             batch_workspace: batch_decode_workspace([DataType::Int32]).unwrap(),
         });
         assert!(io.has_payload_read_budget());
         assert!(io.supports_whole_page_reads());
         assert_eq!(io.max_iop_size(), Some(64 * 1024 * 1024));
+    }
+
+    #[tokio::test]
+    async fn admits_sparse_plain_miniblock_read_under_tight_budget_via_selected_chunks() {
+        use arrow_array::UInt64Array;
+
+        const N: usize = 262_144;
+        let fs = FsFixture::default();
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "_rowaddr",
+            DataType::UInt64,
+            false,
+        )]));
+        let values: Vec<u64> = (0..N as u64).map(|i| (1u64 << 32) + i * 3 + 7).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(values.clone())) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        // Whole-page Pass-1 bound for a 262,144-row UInt64 page is > 15 MiB;
+        // Pass-2 selected-chunk sizing must admit sparse reads within 128 KiB.
+        let tight = CountingBudget::new(128 << 10);
+        let file = fs
+            .scheduler
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                tight.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = FileReader::try_open(
+            file,
+            None,
+            Arc::<DecoderPlugins>::default(),
+            &LanceCache::no_cache(),
+            FileReaderOptions::default(),
+        )
+        .await
+        .unwrap();
+        let projection = ReaderProjection {
+            schema: reader.schema().clone(),
+            column_indices: vec![0],
+        };
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        assert!(
+            try_plain_page_workspace(page, &DataType::UInt64, &[7..8])
+                .unwrap()
+                .unwrap()
+                > (1 << 20),
+            "Pass-1 whole-page bound must exceed 1 MiB so Pass-2 selected-chunk path is exercised"
+        );
+
+        let ranges = [7..8, 100_000..100_004];
+        let admitted = reader
+            .admit_flat_index_ranges(&ranges, &projection)
+            .await
+            .unwrap()
+            .expect("Pass-2 selected-chunk admission must succeed within 128 KiB");
+        let batches: Vec<RecordBatch> = admitted
+            .read_stream_projected(
+                ReadBatchParams::Ranges(Arc::from([7..8, 100_000..100_004])),
+                16,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        let actual = arrow_select::concat::concat_batches(&batches[0].schema(), &batches).unwrap();
+        let actual_vals = actual
+            .column(0)
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values();
+        let expected: Vec<u64> = [7usize, 100_000, 100_001, 100_002, 100_003]
+            .into_iter()
+            .map(|i| values[i])
+            .collect();
+        assert_eq!(actual_vals, expected.as_slice());
+
+        drop((actual, batches, admitted, reader));
+        for _ in 0..50 {
+            if tight.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(tight.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn refuses_dictionary_encoded_u64_page_exceeding_tight_budget() {
+        use arrow_array::UInt64Array;
+
+        // 65,536 distinct 64-bit values repeated 8x (524,288 rows) produces a
+        // V2.2 dictionary-encoded UInt64 MiniBlock page whose dictionary alone
+        // is 512 KiB (> 320 KiB tight budget).
+        const DISTINCT: usize = 65_536;
+        const REPEATS: usize = 8;
+        const N: usize = DISTINCT * REPEATS;
+        let fs = FsFixture::default();
+        let mut meta = HashMap::new();
+        meta.insert(
+            STRUCTURAL_ENCODING_META_KEY.to_string(),
+            STRUCTURAL_ENCODING_MINIBLOCK.to_string(),
+        );
+        let field = Field::new("_rowaddr", DataType::UInt64, false).with_metadata(meta);
+        let schema = Arc::new(Schema::new(vec![field]));
+        let values: Vec<u64> = (0..N)
+            .map(|i| {
+                let k = (i % DISTINCT) as u64;
+                k.wrapping_mul(0x9E37_79B9_7F4A_7C15) | (1u64 << 63)
+            })
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(values.clone())) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let open_with_budget = |limit: u64| {
+            let fs_path = fs.tmp_path.clone();
+            let scheduler = fs.scheduler.clone();
+            async move {
+                let budget = CountingBudget::new(limit);
+                let file = scheduler
+                    .open_file_with_payload_read_budget(
+                        &fs_path,
+                        0,
+                        &CachedFileSize::unknown(),
+                        budget.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let reader = FileReader::try_open(
+                    file,
+                    None,
+                    Arc::<DecoderPlugins>::default(),
+                    &LanceCache::no_cache(),
+                    FileReaderOptions::default(),
+                )
+                .await
+                .unwrap();
+                (budget, reader)
+            }
+        };
+
+        // Tight 320 KiB budget MUST refuse before decoding the 512 KiB dictionary.
+        let (tight, reader) = open_with_budget(320 << 10).await;
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        assert!(
+            matches!(
+                &page.encoding,
+                PageEncoding::Structural(enc)
+                    if matches!(&enc.layout, Some(Layout::MiniBlockLayout(mb)) if mb.dictionary.is_some())
+            ),
+            "fixture must physically dictionary-encode the UInt64 column"
+        );
+        let projection = ReaderProjection {
+            schema: reader.schema().clone(),
+            column_indices: vec![0],
+        };
+        let err = reader
+            .admit_flat_index_ranges(&[7..8], &projection)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("test payload budget exhausted"),
+            "expected tight budget refusal on 512 KiB dictionary page, got: {err}"
+        );
+        drop(reader);
+        for _ in 0..50 {
+            if tight.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(tight.used(), 0);
+
+        // Ample 64 MiB budget MUST admit and decode exact singleton values.
+        let (ample, reader) = open_with_budget(64 << 20).await;
+        let admitted = reader
+            .admit_flat_index_ranges(&[7..8], &projection)
+            .await
+            .unwrap()
+            .expect("ample budget must admit dictionary-encoded UInt64 page");
+        let batches: Vec<RecordBatch> = admitted
+            .read_stream_projected(
+                ReadBatchParams::Range(7..8),
+                1,
+                1,
+                projection,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0]
+                .column(0)
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .value(0),
+            values[7]
+        );
+        drop((batches, admitted, reader));
+        for _ in 0..50 {
+            if ample.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(ample.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn partial_tail_inline_bitpacked_chunk_charges_simd_scratch_across_32_33_boundary() {
+        use arrow_array::UInt64Array;
+
+        let fs = FsFixture::default();
+        // 2 full 1,024-row chunks + 1 partial tail chunk of exactly 33 rows.
+        const TAIL_START: usize = 2048;
+        const N: usize = TAIL_START + 33;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "_rowaddr",
+            DataType::UInt64,
+            false,
+        )]));
+        let values: Vec<u64> = (0..N as u64).map(|i| i * 7 + 11).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(values.clone())) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let open_with_budget = |limit: u64| {
+            let fs_path = fs.tmp_path.clone();
+            let scheduler = fs.scheduler.clone();
+            async move {
+                let budget = CountingBudget::new(limit);
+                let file = scheduler
+                    .open_file_with_payload_read_budget(
+                        &fs_path,
+                        0,
+                        &CachedFileSize::unknown(),
+                        budget.clone(),
+                    )
+                    .await
+                    .unwrap();
+                let reader = FileReader::try_open(
+                    file,
+                    None,
+                    Arc::<DecoderPlugins>::default(),
+                    &LanceCache::no_cache(),
+                    FileReaderOptions::default(),
+                )
+                .await
+                .unwrap();
+                (budget, reader)
+            }
+        };
+
+        let (probe_budget, probe_reader) = open_with_budget(16 << 20).await;
+        let page = &probe_reader.metadata().column_infos[0].page_infos[0];
+        let PageEncoding::Structural(enc) = &page.encoding else {
+            panic!("expected structural page");
+        };
+        let Some(Layout::MiniBlockLayout(mb)) = &enc.layout else {
+            panic!("expected MiniBlockLayout");
+        };
+        assert!(
+            matches!(
+                mb.value_compression
+                    .as_ref()
+                    .and_then(|c| c.compression.as_ref()),
+                Some(Compression::InlineBitpacking(_))
+            ),
+            "fixture must physically inline-bitpack the UInt64 page"
+        );
+        let buffers = MiniBlockBuffers::try_new(&page.buffer_offsets_and_sizes, mb).unwrap();
+        assert_eq!(buffers.num_chunks(), 3);
+        let (meta_start, meta_size) = buffers.chunk_metadata;
+        let meta_bytes = probe_reader
+            .core
+            .scheduler
+            .submit_request(vec![meta_start..meta_start + meta_size], 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let (temp_32, out_32) = bounded_page_ranges_decode_bytes(
+            &DataType::UInt64,
+            page,
+            &[TAIL_START as u64..(TAIL_START + 32) as u64],
+            meta_size,
+            u64::MAX,
+            |r| {
+                assert_eq!(r, meta_start..meta_start + meta_size);
+                Ok(meta_bytes.clone())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let (temp_33, out_33) = bounded_page_ranges_decode_bytes(
+            &DataType::UInt64,
+            page,
+            &[TAIL_START as u64..(TAIL_START + 33) as u64],
+            meta_size,
+            u64::MAX,
+            |r| {
+                assert_eq!(r, meta_start..meta_start + meta_size);
+                Ok(meta_bytes.clone())
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let total_32 = temp_32 + out_32;
+        let total_33 = temp_33 + out_33;
+        // Crossing 32 -> 33 triggers `InlineBitpacking`'s 1024-element SIMD
+        // scratch (`1024 * 8 = 8,192 B`) even though the tail chunk only holds
+        // 33 logical values!
+        assert!(
+            total_33 >= total_32 + 7_500,
+            "33-row tail selection ({total_33} B) must charge full 1024-element SIMD scratch over 32-row sparse unpack ({total_32} B)"
+        );
+        drop((meta_bytes, probe_reader));
+        for _ in 0..50 {
+            if probe_budget.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(probe_budget.used(), 0);
+
+        // Verify BOTH (1) admission boundary strictly between `total_32` and
+        // `total_33` (32 rows admit, 33 rows refuse before decode) AND (2)
+        // end-to-end decode boundary (`total_32 + 10 KiB`: 32 rows fully decode
+        // while 33 rows refuse, and 64 KiB decodes all 33 rows identically!).
+        const BASE_LIMIT: u64 = 64 << 10;
+        let between_admit = total_32 + 2_048;
+        assert!(between_admit < total_33);
+        let between_decode = total_32 + 10_240;
+        let projection = |r: &FileReader| ReaderProjection {
+            schema: r.schema().clone(),
+            column_indices: vec![0],
+        };
+
+        // (1a) Admission-only boundary: 32 rows admit, 33 rows refuse before decode.
+        let (b32_adm, r32_adm) = open_with_budget(BASE_LIMIT).await;
+        let pin32_adm = b32_adm
+            .reserve(BASE_LIMIT - b32_adm.used() - between_admit)
+            .unwrap();
+        let p32_adm = projection(&r32_adm);
+        let adm32_only = r32_adm
+            .admit_flat_index_ranges(&[TAIL_START..TAIL_START + 32], &p32_adm)
+            .await
+            .unwrap()
+            .expect("32-row sparse unpack must admit under between_admit budget");
+        drop((adm32_only, pin32_adm, r32_adm));
+        for _ in 0..50 {
+            if b32_adm.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(b32_adm.used(), 0);
+
+        let (b33_tight, r33_tight) = open_with_budget(BASE_LIMIT).await;
+        let pin33 = b33_tight
+            .reserve(BASE_LIMIT - b33_tight.used() - between_admit)
+            .unwrap();
+        let p33_tight = projection(&r33_tight);
+        let err33 = r33_tight
+            .admit_flat_index_ranges(&[TAIL_START..TAIL_START + 33], &p33_tight)
+            .await
+            .unwrap_err();
+        assert!(
+            err33.to_string().contains("test payload budget exhausted"),
+            "33-row tail selection must refuse before decode when 8 KiB SIMD scratch does not fit, got: {err33}"
+        );
+        drop((pin33, r33_tight));
+        for _ in 0..50 {
+            if b33_tight.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(b33_tight.used(), 0);
+
+        // (1b) End-to-end decode boundary: 32 rows decode cleanly under
+        // `between_decode` while 33 rows refuse due to the +8 KiB SIMD scratch.
+        let (b32, r32) = open_with_budget(BASE_LIMIT).await;
+        let pin32 = b32
+            .reserve(BASE_LIMIT - b32.used() - between_decode)
+            .unwrap();
+        let p32 = projection(&r32);
+        let adm32 = r32
+            .admit_flat_index_ranges(&[TAIL_START..TAIL_START + 32], &p32)
+            .await
+            .unwrap()
+            .expect("32-row sparse unpack should admit under between_decode budget");
+        let got32: Vec<RecordBatch> = adm32
+            .read_stream_projected(
+                ReadBatchParams::Range(TAIL_START..TAIL_START + 32),
+                32,
+                1,
+                p32,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            got32[0]
+                .column(0)
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values(),
+            &values[TAIL_START..TAIL_START + 32]
+        );
+        drop((got32, adm32, pin32, r32));
+        for _ in 0..50 {
+            if b32.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(b32.used(), 0);
+
+        let (b33_dec, r33_dec) = open_with_budget(BASE_LIMIT).await;
+        let pin33_dec = b33_dec
+            .reserve(BASE_LIMIT - b33_dec.used() - between_decode)
+            .unwrap();
+        let p33_dec = projection(&r33_dec);
+        let res33 = async {
+            let adm = r33_dec
+                .admit_flat_index_ranges(&[TAIL_START..TAIL_START + 33], &p33_dec)
+                .await?
+                .expect("finite budget");
+            adm.read_stream_projected(
+                ReadBatchParams::Range(TAIL_START..TAIL_START + 33),
+                33,
+                1,
+                p33_dec,
+                FilterExpression::no_filter(),
+            )
+            .await?
+            .try_collect::<Vec<RecordBatch>>()
+            .await
+        }
+        .await;
+        let err33_dec = res33.unwrap_err();
+        assert!(
+            err33_dec
+                .to_string()
+                .contains("test payload budget exhausted"),
+            "33-row decode must refuse under between_decode budget, got: {err33_dec}"
+        );
+        drop((pin33_dec, r33_dec));
+        for _ in 0..50 {
+            if b33_dec.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(b33_dec.used(), 0);
+
+        // (2) Ample budget admits and decodes all 33 tail rows identically.
+        let (b33_ok, r33_ok) = open_with_budget(BASE_LIMIT).await;
+        let p33_ok = projection(&r33_ok);
+        let adm33 = r33_ok
+            .admit_flat_index_ranges(&[TAIL_START..TAIL_START + 33], &p33_ok)
+            .await
+            .unwrap()
+            .expect("33-row tail selection must admit once 8 KiB SIMD scratch fits");
+        let got33: Vec<RecordBatch> = adm33
+            .read_stream_projected(
+                ReadBatchParams::Range(TAIL_START..TAIL_START + 33),
+                33,
+                1,
+                p33_ok,
+                FilterExpression::no_filter(),
+            )
+            .await
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            got33[0]
+                .column(0)
+                .as_primitive::<arrow_array::types::UInt64Type>()
+                .values(),
+            &values[TAIL_START..TAIL_START + 33]
+        );
+        drop((got33, adm33, r33_ok));
+        for _ in 0..50 {
+            if b33_ok.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(b33_ok.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn selected_plain_miniblock_admission_is_monotonic_across_whole_page_boundary() {
+        use arrow_array::UInt64Array;
+
+        let fs = FsFixture::default();
+        // 16 chunks (16,384 rows): whole-page workspace is ~950 KiB while
+        // selected singleton workspace is ~20 KiB and encoded page is ~40 KiB.
+        const N: usize = 16_384;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "_rowaddr",
+            DataType::UInt64,
+            false,
+        )]));
+        let values: Vec<u64> = (0..N as u64).map(|i| i * 3 + 17).collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(values.clone())) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let try_singleton = |limit: u64| {
+            let fs_path = fs.tmp_path.clone();
+            let scheduler = fs.scheduler.clone();
+            let expected = values[7_000];
+            async move {
+                let budget = CountingBudget::new(limit);
+                let file = scheduler
+                    .open_file_with_payload_read_budget(
+                        &fs_path,
+                        0,
+                        &CachedFileSize::unknown(),
+                        budget.clone(),
+                    )
+                    .await?;
+                let reader = FileReader::try_open(
+                    file,
+                    None,
+                    Arc::<DecoderPlugins>::default(),
+                    &LanceCache::no_cache(),
+                    FileReaderOptions::default(),
+                )
+                .await?;
+                let projection = ReaderProjection {
+                    schema: reader.schema().clone(),
+                    column_indices: vec![0],
+                };
+                let admitted = reader
+                    .admit_flat_index_ranges(&[7_000..7_001], &projection)
+                    .await?
+                    .expect("finite budget must return admitted reader");
+                let batches: Vec<RecordBatch> = admitted
+                    .read_stream_projected(
+                        ReadBatchParams::Range(7_000..7_001),
+                        1,
+                        1,
+                        projection,
+                        FilterExpression::no_filter(),
+                    )
+                    .await?
+                    .try_collect()
+                    .await?;
+                assert_eq!(
+                    batches[0]
+                        .column(0)
+                        .as_primitive::<arrow_array::types::UInt64Type>()
+                        .value(0),
+                    expected
+                );
+                drop((batches, admitted, reader));
+                for _ in 0..50 {
+                    if budget.used() == 0 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                assert_eq!(budget.used(), 0);
+                Ok::<(), Error>(())
+            }
+        };
+
+        // Measure the exact whole-page Pass-1 workspace + open overhead so the
+        // sweep explicitly crosses the Pass-1 -> Pass-2 transition cliff.
+        let (whole_ws, open_used) = {
+            let budget = CountingBudget::new(64 << 20);
+            let file = fs
+                .scheduler
+                .open_file_with_payload_read_budget(
+                    &fs.tmp_path,
+                    0,
+                    &CachedFileSize::unknown(),
+                    budget.clone(),
+                )
+                .await
+                .unwrap();
+            let reader = FileReader::try_open(
+                file,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap();
+            let open_used = budget.used();
+            let page = &reader.metadata().column_infos[0].page_infos[0];
+            let whole = try_plain_page_workspace(page, &DataType::UInt64, &[7_000..7_001])
+                .unwrap()
+                .unwrap();
+            drop(reader);
+            (whole, open_used)
+        };
+
+        // Sweep from tight selected budget right across `open_used + whole_ws`
+        // (where a naive Pass-1 check would succeed and starve physical I/O!).
+        let mut limits = vec![
+            64 << 10,
+            128 << 10,
+            256 << 10,
+            open_used + whole_ws - (8 << 10),
+            open_used + whole_ws,
+            open_used + whole_ws + 512,
+            open_used + whole_ws + (4 << 10),
+            open_used + whole_ws + (16 << 10),
+            open_used + whole_ws + (64 << 10),
+            open_used + whole_ws + (256 << 10),
+            4 << 20,
+        ];
+        limits.sort_unstable();
+        limits.dedup();
+        let mut succeeded_at: Option<u64> = None;
+        for limit in limits {
+            match try_singleton(limit).await {
+                Ok(()) => {
+                    succeeded_at.get_or_insert(limit);
+                }
+                Err(err) => {
+                    assert!(
+                        succeeded_at.is_none(),
+                        "budget inversion detected: read succeeded at {} B but failed at larger limit {} B with: {err}",
+                        succeeded_at.unwrap(),
+                        limit
+                    );
+                }
+            }
+        }
+        assert!(
+            succeeded_at.is_some_and(|p| p <= 128 << 10),
+            "singleton plain miniblock read must succeed at <= 128 KiB, first succeeded at: {succeeded_at:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_sparse_selected_plain_miniblock_reads_share_chunk_metadata_single_flight_and_release_cleanly()
+     {
+        use arrow_array::UInt64Array;
+
+        let fs = FsFixture::default();
+        // 300,000 high-entropy u64 values produce a single > 1 MiB encoded V2.2
+        // plain fixed-width mini-block page, exercising direct selected-chunk
+        // admission (no whole-page Pass-1 pool spike) and single-flight
+        // `chunk_metadata` sharing across overlapping concurrent reads.
+        const N: usize = 300_000;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "row_id",
+            DataType::UInt64,
+            false,
+        )]));
+        let values: Vec<u64> = (0..N as u64)
+            .map(|i| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i >> 7))
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(UInt64Array::from(values.clone())) as ArrayRef],
+        )
+        .unwrap();
+        write_lance_file(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            &fs,
+            ConcreteFileVersion::V2_2,
+            FileWriterOptions::default(),
+        )
+        .await;
+
+        let budget = CountingBudget::new(64 << 20);
+        let file = fs
+            .scheduler
+            .open_file_with_payload_read_budget(
+                &fs.tmp_path,
+                0,
+                &CachedFileSize::unknown(),
+                budget.clone(),
+            )
+            .await
+            .unwrap();
+        let reader = Arc::new(
+            FileReader::try_open(
+                file,
+                None,
+                Arc::<DecoderPlugins>::default(),
+                &LanceCache::no_cache(),
+                FileReaderOptions::default(),
+            )
+            .await
+            .unwrap(),
+        );
+        let open_used = budget.used();
+        let page = &reader.metadata().column_infos[0].page_infos[0];
+        let page_encoded: u64 = page
+            .buffer_offsets_and_sizes
+            .iter()
+            .map(|&(_, sz)| sz)
+            .sum();
+        assert!(
+            page_encoded > 1024 * 1024,
+            "fixture page must exceed 1 MiB encoded to exercise direct sparse selection (got {page_encoded})"
+        );
+        let whole_ws = try_plain_page_workspace(page, &DataType::UInt64, &[0..256])
+            .unwrap()
+            .unwrap();
+        let projection = ReaderProjection {
+            schema: reader.schema().clone(),
+            column_indices: vec![0],
+        };
+
+        // Hold all 8 admitted readers simultaneously so `admitted_inflight_ranges`
+        // shares the single `chunk_metadata` buffer across all 8 readers.
+        let targets: Vec<Range<usize>> = (0..8)
+            .map(|i| {
+                let start = i * 32_768;
+                start..start + 256
+            })
+            .collect();
+        let _ = fs.storage.io_stats_incremental();
+        let admitted_readers = futures::future::try_join_all(targets.iter().map(|range| {
+            let reader = Arc::clone(&reader);
+            let projection = projection.clone();
+            let range = range.clone();
+            async move {
+                reader
+                    .admit_flat_index_ranges(std::slice::from_ref(&range), &projection)
+                    .await
+                    .map(|opt| opt.expect("finite budget must admit sparse chunk"))
+            }
+        }))
+        .await
+        .unwrap();
+        let meta_io = fs.storage.io_stats_incremental();
+        assert_eq!(
+            meta_io.read_iops, 1,
+            "8 overlapping sparse admissions must share 1 single-flight chunk_metadata read, got {} IOPs",
+            meta_io.read_iops
+        );
+        assert!(
+            budget.used() < open_used + whole_ws,
+            "8 concurrent sparse admissions must not spike to whole-page bound (used={}, open+whole={})",
+            budget.used(),
+            open_used + whole_ws
+        );
+
+        // Decode all 8 chunks and verify bit-exact values.
+        for (admitted, range) in admitted_readers.into_iter().zip(&targets) {
+            let batches: Vec<RecordBatch> = admitted
+                .read_stream_projected(
+                    ReadBatchParams::Range(range.clone()),
+                    256,
+                    1,
+                    projection.clone(),
+                    FilterExpression::no_filter(),
+                )
+                .await
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let col = batches[0]
+                .column(0)
+                .as_primitive::<arrow_array::types::UInt64Type>();
+            assert_eq!(col.values().as_ref(), &values[range.clone()]);
+        }
+
+        // Once all 8 admitted readers and batches drop, Weak cache entries drop
+        // immediately and pool usage returns to exact `open_used`.
+        for _ in 0..50 {
+            if budget.used() == open_used {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            budget.used(),
+            open_used,
+            "dropping all overlapping admitted readers must release shared chunk_metadata hold cleanly"
+        );
+        drop(reader);
+        for _ in 0..50 {
+            if budget.used() == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(budget.used(), 0);
     }
 }

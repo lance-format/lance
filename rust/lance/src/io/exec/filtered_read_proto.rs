@@ -774,7 +774,8 @@ fn range_from_proto(proto: &pb::U64Range) -> Range<u64> {
 async fn fragments_from_proto(fragment_ids: &[u64], dataset: &Dataset) -> Result<Vec<Fragment>> {
     // Duplicate IDs in legacy manifests must resolve to their first stored fragment,
     // and fragment_bitmap only indexes u32 IDs.
-    let ids_are_unique = dataset.fragment_bitmap().len() as usize == dataset.count_fragments();
+    let ids_are_unique =
+        dataset.load_fragment_bitmap().await?.len() as usize == dataset.count_fragments();
     if ids_are_unique && fragment_ids.iter().all(|&id| u32::try_from(id).is_ok()) {
         let loaded = dataset.table_view().load_fragments(fragment_ids).await?;
         return fragment_ids

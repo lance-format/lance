@@ -6,7 +6,7 @@ use arrow::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
 use arrow::record_batch::RecordBatchReader;
 use arrow_schema::{DataType, Schema as ArrowSchema};
-use jni::objects::{JByteArray, JIntArray, JMap, JValue, JValueGen};
+use jni::objects::{JByteArray, JIntArray, JMap, JValueGen};
 use jni::{
     JNIEnv,
     objects::{JClass, JLongArray, JObject, JString},
@@ -44,12 +44,7 @@ use crate::traits::{
     FromJObjectWithEnv, IntoJava, JLance, export_vec, import_vec, import_vec_from_method,
 };
 use crate::utils::{extract_storage_options, to_java_map, to_rust_map};
-use crate::{
-    block_on,
-    blocking_dataset::{BlockingDataset, NATIVE_DATASET},
-    traits::FromJString,
-    utils::extract_write_params,
-};
+use crate::{block_on, traits::FromJString, utils::extract_write_params};
 
 #[derive(Debug, Clone)]
 pub(crate) struct FragmentMergeResult {
@@ -88,7 +83,7 @@ fn inner_count_rows_native(
     fragment_id: jlong,
 ) -> Result<usize> {
     let dataset = clone_dataset(env, &jdataset)?;
-    let Some(fragment) = dataset.inner.get_fragment(fragment_id as usize) else {
+    let Some(fragment) = block_on(dataset.inner.load_file_fragment(fragment_id as usize))? else {
         return Err(Error::input_error(format!(
             "Fragment not found: {fragment_id}"
         )));
@@ -427,15 +422,11 @@ fn inner_delete_rows<'local>(
     row_indexes: JObject, // List<Integer>
 ) -> Result<JObject<'local>> {
     let fragment_id = fragment_id as usize;
-    let fragment = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        let Some(fragment) = dataset.inner.get_fragment(fragment_id) else {
-            return Err(Error::input_error(format!(
-                "Fragment not found: {fragment_id}"
-            )));
-        };
-        fragment
+    let dataset = clone_dataset(env, &jdataset)?;
+    let Some(fragment) = block_on(dataset.inner.load_file_fragment(fragment_id))? else {
+        return Err(Error::input_error(format!(
+            "Fragment not found: {fragment_id}"
+        )));
     };
 
     let indexes: Vec<u32> = env
@@ -496,11 +487,8 @@ fn inner_merge_column<'local>(
     right_on: JString,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
-    };
+    let dataset = clone_dataset(env, &jdataset)?;
+    let fragment_opt = block_on(dataset.inner.load_file_fragment(fragment_id as usize))?;
     let mut fragment = match fragment_opt {
         Some(fragment) => fragment,
         None => {
@@ -561,11 +549,8 @@ fn inner_update_column<'local>(
     right_on: JString,
     skip_null: bool,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
-    };
+    let dataset = clone_dataset(env, &jdataset)?;
+    let fragment_opt = block_on(dataset.inner.load_file_fragment(fragment_id as usize))?;
     let mut fragment = match fragment_opt {
         Some(fragment) => fragment,
         None => {
@@ -766,11 +751,8 @@ fn inner_add_columns_by_reader<'local>(
     batch_size: JObject,
     target_decimal_schema: JObject,
 ) -> Result<JObject<'local>> {
-    let fragment_opt = {
-        let dataset =
-            unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
-        dataset.inner.get_fragment(fragment_id as usize)
-    };
+    let dataset = clone_dataset(env, &jdataset)?;
+    let fragment_opt = block_on(dataset.inner.load_file_fragment(fragment_id as usize))?;
     let fragment = match fragment_opt {
         Some(fragment) => fragment,
         None => {
@@ -854,9 +836,9 @@ impl IntoJava for &FragmentUpdateResult {
 
 impl IntoJava for &DataFile {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
-        let path = env.new_string(self.path.clone())?.into();
-        let fields = JLance(self.fields.to_vec()).into_java(env)?;
-        let column_indices = JLance(self.column_indices.to_vec()).into_java(env)?;
+        let path = env.new_string(&self.path)?.into();
+        let fields = JLance(&self.fields[..]).into_java(env)?;
+        let column_indices = JLance(&self.column_indices[..]).into_java(env)?;
         let file_size_bytes = match self.file_size_bytes.get() {
             Some(f) => JLance(u64::from(f) as i64).into_java(env)?,
             None => JObject::null(),
@@ -866,7 +848,8 @@ impl IntoJava for &DataFile {
             Some(size) => JLance(size.get() as i64).into_java(env)?,
             None => JObject::null(),
         };
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             DATA_FILE_CLASS,
             DATA_FILE_CONSTRUCTOR_SIG,
             &[
@@ -917,7 +900,8 @@ impl IntoJava for &DeletionFile {
             Some(path) => JObject::from(env.new_string(path)?),
             None => JObject::null(),
         };
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             DELETE_FILE_CLASS,
             DELETE_FILE_CONSTRUCTOR_SIG,
             &[
@@ -937,7 +921,8 @@ impl IntoJava for &RowIdMeta {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let json_str = serde_json::to_string(self)?;
         let json = env.new_string(json_str)?.into();
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             ROW_ID_META_CLASS,
             ROW_ID_META_CONSTRUCTOR_SIG,
             &[JValueGen::Object(&json)],
@@ -949,7 +934,8 @@ impl IntoJava for &RowDatasetVersionMeta {
     fn into_java<'a>(self, env: &mut JNIEnv<'a>) -> Result<JObject<'a>> {
         let json_str = serde_json::to_string(self)?;
         let json = env.new_string(json_str)?.into();
-        Ok(env.new_object(
+        Ok(cached_object!(
+            env,
             VERSION_META_CLASS,
             VERSION_META_CONSTRUCTOR_SIG,
             &[JValueGen::Object(&json)],
@@ -959,13 +945,8 @@ impl IntoJava for &RowDatasetVersionMeta {
 
 impl IntoJava for &Fragment {
     fn into_java<'local>(self, env: &mut JNIEnv<'local>) -> Result<JObject<'local>> {
-        let files = self.files.clone();
-        let files = export_vec::<DataFile>(env, &files)?;
-        let referenced_data_files = self
-            .referenced_lance_files()
-            .cloned()
-            .collect::<Vec<DataFile>>();
-        let referenced_data_files = export_vec::<DataFile>(env, &referenced_data_files)?;
+        let files = export_vec(env, &self.files)?;
+        let referenced_data_files = export_vec(env, self.referenced_lance_files())?;
         let deletion_file = match &self.deletion_file {
             Some(f) => f.into_java(env)?,
             None => JObject::null(),
@@ -986,15 +967,14 @@ impl IntoJava for &Fragment {
         // A u32 id fits a Java long losslessly; `int` would fold the upper
         // half of the range into negative values.
         let clustering_id = match self.clustering_id {
-            Some(id) => {
-                env.new_object("java/lang/Long", "(J)V", &[JValueGen::Long(i64::from(id))])?
-            }
+            Some(id) => JLance(i64::from(id)).into_java(env)?,
             None => JObject::null(),
         };
         let metadata = to_java_map(env, &self.metadata)?;
         let overlays = export_vec(env, &self.overlays)?;
 
-        env.new_object(
+        cached_object!(
+            env,
             FRAGMENT_METADATA_CLASS,
             FRAGMENT_METADATA_CONSTRUCTOR_SIG,
             &[
@@ -1274,11 +1254,7 @@ fn convert_to_java_integer<'local>(
     value: Option<u32>,
 ) -> Result<JObject<'local>> {
     match value {
-        Some(base_index) => Ok(env.new_object(
-            "java/lang/Integer",
-            "(I)V",
-            &[JValue::Int(base_index as jint)],
-        )?),
+        Some(base_index) => JLance(base_index as jint).into_java(env),
         None => Ok(JObject::null()),
     }
 }

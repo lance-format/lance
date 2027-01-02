@@ -77,10 +77,10 @@ pub enum Operation {
     },
     /// A new index has been created.
     CreateIndex {
-        /// The new secondary indices,
-        /// any existing indices with the same name will be replaced.
+        /// Segments to publish. A matching UUID replaces the old segment.
+        /// Other segments of the same name remain unless explicitly removed.
         new_indices: Vec<IndexMetadata>,
-        /// The indices that have been modified.
+        /// Segments to remove by UUID before publishing the new segments.
         removed_indices: Vec<IndexMetadata>,
     },
     /// Data is rewritten but *not* modified. This is used for things like

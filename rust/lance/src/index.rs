@@ -22,7 +22,7 @@ mod frag_reuse_remapping;
 mod frag_reuse_v0_cache;
 pub(crate) mod frag_reuse_with_stable_row_ids;
 pub(crate) mod fts_covering;
-mod lifecycle;
+pub(crate) mod lifecycle;
 pub(crate) mod loading;
 pub(crate) mod local_fragment_aliases;
 pub mod mem_wal;
@@ -45,6 +45,7 @@ pub(crate) mod visibility;
 
 pub use crate::index::api::{
     DatasetIndexExt, IndexSegment, IndexSegmentStatistics, IntoIndexSegment,
+    MergeIndexSegmentsOptions,
 };
 pub use crate::index::loading::DatasetIndexInternalExt;
 pub use crate::index::prefilter::{FilterLoader, PreFilter};
@@ -57,6 +58,7 @@ pub use create::{CreateIndexBuilder, IndexSegmentBuilder};
 pub use lance_index::IndexDescription;
 pub use lance_index::IndexParams;
 pub use lance_index::progress::{IndexBuildProgress, NoopIndexBuildProgress};
+pub(crate) use lifecycle::validate_tagged_repair_coverage;
 pub use scan_statistics::{
     IndexLabelStatistics, IndexNGramStatistics, IndexScanCoverage, IndexScanEntryCount,
     IndexScanEntryUnit, IndexScanFtsStatistics, IndexScanIvfStatistics, IndexScanScalarStatistics,
@@ -65,6 +67,14 @@ pub use scan_statistics::{
 };
 pub use segment::{current_minor_version, segment_is_behind};
 pub use vector::hnsw_statistics::{IndexScanHnswPartitionStatistics, IndexScanHnswStatistics};
+
+#[doc(hidden)]
+pub use append::is_definition_only_segment;
+#[doc(hidden)]
+pub use segment::{
+    index_details_have_reader, index_type_is_known, segment_has_vector_details,
+    segment_may_be_vector,
+};
 
 /// Register a statically linked scalar index plugin before using any datasets.
 ///

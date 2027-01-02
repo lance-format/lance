@@ -4,6 +4,8 @@
 //! Fragment reuse history and its table storage.
 
 use lance_table::format::{IndexMetadata, Manifest};
+use lance_table::system_index::frag_reuse::FragReuseIndexDetails;
+use roaring::RoaringBitmap;
 use uuid::Uuid;
 
 mod clone;
@@ -69,4 +71,32 @@ pub fn v0_cache_identity(manifest: &Manifest, entry: &IndexMetadata) -> Uuid {
     let mut identity = [0; 16];
     identity.copy_from_slice(&hasher.finalize().as_bytes()[..16]);
     Uuid::from_bytes(identity)
+}
+
+/// Whether an untagged fragment reuse history affects `coverage` at
+/// `dataset_version`.
+///
+/// A segment built at or before `version.dataset_version` predates the
+/// rewrite, even if its coverage already moved onto the new fragments.
+pub fn frag_reuse_details_affect_segment(
+    details: &FragReuseIndexDetails,
+    coverage: &RoaringBitmap,
+    dataset_version: u64,
+) -> bool {
+    details.versions.iter().any(|version| {
+        version.groups.iter().any(|group| {
+            if group.changed_row_addrs.is_empty() {
+                return false;
+            }
+            let covers_old = group
+                .old_frags
+                .iter()
+                .any(|fragment| coverage.contains(fragment.id as u32));
+            let covers_new = group
+                .new_frags
+                .iter()
+                .any(|fragment| coverage.contains(fragment.id as u32));
+            version.dataset_version >= dataset_version && (covers_old || covers_new)
+        })
+    })
 }

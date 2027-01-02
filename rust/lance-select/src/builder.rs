@@ -29,6 +29,7 @@ use std::collections::btree_map::Entry;
 use std::io::{Read, Write};
 
 use byteorder::{LittleEndian, WriteBytesExt};
+use lance_core::deepsize::{Context, DeepSizeOf};
 use lance_core::{Error, Result};
 use roaring::RoaringBitmap;
 
@@ -114,9 +115,14 @@ pub struct RowAddrTreeMapBuilder {
     chunk_capacity: usize,
     /// `true` iff `staging` is currently strictly ascending (no duplicates).
     staging_strictly_sorted: bool,
-    /// Spilled fragment -> (container_key -> container), populated only when a
-    /// posting exceeds `chunk_capacity` rows.
-    spilled: BTreeMap<u32, BTreeMap<u16, PostingContainer>>,
+    /// Spilled `(frag_id << 16) | container_key` -> container, populated only
+    /// when a posting exceeds `chunk_capacity` rows. Storing a single flat
+    /// `BTreeMap<u64, PostingContainer>` avoids allocating one inner `BTreeMap`
+    /// leaf node per fragment on sparse multi-fragment postings while preserving
+    /// canonical `(frag_id, container_key)` ascending order.
+    spilled: BTreeMap<u64, PostingContainer>,
+    /// Exact O(1)-tracked heap bytes owned by `PostingContainer` payloads inside `spilled`.
+    spilled_payload_bytes: usize,
     /// Reusable scratch for in-place sorted set union of two `Array` containers.
     merge_scratch: Vec<u16>,
     /// Reusable run metadata for the unspilled fast path.
@@ -144,6 +150,7 @@ impl RowAddrTreeMapBuilder {
             chunk_capacity,
             staging_strictly_sorted: true,
             spilled: BTreeMap::new(),
+            spilled_payload_bytes: 0,
             merge_scratch: Vec::new(),
             fragment_runs: Vec::new(),
             container_runs: Vec::new(),
@@ -161,6 +168,7 @@ impl RowAddrTreeMapBuilder {
         self.staging.clear();
         self.staging_strictly_sorted = true;
         self.spilled.clear();
+        self.spilled_payload_bytes = 0;
         self.merge_scratch.clear();
         self.fragment_runs.clear();
         self.container_runs.clear();
@@ -233,19 +241,20 @@ impl RowAddrTreeMapBuilder {
         self.fragment_runs.clear();
         self.container_runs.clear();
 
-        let serialized_size = if self.spilled.is_empty() {
+        let (serialized_size, spilled_fragments) = if self.spilled.is_empty() {
             self.prepare_staging();
-            self.index_unspilled_runs()
+            (self.index_unspilled_runs(), 0)
         } else {
             if !self.staging.is_empty() {
                 self.spill_staging();
             }
-            spilled_serialized_size(&self.spilled)
+            spilled_serialized_size_and_fragments(&self.spilled)
         };
 
         PreparedRowAddrTreeMap {
             builder: self,
             serialized_size,
+            spilled_fragments,
         }
     }
 
@@ -266,19 +275,17 @@ impl RowAddrTreeMapBuilder {
         let mut idx = 0;
         while idx < len {
             let first = self.staging[idx];
-            let frag_id = (first >> 32) as u32;
-            let container_key = ((first as u32) >> 16) as u16;
             let prefix = first >> 16;
             let mut end = idx + 1;
             while end < len && (self.staging[end] >> 16) == prefix {
                 end += 1;
             }
-            let frag_map = self.spilled.entry(frag_id).or_default();
             merge_sorted_container_run(
-                frag_map,
-                container_key,
+                &mut self.spilled,
+                prefix,
                 &self.staging[idx..end],
                 &mut self.merge_scratch,
+                &mut self.spilled_payload_bytes,
             );
             idx = end;
         }
@@ -332,14 +339,34 @@ impl RowAddrTreeMapBuilder {
     }
 }
 
+impl DeepSizeOf for RowAddrTreeMapBuilder {
+    fn deep_size_of_children(&self, _context: &mut Context) -> usize {
+        self.staging.capacity() * std::mem::size_of::<u64>()
+            + self.merge_scratch.capacity() * std::mem::size_of::<u16>()
+            + self.fragment_runs.capacity() * std::mem::size_of::<FragmentRun>()
+            + self.container_runs.capacity() * std::mem::size_of::<ContainerRun>()
+            + btree_map_node_bytes(self.spilled.len())
+            + self.spilled_payload_bytes
+    }
+}
+
 /// Finalized view over a [`RowAddrTreeMapBuilder`] ready for direct canonical
 /// serialization or materialization into a [`RowAddrTreeMap`].
 pub struct PreparedRowAddrTreeMap<'a> {
     builder: &'a mut RowAddrTreeMapBuilder,
     serialized_size: usize,
+    spilled_fragments: usize,
 }
 
 impl PreparedRowAddrTreeMap<'_> {
+    /// Exact [`DeepSizeOf::deep_size_of`] of the underlying builder after
+    /// [`RowAddrTreeMapBuilder::prepare`] finishes spilling/indexing.
+    #[doc(hidden)]
+    #[inline]
+    pub fn builder_deep_size_of(&self) -> usize {
+        self.builder.deep_size_of()
+    }
+
     /// Whether the prepared posting contains no rows.
     #[inline]
     pub fn is_empty(&self) -> bool {
@@ -369,16 +396,33 @@ impl PreparedRowAddrTreeMap<'_> {
                 serialize_roaring_unspilled(&self.builder.staging, containers, &mut writer)?;
             }
         } else {
-            let num_entries = u32::try_from(self.builder.spilled.len()).map_err(|_| {
+            let num_entries = u32::try_from(self.spilled_fragments).map_err(|_| {
                 Error::internal("RowAddrTreeMapBuilder fragment count exceeds u32::MAX")
             })?;
             writer.write_u32::<LittleEndian>(num_entries)?;
-            for (&frag_id, containers) in &self.builder.spilled {
-                let roaring_bytes = spilled_fragment_roaring_bytes(containers);
+            let mut next_frag_start = 0u64;
+            while let Some((&first_prefix, _)) =
+                self.builder.spilled.range(next_frag_start..).next()
+            {
+                let frag_id = (first_prefix >> 16) as u32;
+                let start = u64::from(frag_id) << 16;
+                let end = start | 0xFFFF;
+                let mut num_containers = 0usize;
+                let mut payload_bytes = 0usize;
+                for (_, container) in self.builder.spilled.range(start..=end) {
+                    num_containers += 1;
+                    payload_bytes += container.payload_bytes();
+                }
+                let roaring_bytes = roaring_header_bytes(num_containers) + payload_bytes;
                 debug_assert!(u32::try_from(roaring_bytes).is_ok());
                 writer.write_u32::<LittleEndian>(frag_id)?;
                 writer.write_u32::<LittleEndian>(roaring_bytes as u32)?;
-                serialize_roaring_spilled(containers, &mut writer)?;
+                serialize_roaring_spilled_range(
+                    self.builder.spilled.range(start..=end),
+                    num_containers,
+                    &mut writer,
+                )?;
+                next_frag_start = (u64::from(frag_id) + 1) << 16;
             }
         }
         Ok(())
@@ -406,9 +450,19 @@ impl PreparedRowAddrTreeMap<'_> {
                     map.insert_bitmap(frag.frag_id, bitmap);
                 }
             } else {
-                let spilled = std::mem::take(&mut self.builder.spilled);
-                for (frag_id, containers) in spilled {
-                    let reader = SpilledRoaringReader::new(containers)?;
+                let mut spilled = std::mem::take(&mut self.builder.spilled);
+                self.builder.spilled_payload_bytes = 0;
+                while let Some((&first_prefix, _)) = spilled.first_key_value() {
+                    let frag_id = (first_prefix >> 16) as u32;
+                    let mut frag_containers = Vec::new();
+                    while let Some(entry) = spilled.first_entry() {
+                        if (*entry.key() >> 16) as u32 != frag_id {
+                            break;
+                        }
+                        let (prefix, container) = entry.remove_entry();
+                        frag_containers.push((prefix as u16, container));
+                    }
+                    let reader = SpilledRoaringReader::new(frag_containers)?;
                     let bitmap = RoaringBitmap::deserialize_unchecked_from(reader)?;
                     map.insert_bitmap(frag_id, bitmap);
                 }
@@ -419,49 +473,113 @@ impl PreparedRowAddrTreeMap<'_> {
     }
 }
 
-fn spilled_fragment_roaring_bytes(containers: &BTreeMap<u16, PostingContainer>) -> usize {
-    let payload: usize = containers
-        .values()
-        .map(PostingContainer::payload_bytes)
-        .sum();
-    roaring_header_bytes(containers.len()) + payload
+fn spilled_serialized_size_and_fragments(
+    spilled: &BTreeMap<u64, PostingContainer>,
+) -> (usize, usize) {
+    let mut size = 4usize; // u32 num_entries
+    let mut num_fragments = 0usize;
+    let mut current_frag: Option<(u32, usize, usize)> = None;
+    for (&prefix, container) in spilled {
+        let frag_id = (prefix >> 16) as u32;
+        let payload = container.payload_bytes();
+        match &mut current_frag {
+            Some((cur_id, num_containers, frag_payload)) if *cur_id == frag_id => {
+                *num_containers += 1;
+                *frag_payload += payload;
+            }
+            other => {
+                if let Some((_, num_containers, frag_payload)) = other.take() {
+                    size += 8 + roaring_header_bytes(num_containers) + frag_payload;
+                }
+                num_fragments += 1;
+                *other = Some((frag_id, 1, payload));
+            }
+        }
+    }
+    if let Some((_, num_containers, frag_payload)) = current_frag {
+        size += 8 + roaring_header_bytes(num_containers) + frag_payload;
+    }
+    (size, num_fragments)
 }
 
-fn spilled_serialized_size(spilled: &BTreeMap<u32, BTreeMap<u16, PostingContainer>>) -> usize {
-    let mut size = 4usize; // u32 num_entries
-    for containers in spilled.values() {
-        size += 8 + spilled_fragment_roaring_bytes(containers);
+/// Conservative O(1) upper bound on `std::collections::BTreeMap<u64, PostingContainer>`
+/// heap node memory, including unused slots in partially filled leaf/internal nodes.
+///
+/// Rust's `BTreeMap` uses `B = 6` (`2 * B - 1 = 11` slots per node, with at least
+/// `B - 1 = 5` occupied entries in every non-root node).
+#[inline]
+fn btree_map_node_bytes(entry_count: usize) -> usize {
+    if entry_count == 0 {
+        return 0;
     }
-    size
+    const B: usize = 6;
+    const NODE_CAPACITY: usize = 2 * B - 1;
+    const MIN_ENTRIES: usize = B - 1;
+    // LeafNode header (parent ptr + parent_idx + len + alignment padding) + 11 * (K + V).
+    const LEAF_NODE_BYTES: usize = 2 * std::mem::size_of::<usize>()
+        + NODE_CAPACITY * (std::mem::size_of::<u64>() + std::mem::size_of::<PostingContainer>());
+    // InternalNode adds 2 * B child pointers on top of LeafNode.
+    const INTERNAL_NODE_BYTES: usize = LEAF_NODE_BYTES + (2 * B) * std::mem::size_of::<usize>();
+
+    if entry_count <= NODE_CAPACITY {
+        return LEAF_NODE_BYTES;
+    }
+    let max_nodes = 1 + (entry_count - 1) / MIN_ENTRIES;
+    let max_internals = 1 + (max_nodes - 1) / B;
+    let leaves = max_nodes - max_internals;
+    leaves
+        .saturating_mul(LEAF_NODE_BYTES)
+        .saturating_add(max_internals.saturating_mul(INTERNAL_NODE_BYTES))
+}
+
+#[inline]
+fn container_heap_bytes(container: &PostingContainer) -> usize {
+    match container {
+        PostingContainer::Array(values) => {
+            let raw = values.capacity() * std::mem::size_of::<u16>();
+            if raw == 0 {
+                0
+            } else {
+                // Account for allocator minimum chunk + header rounding on tiny Vecs.
+                raw.max(32)
+            }
+        }
+        PostingContainer::Bitmap { .. } => ROARING_BITMAP_BYTES,
+    }
 }
 
 fn merge_sorted_container_run(
-    frag_map: &mut BTreeMap<u16, PostingContainer>,
-    container_key: u16,
+    spilled: &mut BTreeMap<u64, PostingContainer>,
+    prefix: u64,
     run: &[u64],
     merge_scratch: &mut Vec<u16>,
+    spilled_payload_bytes: &mut usize,
 ) {
     debug_assert!(!run.is_empty());
     let count = run.len();
-    match frag_map.entry(container_key) {
+    match spilled.entry(prefix) {
         Entry::Vacant(vacant) => {
-            if count <= ROARING_ARRAY_LIMIT {
+            let container = if count <= ROARING_ARRAY_LIMIT {
                 let mut vec = Vec::with_capacity(count);
                 vec.extend(run.iter().map(|&addr| addr as u16));
-                vacant.insert(PostingContainer::Array(vec));
+                PostingContainer::Array(vec)
             } else {
                 let mut bits = Box::new([0u64; ROARING_BITMAP_WORDS]);
                 for &addr in run {
                     let lo = addr as u16;
                     bits[(lo >> 6) as usize] |= 1u64 << (lo & 63);
                 }
-                vacant.insert(PostingContainer::Bitmap {
+                PostingContainer::Bitmap {
                     len: count as u32,
                     bits,
-                });
-            }
+                }
+            };
+            *spilled_payload_bytes =
+                spilled_payload_bytes.saturating_add(container_heap_bytes(&container));
+            vacant.insert(container);
         }
         Entry::Occupied(mut occupied) => {
+            let old_bytes = container_heap_bytes(occupied.get());
             let promoted = match occupied.get_mut() {
                 PostingContainer::Bitmap { len, bits } => {
                     for &addr in run {
@@ -583,6 +701,10 @@ fn merge_sorted_container_run(
             if let Some(bitmap) = promoted {
                 *occupied.get_mut() = bitmap;
             }
+            let new_bytes = container_heap_bytes(occupied.get());
+            *spilled_payload_bytes = spilled_payload_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_bytes);
         }
     }
 }
@@ -631,30 +753,30 @@ fn serialize_roaring_unspilled<W: Write>(
 struct SpilledRoaringReader {
     header: Vec<u8>,
     header_pos: usize,
-    containers: BTreeMap<u16, PostingContainer>,
+    containers: std::vec::IntoIter<(u16, PostingContainer)>,
     chunk: Vec<u8>,
     chunk_pos: usize,
 }
 
 impl SpilledRoaringReader {
-    fn new(containers: BTreeMap<u16, PostingContainer>) -> std::io::Result<Self> {
+    fn new(containers: Vec<(u16, PostingContainer)>) -> std::io::Result<Self> {
         let header_len = roaring_header_bytes(containers.len());
         let mut header = Vec::with_capacity(header_len);
         header.write_u32::<LittleEndian>(ROARING_SERIAL_COOKIE_NO_RUNCONTAINER)?;
         header.write_u32::<LittleEndian>(containers.len() as u32)?;
-        for (&key, container) in &containers {
-            header.write_u16::<LittleEndian>(key)?;
+        for (key, container) in &containers {
+            header.write_u16::<LittleEndian>(*key)?;
             header.write_u16::<LittleEndian>((container.len() - 1) as u16)?;
         }
         let mut offset = header_len as u32;
-        for container in containers.values() {
+        for (_, container) in &containers {
             header.write_u32::<LittleEndian>(offset)?;
             offset += container.payload_bytes() as u32;
         }
         Ok(Self {
             header,
             header_pos: 0,
-            containers,
+            containers: containers.into_iter(),
             chunk: Vec::new(),
             chunk_pos: 0,
         })
@@ -673,7 +795,7 @@ impl Read for SpilledRoaringReader {
             return Ok(n);
         }
         if self.chunk_pos == self.chunk.len() {
-            let Some((_, container)) = self.containers.pop_first() else {
+            let Some((_, container)) = self.containers.next() else {
                 return Ok(0);
             };
             self.chunk.clear();
@@ -693,25 +815,26 @@ impl Read for SpilledRoaringReader {
     }
 }
 
-fn serialize_roaring_spilled<W: Write>(
-    containers: &BTreeMap<u16, PostingContainer>,
+fn serialize_roaring_spilled_range<W: Write>(
+    range: std::collections::btree_map::Range<'_, u64, PostingContainer>,
+    num_containers: usize,
     writer: &mut W,
 ) -> std::io::Result<()> {
     writer.write_u32::<LittleEndian>(ROARING_SERIAL_COOKIE_NO_RUNCONTAINER)?;
-    writer.write_u32::<LittleEndian>(containers.len() as u32)?;
+    writer.write_u32::<LittleEndian>(num_containers as u32)?;
 
-    for (&key, container) in containers {
-        writer.write_u16::<LittleEndian>(key)?;
+    for (&prefix, container) in range.clone() {
+        writer.write_u16::<LittleEndian>(prefix as u16)?;
         writer.write_u16::<LittleEndian>((container.len() - 1) as u16)?;
     }
 
-    let mut offset = roaring_header_bytes(containers.len()) as u32;
-    for container in containers.values() {
+    let mut offset = roaring_header_bytes(num_containers) as u32;
+    for (_, container) in range.clone() {
         writer.write_u32::<LittleEndian>(offset)?;
         offset += container.payload_bytes() as u32;
     }
 
-    for container in containers.values() {
+    for (_, container) in range {
         match container {
             PostingContainer::Array(values) => write_u16_slice_le(writer, values)?,
             PostingContainer::Bitmap { bits, .. } => write_bitmap_words_le(writer, bits)?,
@@ -986,6 +1109,88 @@ mod tests {
             assert_eq!(builder.container_runs.capacity(), cont_cap);
             assert!(builder.spilled.is_empty());
         }
+    }
+
+    #[test]
+    fn test_builder_deep_size_of_lifecycle() {
+        use crate::mask::RowSetOps;
+        let base_size = std::mem::size_of::<RowAddrTreeMapBuilder>();
+        let mut builder = RowAddrTreeMapBuilder::with_chunk_capacity(64);
+        assert_eq!(builder.deep_size_of(), base_size);
+
+        // 1. Unspilled staging
+        let small: Vec<u64> = (0..32).collect();
+        builder.extend_from_slice(&small);
+        let unspilled_size = builder.deep_size_of();
+        assert!(unspilled_size >= base_size + 32 * std::mem::size_of::<u64>());
+
+        // 2. Spilled Array container (> chunk_capacity, <= 4096)
+        let spilled_arr: Vec<u64> = (32..256).collect();
+        builder.extend_from_slice(&spilled_arr);
+        let after_spill_arr = builder.deep_size_of();
+        assert!(builder.spilled_payload_bytes > 0);
+        assert!(after_spill_arr > unspilled_size);
+
+        // 3. Promoted Bitmap container (> 4096 rows in same container -> 8 KiB Box)
+        let promote: Vec<u64> = (256..4200).collect();
+        builder.extend_from_slice(&promote);
+        let _ = builder.prepare();
+        assert!(builder.spilled_payload_bytes >= ROARING_BITMAP_BYTES);
+        let promoted_size = builder.deep_size_of();
+        assert!(promoted_size >= base_size + ROARING_BITMAP_BYTES);
+
+        // 4. clear() drops spilled containers while still accounting for retained scratch!
+        builder.clear();
+        assert_eq!(builder.spilled_payload_bytes, 0);
+        let after_clear = builder.deep_size_of();
+        assert!(after_clear > base_size);
+        assert!(after_clear < promoted_size);
+
+        // 5. into_tree_map() drops spilled containers and leaves retained scratch accounted.
+        let again: Vec<u64> = (0..5000).collect();
+        builder.extend_from_slice(&again);
+        let map = builder.prepare().into_tree_map().unwrap();
+        assert_eq!(map.len(), Some(5000));
+        assert_eq!(builder.spilled_payload_bytes, 0);
+        assert!(builder.deep_size_of() > base_size);
+    }
+
+    #[test]
+    fn test_builder_sparse_131072_fragments_flat_accounting_and_parity() {
+        use crate::mask::RowSetOps;
+        let num_frags = 131_072u64;
+        let mut builder = RowAddrTreeMapBuilder::new();
+        for frag in 0..num_frags {
+            builder.push(frag << 32);
+        }
+        // Before `prepare()`, only the first 65,536 addresses have spilled;
+        // the remaining 65,536 sit in `staging`.
+        let before_prepare = builder.deep_size_of();
+        let prepared = builder.prepare();
+        let after_prepare = prepared.builder_deep_size_of();
+        assert!(
+            after_prepare > before_prepare + 5 * 1024 * 1024,
+            "prepare() spilling the second 65,536 sparse fragments must visibly increase accounted bytes ({before_prepare} -> {after_prepare})"
+        );
+        // Must include conservative BTreeMap node-slot overhead (including spare
+        // slots) + per-container heap allocations, while staying compact under
+        // the flat `BTreeMap<u64, PostingContainer>` layout.
+        let expected_floor = btree_map_node_bytes(num_frags as usize) + (num_frags as usize) * 32;
+        assert!(after_prepare >= expected_floor);
+        assert!(
+            after_prepare < 20 * 1024 * 1024,
+            "flat spilled layout must avoid per-fragment inner BTreeMap blowup (got {after_prepare} bytes)"
+        );
+
+        let mut bytes = Vec::with_capacity(prepared.serialized_size());
+        prepared.serialize_into(&mut bytes).unwrap();
+        assert_eq!(bytes.len(), prepared.serialized_size());
+        let decoded = RowAddrTreeMap::deserialize_from(&bytes[..]).unwrap();
+        assert_eq!(decoded.len(), Some(num_frags));
+        assert!(decoded.contains(0));
+        assert!(decoded.contains((num_frags - 1) << 32));
+        let materialized = prepared.into_tree_map().unwrap();
+        assert_eq!(materialized, decoded);
     }
 
     proptest! {

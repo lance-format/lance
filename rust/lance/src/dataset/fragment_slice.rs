@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 use crate::Dataset;
+use crate::dataset::fragment::FileFragment;
 use lance_core::utils::address::RowAddress;
 use lance_core::{Error, Result};
 use lance_file::version::ConcreteFileVersion;
@@ -10,6 +11,7 @@ use lance_table::format::{Fragment, Manifest};
 use lance_table_runtime::fragment::trusted_manifest_physical_rows;
 use roaring::RoaringBitmap;
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 // Per-fragment scan ranges cannot represent different ranges for repeated IDs.
 pub fn has_repeated_fragment_ids(fragments: &[Fragment]) -> bool {
@@ -77,12 +79,19 @@ pub(super) async fn physical_rows_from_slices(
     for slice in slices {
         grouped.entry(slice.fragment_id).or_default().push(slice);
     }
+    if grouped.is_empty() {
+        return Ok(RowAddrTreeMap::new());
+    }
+    let ids: Vec<u64> = grouped.keys().copied().map(u64::from).collect();
+    let resolved = dataset.load_fragments(&ids).await?;
+    let ds = Arc::new(dataset.clone());
     let mut rows = RowAddrTreeMap::new();
-    for (fragment_id, slices) in grouped {
-        let fragment = dataset.get_fragment(fragment_id as usize).ok_or_else(|| Error::invalid_input(format!(
+    for ((fragment_id, slices), metadata) in grouped.into_iter().zip(resolved) {
+        let metadata = metadata.ok_or_else(|| Error::invalid_input(format!(
             "fragment slice references a fragment that is not present: fragment_id={fragment_id}, row_offset={}, row_count={}, physical_row_count=unknown, dataset_version={}",
             slices[0].row_offset, slices[0].row_count, dataset.version().version
         )))?;
+        let fragment = FileFragment::new(Arc::clone(&ds), metadata.into_owned());
         let physical_row_count = fragment.physical_rows().await? as u64;
         let mut offsets = RoaringBitmap::new();
         for slice in slices {
@@ -114,18 +123,20 @@ pub(super) async fn physical_rows_from_slices(
 }
 
 pub async fn validate_physical_rows(dataset: &Dataset, rows: &RowAddrTreeMap) -> Result<()> {
-    for (fragment_id, selection) in rows.iter() {
-        let fragment = dataset
-                .get_fragment(*fragment_id as usize)
-                .ok_or_else(|| {
-                    Error::invalid_input(format!(
-                        "physical row selection references fragment_id={fragment_id}, which is not present in dataset version={}",
-                        dataset.version().version
-                    ))
-                })?;
+    let ids: Vec<u64> = rows.iter().map(|(id, _)| u64::from(*id)).collect();
+    let fragments = dataset.load_fragments(&ids).await?;
+    let ds = Arc::new(dataset.clone());
+    for ((fragment_id, selection), fragment) in rows.iter().zip(fragments) {
+        let fragment = fragment.ok_or_else(|| {
+            Error::invalid_input(format!(
+                "physical row selection references fragment_id={fragment_id}, which is not present in dataset version={}",
+                dataset.version().version
+            ))
+        })?;
         if let RowAddrSelection::Partial(offsets) = selection
             && let Some(max_offset) = offsets.max()
         {
+            let fragment = FileFragment::new(Arc::clone(&ds), fragment.into_owned());
             let physical_row_count = fragment.physical_rows().await? as u64;
             if u64::from(max_offset) >= physical_row_count {
                 return Err(Error::invalid_input(format!(

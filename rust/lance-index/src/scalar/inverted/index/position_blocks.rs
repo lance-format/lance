@@ -30,6 +30,31 @@ impl EncodedPositionBlocks {
             + self.chunks.capacity() * std::mem::size_of::<PositionChunk>()
     }
 
+    pub(super) fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    pub(super) fn push_growth_bound(&self, added_blocks: usize, added_bytes: usize) -> usize {
+        if added_blocks == 0 && added_bytes == 0 {
+            return 0;
+        }
+        let offsets_growth = super::super::builder::memory_pool::vec_growth_bound_bytes::<u32>(
+            self.offsets.len(),
+            self.offsets.capacity(),
+            added_blocks,
+        );
+        let chunks_growth =
+            super::super::builder::memory_pool::vec_growth_bound_bytes::<PositionChunk>(
+                self.chunks.len(),
+                self.chunks.capacity(),
+                added_blocks.saturating_add(1),
+            );
+        offsets_growth
+            .saturating_add(chunks_growth)
+            .saturating_add(added_bytes)
+            .saturating_add(POSITION_CHUNK_BYTES)
+    }
+
     pub(super) fn block(&self, index: usize) -> &[u8] {
         let start = self.offsets[index] as usize;
         let end = self
@@ -138,6 +163,31 @@ impl EncodedPositionBlocks {
         bytes.append_value([]);
         block_offsets.append(true);
         Ok(())
+    }
+
+    pub(super) fn append_to_and_clear(
+        &mut self,
+        bytes: &mut LargeBinaryBuilder,
+        block_offsets: &mut ListBuilder<UInt32Builder>,
+    ) -> Result<()> {
+        block_offsets.values().append_slice(&self.offsets);
+        for chunk in self.chunks.drain(..) {
+            bytes.write_all(&chunk.bytes)?;
+        }
+        bytes.write_all(&self.tail)?;
+        bytes.append_value([]);
+        block_offsets.append(true);
+        self.offsets.clear();
+        self.tail.clear();
+        self.byte_len = 0;
+        Ok(())
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.offsets.clear();
+        self.chunks.clear();
+        self.tail.clear();
+        self.byte_len = 0;
     }
 
     pub(super) fn into_columns(self) -> Result<Vec<ArrayRef>> {

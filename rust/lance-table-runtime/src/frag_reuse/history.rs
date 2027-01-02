@@ -980,15 +980,22 @@ async fn validate_appended_version(
                 ),
             ));
         }
+        let mut old_ids: Vec<u64> = group.old_fragments.iter().map(|old| old.id).collect();
+        old_ids.sort_unstable();
+        old_ids.dedup();
+        let resolved = base.view().load_fragments(&old_ids).await?;
+        let resolved_by_id: HashMap<u64, &lance_table::format::Fragment> = resolved
+            .iter()
+            .filter_map(Option::as_deref)
+            .map(|frag| (frag.id, frag))
+            .collect();
         let sources = group
             .old_fragments
             .iter()
             .map(|old| {
-                base.manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == old.id)
-                    .cloned()
+                resolved_by_id
+                    .get(&old.id)
+                    .map(|f| (*f).clone())
                     .ok_or_else(|| {
                         mismatch(
                             position,
@@ -1013,9 +1020,8 @@ async fn validate_appended_version(
             .iter()
             .map(|new| {
                 proposed_manifest
-                    .fragments
-                    .iter()
-                    .find(|fragment| fragment.id == new.id && fragment.physical_rows.is_some())
+                    .find_present_fragment(new.id)
+                    .filter(|fragment| fragment.physical_rows.is_some())
                     .cloned()
                     .ok_or_else(|| {
                         mismatch(

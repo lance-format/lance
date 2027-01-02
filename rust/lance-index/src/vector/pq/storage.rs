@@ -621,13 +621,41 @@ where
     transpose_scalar(values, num_rows, num_columns).into()
 }
 
-fn transpose_scalar<T: Copy + Default>(src: &[T], num_rows: usize, num_columns: usize) -> Vec<T> {
-    let mut dst = vec![T::default(); src.len()];
+/// Transpose `num_rows x num_columns` byte matrix `src` directly into `dst`
+/// (`num_columns x num_rows`) without allocating a temporary output buffer.
+pub(crate) fn transpose_u8_into(src: &[u8], dst: &mut [u8], num_rows: usize, num_columns: usize) {
+    debug_assert_eq!(src.len(), dst.len());
+    if src.is_empty() || num_rows == 0 || num_columns == 0 {
+        return;
+    }
+    debug_assert_eq!(num_rows.checked_mul(num_columns), Some(src.len()));
+
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if num_rows.checked_mul(num_columns) == Some(src.len())
+        && std::arch::is_aarch64_feature_detected!("neon")
+    {
+        // SAFETY: `is_aarch64_feature_detected!("neon")` confirmed NEON support,
+        // and `src.len() == dst.len() == num_rows * num_columns`.
+        unsafe {
+            transpose_u8_neon(src, dst, num_rows, num_columns);
+        }
+        return;
+    }
+
+    transpose_scalar_into(src, dst, num_rows, num_columns);
+}
+
+fn transpose_scalar_into<T: Copy>(src: &[T], dst: &mut [T], num_rows: usize, num_columns: usize) {
     for (vec_idx, codes) in src.chunks_exact(num_columns).enumerate() {
-        for (sub_vec_idx, code) in codes.iter().enumerate() {
-            dst[sub_vec_idx * num_rows + vec_idx] = *code;
+        for (sub_vec_idx, &code) in codes.iter().enumerate() {
+            dst[sub_vec_idx * num_rows + vec_idx] = code;
         }
     }
+}
+
+fn transpose_scalar<T: Copy + Default>(src: &[T], num_rows: usize, num_columns: usize) -> Vec<T> {
+    let mut dst = vec![T::default(); src.len()];
+    transpose_scalar_into(src, &mut dst, num_rows, num_columns);
     dst
 }
 

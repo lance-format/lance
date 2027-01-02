@@ -43,6 +43,10 @@ impl FileStoreProvider {
             external_tag_coordination: false,
         });
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        config.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(None));
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Physical(
+            super::BuiltinPhysicalStoreKind::Local,
+        ));
         config
     }
 }
@@ -131,6 +135,14 @@ pub fn rooted_local_backend_for_test(
         external_tag_coordination: false,
     });
     config.commit_handler_type = Some(CommitHandlerType::Rename);
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+    config.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(Some(
+        &canonical_root.to_string_lossy(),
+    )));
+    config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Physical(
+        super::BuiltinPhysicalStoreKind::Local,
+    ));
     Ok(config)
 }
 
@@ -155,6 +167,10 @@ pub fn rooted_local_store_for_test(
     });
     store.commit_handler_type = Some(CommitHandlerType::Rename);
     store.store_prefix = store_prefix;
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    store.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(Some(
+        &canonical_root.to_string_lossy(),
+    )));
     Ok(store)
 }
 
@@ -226,29 +242,34 @@ impl StorageProvider for FileStoreProvider {
         let block_size = params.block_size.unwrap_or(DEFAULT_LOCAL_BLOCK_SIZE);
         let storage_options = StorageOptions(params.storage_options().cloned().unwrap_or_default());
         let local_fsync = storage_options.local_bool("local_fsync")?;
+        let local_writer_thread = storage_options.local_bool("local_writer_thread")?;
         let external_tag_coordination =
             storage_options.local_bool("local_tag_external_coordination")?;
 
         #[cfg(windows)]
-        let (inner, local_dir_operations) = match windows::extract_unc_path(&base_path)? {
-            Some(unc_path) => {
-                let inner = LocalFileSystem::new_with_prefix(unc_path.root)
-                    .map_err(crate::storage::backend::object_store::from_error)?
-                    .with_fsync(local_fsync);
-                let operations = FileSystemDirOperations {
-                    local_file_system: inner.clone(),
-                };
-                (
-                    inner,
-                    Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
-                )
-            }
-            None => (LocalFileSystem::new().with_fsync(local_fsync), None),
-        };
+        let (inner, local_dir_operations, unc_root_id) =
+            match windows::extract_unc_path(&base_path)? {
+                Some(unc_path) => {
+                    let inner = LocalFileSystem::new_with_prefix(unc_path.root)
+                        .map_err(crate::storage::backend::object_store::from_error)?
+                        .with_fsync(local_fsync);
+                    let operations = FileSystemDirOperations {
+                        local_file_system: inner.clone(),
+                    };
+                    (
+                        inner,
+                        Some(Arc::new(operations) as Arc<dyn LocalDirOperations>),
+                        Some(unc_path.store_prefix),
+                    )
+                }
+                None => (LocalFileSystem::new().with_fsync(local_fsync), None, None),
+            };
         #[cfg(not(windows))]
         let inner = LocalFileSystem::new().with_fsync(local_fsync);
         #[cfg(not(windows))]
         let local_dir_operations: Option<Arc<dyn LocalDirOperations>> = None;
+        #[cfg(not(windows))]
+        let unc_root_id: Option<String> = None;
 
         let scheme = base_path.scheme().to_owned();
         let local_io = match scheme.as_str() {
@@ -276,6 +297,7 @@ impl StorageProvider for FileStoreProvider {
         config.direct_local_io = local_dir_operations.is_none();
         config.local_dir_operations = local_dir_operations;
         config.local_fsync = local_fsync;
+        config.local_writer_thread = local_writer_thread;
         config.local_io = local_io;
         config.is_local = scheme != "file-object-store";
         config.is_remote = scheme == "file-object-store";
@@ -285,6 +307,12 @@ impl StorageProvider for FileStoreProvider {
             external_tag_coordination,
         });
         config.builtin_physical_store = Some(super::BuiltinPhysicalStoreKind::Local);
+        config.physical_store_id = Some(crate::storage::physical_id::local_physical_store_id(
+            unc_root_id.as_deref(),
+        ));
+        config.physical_store_provenance = Some(super::BuiltinPhysicalProviderKind::Physical(
+            super::BuiltinPhysicalStoreKind::Local,
+        ));
         Ok(config)
     }
 
@@ -358,7 +386,28 @@ mod tests {
         assert_eq!(std::fs::read(file_path).unwrap(), b"data");
     }
 
+    #[tokio::test]
+    async fn test_local_writer_thread_storage_option() {
+        for (value, expected) in [(None, false), (Some("true"), true), (Some("FALSE"), false)] {
+            let options: HashMap<String, String> = value
+                .map(|v| HashMap::from([("local_writer_thread".to_owned(), v.to_owned())]))
+                .unwrap_or_default();
+            let params = StorageParams {
+                storage_options_accessor: Some(Arc::new(
+                    StorageOptionsAccessor::with_static_options(options),
+                )),
+                ..Default::default()
+            };
+            let config = FileStoreProvider
+                .new_backend(Url::parse("file:///").unwrap(), &params)
+                .await
+                .unwrap();
+            assert_eq!(config.local_writer_thread, expected, "{value:?}");
+        }
+    }
+
     #[rstest]
+    #[case::writer_thread("local_writer_thread")]
     #[case::durability("local_fsync")]
     #[case::tag_coordination("local_tag_external_coordination")]
     #[tokio::test]

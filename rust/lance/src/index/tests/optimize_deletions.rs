@@ -151,7 +151,9 @@ async fn optimize_preserves_address_segment_after_deletes(
             .unwrap();
         // Legacy LabelList v1 remains eligible for deletion-driven cleanup.
         let selected =
-            select_segments_to_merge(&dataset, &[&legacy_base, tail], &OptimizeOptions::default());
+            select_segments_to_merge(&dataset, &[&legacy_base, tail], &OptimizeOptions::default())
+                .await
+                .unwrap();
         assert_eq!(selected.len(), 2);
     }
 

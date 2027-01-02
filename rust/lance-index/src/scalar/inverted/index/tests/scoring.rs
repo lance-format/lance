@@ -922,6 +922,7 @@ async fn search_test_impact_partition(
         impact_safe,
         exact_scoring_required,
         no_impact_fallback,
+        ..
     } = partition
         .load_posting_lists(
             tokens,
@@ -1075,6 +1076,7 @@ async fn assert_no_impact_bulk_conjunction_preserves_winner(with_phrase: bool) {
             impact_safe,
             exact_scoring_required,
             no_impact_fallback,
+            ..
         } = partition
             .load_posting_lists(
                 tokens.as_ref(),

@@ -105,7 +105,11 @@ impl Transaction {
         original_overlaid_frags: &HashMap<u32, &Fragment>,
         schema: &Schema,
     ) -> Result<()> {
-        if pure_update_frag_ids.is_empty() {
+        // Callers that do not declare which fields were modified (e.g. legacy
+        // Spark position-delta writers passing an empty list) cannot prove that
+        // an indexed column was untouched, so fail closed and leave rewritten
+        // fragments outside every index's fragment bitmap.
+        if pure_update_frag_ids.is_empty() || fields_for_preserving_frag_bitmap.is_empty() {
             return Ok(());
         }
 
@@ -2102,6 +2106,30 @@ mod tests {
         assert_eq!(
             indices[0].fragment_bitmap.as_ref().unwrap().contains(1),
             can_reuse
+        );
+    }
+
+    #[test]
+    fn test_register_pure_rewrite_rows_empty_fields_fails_closed() {
+        let schema = create_nested_test_schema();
+        let mut index = create_test_index("idx", 1, 2, Some([0].into_iter().collect()), false);
+        index.index_version = 0;
+        let mut indices = vec![index];
+        // Legacy Spark position-delta writers pass an empty
+        // `fields_for_preserving_frag_bitmap`; fail closed and do NOT register
+        // the rewritten fragment into the index's fragment bitmap.
+        Transaction::register_pure_rewrite_rows_update_frags_in_indices(
+            &mut indices,
+            &[1],
+            &[0],
+            &[],
+            &HashMap::new(),
+            &schema,
+        )
+        .unwrap();
+        assert!(
+            !indices[0].fragment_bitmap.as_ref().unwrap().contains(1),
+            "empty fields_for_preserving_frag_bitmap must not preserve coverage"
         );
     }
 

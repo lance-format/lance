@@ -81,7 +81,8 @@ impl Table {
         indices: &[u64],
         column: impl AsRef<str>,
     ) -> Result<Vec<Option<BlobFile>>> {
-        let addresses = row_offsets_to_row_addresses(&self.get_fragments(), indices).await?;
+        let fragments = self.load_file_fragments().await?;
+        let addresses = row_offsets_to_row_addresses(&fragments, indices).await?;
         self.take_blobs_by_addresses(&addresses, column).await
     }
 

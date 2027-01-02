@@ -54,9 +54,22 @@ fn prepared_blob_to_descriptor(
     let mut output_positions = Vec::with_capacity(values.len());
     let mut output_sizes = Vec::with_capacity(values.len());
     let mut output_ids = Vec::with_capacity(values.len());
-    // Avoid pre-allocating from `uris.values().len()`: sliced or non-URI rows
-    // can mask large unused strings in the backing buffer.
-    let mut output_uris = StringBuilder::with_capacity(values.len(), 0);
+    // Sum exact URI bytes for valid URI-bearing rows so `StringBuilder`
+    // allocates exact capacity up front without `RawVec` doubling waste or
+    // retaining sliced/masked backing buffers.
+    let mut uri_data_bytes = 0usize;
+    for row in 0..values.len() {
+        if values.is_null(row) {
+            continue;
+        }
+        if matches!(
+            BlobKind::try_from(kinds.value(row))?,
+            BlobKind::Managed | BlobKind::ManagedWithBase | BlobKind::External
+        ) {
+            uri_data_bytes = uri_data_bytes.saturating_add(uris.value(row).len());
+        }
+    }
+    let mut output_uris = StringBuilder::with_capacity(values.len(), uri_data_bytes);
 
     for row in 0..values.len() {
         if values.is_null(row) {
@@ -145,6 +158,21 @@ fn prepared_blob_to_descriptor(
     Ok((Arc::new(descriptor), field))
 }
 
+fn arrow_field_contains_prepared_blob_v2(field: &ArrowField) -> bool {
+    if blob_v2_layout(field) == Some(BlobV2Layout::Prepared) {
+        return true;
+    }
+    match field.data_type() {
+        ArrowDataType::Struct(children) => children
+            .iter()
+            .any(|child| arrow_field_contains_prepared_blob_v2(child)),
+        ArrowDataType::List(child) | ArrowDataType::LargeList(child) => {
+            arrow_field_contains_prepared_blob_v2(child)
+        }
+        _ => false,
+    }
+}
+
 fn prepared_field_to_descriptor(
     array: &ArrayRef,
     field: &Arc<ArrowField>,
@@ -152,17 +180,20 @@ fn prepared_field_to_descriptor(
     if blob_v2_layout(field.as_ref()) == Some(BlobV2Layout::Prepared) {
         return prepared_blob_to_descriptor(array, field.as_ref());
     }
+    if !arrow_field_contains_prepared_blob_v2(field.as_ref()) {
+        return Ok((array.clone(), field.clone()));
+    }
 
     match field.data_type() {
         ArrowDataType::Struct(children) => {
             let values = array.as_struct();
-            let converted = values
-                .columns()
-                .iter()
-                .zip(children.iter())
-                .map(|(array, field)| prepared_field_to_descriptor(array, field))
-                .collect::<Result<Vec<_>>>()?;
-            let (arrays, fields): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
+            let mut arrays = Vec::with_capacity(children.len());
+            let mut fields = Vec::with_capacity(children.len());
+            for (array, field) in values.columns().iter().zip(children.iter()) {
+                let (arr, fld) = prepared_field_to_descriptor(array, field)?;
+                arrays.push(arr);
+                fields.push(fld);
+            }
             let output = StructArray::try_new(fields.into(), arrays, values.nulls().cloned())?;
             let field = Arc::new(
                 ArrowField::new(
@@ -217,13 +248,22 @@ fn prepared_field_to_descriptor(
 }
 
 pub fn prepared_blob_batch_to_descriptors(batch: &RecordBatch) -> Result<RecordBatch> {
-    let converted = batch
-        .columns()
+    if !batch
+        .schema()
+        .fields()
         .iter()
-        .zip(batch.schema().fields().iter())
-        .map(|(array, field)| prepared_field_to_descriptor(array, field))
-        .collect::<Result<Vec<_>>>()?;
-    let (columns, fields): (Vec<_>, Vec<_>) = converted.into_iter().unzip();
+        .any(|field| arrow_field_contains_prepared_blob_v2(field))
+    {
+        return Ok(batch.clone());
+    }
+    let num_columns = batch.num_columns();
+    let mut columns = Vec::with_capacity(num_columns);
+    let mut fields = Vec::with_capacity(num_columns);
+    for (array, field) in batch.columns().iter().zip(batch.schema().fields().iter()) {
+        let (col, fld) = prepared_field_to_descriptor(array, field)?;
+        columns.push(col);
+        fields.push(fld);
+    }
     let schema = Arc::new(ArrowSchema::new_with_metadata(
         fields,
         batch.schema().metadata().clone(),
@@ -712,5 +752,34 @@ mod tests {
         }
         assert_eq!(actual_uris.value_data().len(), 0);
         assert_eq!(actual_uris.values().capacity(), 0);
+    }
+
+    #[test]
+    fn prepared_blob_to_descriptor_exact_uri_capacity_no_doubling() {
+        let uri = format!("s3://bucket/{}", "a".repeat(900 - "s3://bucket/".len()));
+        assert_eq!(uri.len(), 900);
+        let rows = 4_097usize;
+        let mut builder = BlobDescriptorArrayBuilder::new("blob");
+        for _ in 0..rows {
+            builder
+                .push(BlobDescriptor::External {
+                    base_id: 0,
+                    uri: uri.clone(),
+                    offset: 0,
+                    size: 16,
+                })
+                .unwrap();
+        }
+        let (field, array) = builder.finish().unwrap().into_parts();
+        let (actual, _) = prepared_blob_to_descriptor(&array, &field).unwrap();
+        let actual_uris = actual
+            .as_struct()
+            .column_by_name("blob_uri")
+            .unwrap()
+            .as_string::<i32>();
+        let expected_bytes = rows * uri.len();
+        assert_eq!(expected_bytes, 3_687_300);
+        assert_eq!(actual_uris.value_data().len(), expected_bytes);
+        assert_eq!(actual_uris.values().capacity(), expected_bytes);
     }
 }

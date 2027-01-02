@@ -21,11 +21,12 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use arrow::datatypes::ArrowNativeType;
+use arrow::row::{RowConverter, Rows, SortField};
 use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Type, Utf8Type};
 use arrow_array::{
     Array, ArrayRef, BinaryViewArray, FixedSizeListArray, GenericByteArray, GenericListArray,
-    GenericListViewArray, MapArray, RecordBatch, StringViewArray, StructArray, UInt32Array,
-    downcast_dictionary_array,
+    GenericListViewArray, Int32Array, Int64Array, MapArray, RecordBatch, StringViewArray,
+    StructArray, UInt32Array, UInt64Array, downcast_dictionary_array,
 };
 use arrow_ord::ord::{DynComparator, make_comparator};
 use arrow_ord::sort::{SortColumn, lexsort_to_indices};
@@ -35,8 +36,12 @@ use arrow_select::interleave::interleave_record_batch;
 use arrow_select::take::take_record_batch;
 use datafusion_common::tree_node::{Transformed, TreeNode};
 use datafusion_common::{DataFusionError, Result as DFResult, resources_err};
-use datafusion_execution::memory_pool::{MemoryConsumer, MemoryReservation};
+use datafusion_execution::memory_pool::{
+    MemoryConsumer, MemoryLimit, MemoryPool, MemoryReservation,
+};
+use datafusion_execution::runtime_env::RuntimeEnv;
 use datafusion_execution::{SendableRecordBatchStream, SpillFile, TaskContext};
+use datafusion_physical_expr::expressions::Column;
 use datafusion_physical_expr::{LexOrdering, PhysicalExpr};
 use datafusion_physical_plan::metrics::{
     Count, ExecutionPlanMetricsSet, MetricBuilder, MetricsSet, SpillMetrics,
@@ -409,7 +414,8 @@ fn view_data_buffer_bytes(col: &dyn Array) -> usize {
 /// Logical memory size of `batch` without double-counting buffers that share a
 /// single backing allocation (e.g., Arrow IPC decoded batches where every column
 /// and offset buffer slices one contiguous IPC message body).
-fn batch_logical_memory_size(batch: &RecordBatch) -> usize {
+#[doc(hidden)]
+pub fn batch_logical_memory_size(batch: &RecordBatch) -> usize {
     batch
         .columns()
         .iter()
@@ -1080,48 +1086,42 @@ async fn execute_byte_bounded_sort(
             let ranges =
                 compute_sorted_slice_ranges(&combined, &indices, cfg.target_spill_batch_bytes);
             let base_bytes = combined_bytes.saturating_add(indices_bytes);
-            reservation.try_resize(base_bytes)?;
+            // Retain the full `slice_peak = base_bytes + max_actual_slice_bytes`
+            // (`<= required_peak` already granted above) steady across all slices
+            // until the final slice/drop so downstream builders sharing the same
+            // `FairSpillPool` cannot starve subsequent slices between yields.
+            let max_actual_slice_bytes = ranges
+                .iter()
+                .map(|(_, _, est_bytes)| (*est_bytes).min(combined_bytes))
+                .max()
+                .unwrap_or(0);
+            let slice_peak = base_bytes.saturating_add(max_actual_slice_bytes);
+            reservation.try_resize(slice_peak)?;
 
-            // Materialize each sorted slice lazily on demand while carrying the live
-            // reservation for `combined` + `indices` until the final slice is yielded.
+            // Materialize each sorted slice lazily on demand while holding
+            // `slice_peak` steady until the final slice is yielded or dropped.
             let lazy_stream = stream::try_unfold(
-                (
-                    Some((combined, indices, ranges)),
-                    base_bytes,
-                    combined_bytes,
-                    reservation,
-                ),
-                |(mut state, base_bytes, combined_bytes, res)| async move {
+                (Some((combined, indices, ranges)), reservation),
+                |(mut state, res)| async move {
                     let Some((combined, indices, mut ranges)) = state.take() else {
                         res.free();
                         return Ok(None);
                     };
-                    let Some((start, len, est_bytes)) = ranges.pop_front() else {
+                    let Some((start, len, _est_bytes)) = ranges.pop_front() else {
                         drop(indices);
                         drop(combined);
                         res.free();
                         return Ok(None);
                     };
-                    let slice_reserve = est_bytes.min(combined_bytes);
-                    res.try_resize(base_bytes.saturating_add(slice_reserve))?;
                     let sub_idx = indices.slice(start, len);
                     let taken = take_record_batch(&combined, &sub_idx)?;
                     if ranges.is_empty() {
                         drop(indices);
                         drop(combined);
                         res.free();
-                        Ok(Some((taken, (None, base_bytes, combined_bytes, res))))
+                        Ok(Some((taken, (None, res))))
                     } else {
-                        res.try_resize(base_bytes)?;
-                        Ok(Some((
-                            taken,
-                            (
-                                Some((combined, indices, ranges)),
-                                base_bytes,
-                                combined_bytes,
-                                res,
-                            ),
-                        )))
+                        Ok(Some((taken, (Some((combined, indices, ranges)), res))))
                     }
                 },
             );
@@ -1427,6 +1427,56 @@ struct KWayMergeState {
     pending_refill: Option<usize>,
 }
 
+/// Shared binary min-heap push over run indices ordered by `cmp`.
+fn min_heap_push<F: Fn(usize, usize) -> Ordering>(heap: &mut Vec<usize>, run_idx: usize, cmp: F) {
+    heap.push(run_idx);
+    let mut idx = heap.len() - 1;
+    while idx > 0 {
+        let parent = (idx - 1) / 2;
+        if cmp(heap[idx], heap[parent]) == Ordering::Less {
+            heap.swap(idx, parent);
+            idx = parent;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Shared binary min-heap sift-down from `idx` over run indices ordered by `cmp`.
+#[inline]
+fn min_heap_sift_down<F: Fn(usize, usize) -> Ordering>(heap: &mut [usize], mut idx: usize, cmp: F) {
+    let len = heap.len();
+    loop {
+        let left = 2 * idx + 1;
+        let right = left + 1;
+        let mut smallest = idx;
+        if left < len && cmp(heap[left], heap[smallest]) == Ordering::Less {
+            smallest = left;
+        }
+        if right < len && cmp(heap[right], heap[smallest]) == Ordering::Less {
+            smallest = right;
+        }
+        if smallest != idx {
+            heap.swap(idx, smallest);
+            idx = smallest;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Shared binary min-heap pop over run indices ordered by `cmp`.
+fn min_heap_pop<F: Fn(usize, usize) -> Ordering>(heap: &mut Vec<usize>, cmp: F) -> Option<usize> {
+    if heap.is_empty() {
+        return None;
+    }
+    let top = heap.swap_remove(0);
+    if !heap.is_empty() {
+        min_heap_sift_down(heap, 0, cmp);
+    }
+    Some(top)
+}
+
 impl KWayMergeState {
     #[allow(clippy::too_many_arguments)]
     async fn new(
@@ -1552,18 +1602,23 @@ impl KWayMergeState {
         Ok(())
     }
 
-    fn compare_runs(&self, lhs: usize, rhs: usize) -> Ordering {
+    fn compare_runs_inner(
+        cursors: &[RunCursor],
+        pair_cmps: &[Vec<Option<Vec<DynComparator>>>],
+        lhs: usize,
+        rhs: usize,
+    ) -> Ordering {
         if lhs == rhs {
             return Ordering::Equal;
         }
-        let lhs_row = self.cursors[lhs].row_idx;
-        let rhs_row = self.cursors[rhs].row_idx;
+        let lhs_row = cursors[lhs].row_idx;
+        let rhs_row = cursors[rhs].row_idx;
         let (a, b, a_row, b_row, reversed) = if lhs < rhs {
             (lhs, rhs, lhs_row, rhs_row, false)
         } else {
             (rhs, lhs, rhs_row, lhs_row, true)
         };
-        let cmps = self.pair_cmps[a][b]
+        let cmps = pair_cmps[a][b]
             .as_ref()
             .expect("active run pair comparator must exist");
         for cmp in cmps {
@@ -1577,50 +1632,19 @@ impl KWayMergeState {
     }
 
     fn heap_push(&mut self, run_idx: usize) {
-        self.heap.push(run_idx);
-        let mut idx = self.heap.len() - 1;
-        while idx > 0 {
-            let parent = (idx - 1) / 2;
-            if self.compare_runs(self.heap[idx], self.heap[parent]) == Ordering::Less {
-                self.heap.swap(idx, parent);
-                idx = parent;
-            } else {
-                break;
-            }
-        }
+        let cursors = &self.cursors;
+        let pair_cmps = &self.pair_cmps;
+        min_heap_push(&mut self.heap, run_idx, |lhs, rhs| {
+            Self::compare_runs_inner(cursors, pair_cmps, lhs, rhs)
+        });
     }
 
     fn heap_pop(&mut self) -> Option<usize> {
-        if self.heap.is_empty() {
-            return None;
-        }
-        let top = self.heap.swap_remove(0);
-        if !self.heap.is_empty() {
-            let mut idx = 0;
-            let len = self.heap.len();
-            loop {
-                let left = 2 * idx + 1;
-                let right = left + 1;
-                let mut smallest = idx;
-                if left < len
-                    && self.compare_runs(self.heap[left], self.heap[smallest]) == Ordering::Less
-                {
-                    smallest = left;
-                }
-                if right < len
-                    && self.compare_runs(self.heap[right], self.heap[smallest]) == Ordering::Less
-                {
-                    smallest = right;
-                }
-                if smallest != idx {
-                    self.heap.swap(idx, smallest);
-                    idx = smallest;
-                } else {
-                    break;
-                }
-            }
-        }
-        Some(top)
+        let cursors = &self.cursors;
+        let pair_cmps = &self.pair_cmps;
+        min_heap_pop(&mut self.heap, |lhs, rhs| {
+            Self::compare_runs_inner(cursors, pair_cmps, lhs, rhs)
+        })
     }
 
     async fn next_batch(&mut self) -> DFResult<Option<RecordBatch>> {
@@ -1766,6 +1790,1682 @@ impl KWayMergeState {
 }
 
 #[cfg(test)]
+tokio::task_local! {
+    static TEST_CONVERT_COLUMNS_CALLS: std::cell::Cell<usize>;
+}
+
+/// Arrow block-encodes variable-length bytes in 32-byte blocks (+1 tag/block,
+/// padded to 32 bytes per non-empty value + 1 null/empty sentinel).
+#[inline]
+fn encoded_varlen_entry_bytes(len: usize) -> usize {
+    len.saturating_add(len / 32).saturating_add(36)
+}
+
+fn estimate_encoded_column_bytes(col: &dyn Array, num_rows: usize) -> usize {
+    match col.data_type() {
+        DataType::Null => 0,
+        DataType::Boolean => num_rows.saturating_mul(2),
+        dt if dt.primitive_width().is_some() => {
+            num_rows.saturating_mul(dt.primitive_width().unwrap() + 1)
+        }
+        DataType::FixedSizeBinary(w) => num_rows.saturating_mul((*w).max(0) as usize + 1),
+        DataType::Utf8 => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<GenericByteArray<Utf8Type>>()
+                .unwrap();
+            let offsets = arr.value_offsets();
+            let payload = (i64::from(offsets[arr.len()]) - i64::from(offsets[0])).max(0) as usize;
+            payload
+                .saturating_add(payload / 32)
+                .saturating_add(num_rows.saturating_mul(36))
+        }
+        DataType::LargeUtf8 => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<GenericByteArray<LargeUtf8Type>>()
+                .unwrap();
+            let offsets = arr.value_offsets();
+            let payload = (offsets[arr.len()] - offsets[0]).max(0) as usize;
+            payload
+                .saturating_add(payload / 32)
+                .saturating_add(num_rows.saturating_mul(36))
+        }
+        DataType::Binary => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<GenericByteArray<BinaryType>>()
+                .unwrap();
+            let offsets = arr.value_offsets();
+            let payload = (i64::from(offsets[arr.len()]) - i64::from(offsets[0])).max(0) as usize;
+            payload
+                .saturating_add(payload / 32)
+                .saturating_add(num_rows.saturating_mul(36))
+        }
+        DataType::LargeBinary => {
+            let arr = col
+                .as_any()
+                .downcast_ref::<GenericByteArray<LargeBinaryType>>()
+                .unwrap();
+            let offsets = arr.value_offsets();
+            let payload = (offsets[arr.len()] - offsets[0]).max(0) as usize;
+            payload
+                .saturating_add(payload / 32)
+                .saturating_add(num_rows.saturating_mul(36))
+        }
+        DataType::Utf8View => {
+            let arr = col.as_any().downcast_ref::<StringViewArray>().unwrap();
+            let payload: usize = (0..arr.len())
+                .map(|i| {
+                    if arr.is_valid(i) {
+                        arr.value(i).len()
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            payload
+                .saturating_add(payload / 32)
+                .saturating_add(num_rows.saturating_mul(36))
+        }
+        DataType::BinaryView => {
+            let arr = col.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+            let payload: usize = (0..arr.len())
+                .map(|i| {
+                    if arr.is_valid(i) {
+                        arr.value(i).len()
+                    } else {
+                        0
+                    }
+                })
+                .sum();
+            payload
+                .saturating_add(payload / 32)
+                .saturating_add(num_rows.saturating_mul(36))
+        }
+        // Arrow `RowConverter::convert_columns` hydrates EVERY dictionary
+        // reference into the encoded row buffer (not compressed dictionary
+        // memory). Sum the hydrated per-row encoded size across all keys.
+        DataType::Dictionary(_, _) => downcast_dictionary_array! {
+            col => {
+                let values = col.values().as_ref();
+                match values.data_type() {
+                    DataType::Null => 0,
+                    DataType::Boolean => num_rows.saturating_mul(2),
+                    dt if dt.primitive_width().is_some() => {
+                        num_rows.saturating_mul(dt.primitive_width().unwrap() + 1)
+                    }
+                    DataType::FixedSizeBinary(w) => {
+                        num_rows.saturating_mul((*w).max(0) as usize + 1)
+                    }
+                    DataType::Utf8 => {
+                        let vals = values
+                            .as_any()
+                            .downcast_ref::<GenericByteArray<Utf8Type>>()
+                            .unwrap();
+                        col.keys().iter().fold(0usize, |acc, k| {
+                            let add = match k {
+                                Some(idx) => {
+                                    let i = idx as usize;
+                                    if vals.is_valid(i) {
+                                        encoded_varlen_entry_bytes(vals.value(i).len())
+                                    } else {
+                                        1
+                                    }
+                                }
+                                None => 1,
+                            };
+                            acc.saturating_add(add)
+                        })
+                    }
+                    DataType::LargeUtf8 => {
+                        let vals = values
+                            .as_any()
+                            .downcast_ref::<GenericByteArray<LargeUtf8Type>>()
+                            .unwrap();
+                        col.keys().iter().fold(0usize, |acc, k| {
+                            let add = match k {
+                                Some(idx) => {
+                                    let i = idx as usize;
+                                    if vals.is_valid(i) {
+                                        encoded_varlen_entry_bytes(vals.value(i).len())
+                                    } else {
+                                        1
+                                    }
+                                }
+                                None => 1,
+                            };
+                            acc.saturating_add(add)
+                        })
+                    }
+                    DataType::Binary => {
+                        let vals = values
+                            .as_any()
+                            .downcast_ref::<GenericByteArray<BinaryType>>()
+                            .unwrap();
+                        col.keys().iter().fold(0usize, |acc, k| {
+                            let add = match k {
+                                Some(idx) => {
+                                    let i = idx as usize;
+                                    if vals.is_valid(i) {
+                                        encoded_varlen_entry_bytes(vals.value(i).len())
+                                    } else {
+                                        1
+                                    }
+                                }
+                                None => 1,
+                            };
+                            acc.saturating_add(add)
+                        })
+                    }
+                    DataType::LargeBinary => {
+                        let vals = values
+                            .as_any()
+                            .downcast_ref::<GenericByteArray<LargeBinaryType>>()
+                            .unwrap();
+                        col.keys().iter().fold(0usize, |acc, k| {
+                            let add = match k {
+                                Some(idx) => {
+                                    let i = idx as usize;
+                                    if vals.is_valid(i) {
+                                        encoded_varlen_entry_bytes(vals.value(i).len())
+                                    } else {
+                                        1
+                                    }
+                                }
+                                None => 1,
+                            };
+                            acc.saturating_add(add)
+                        })
+                    }
+                    DataType::Utf8View => {
+                        let vals = values.as_any().downcast_ref::<StringViewArray>().unwrap();
+                        col.keys().iter().fold(0usize, |acc, k| {
+                            let add = match k {
+                                Some(idx) => {
+                                    let i = idx as usize;
+                                    if vals.is_valid(i) {
+                                        encoded_varlen_entry_bytes(vals.value(i).len())
+                                    } else {
+                                        1
+                                    }
+                                }
+                                None => 1,
+                            };
+                            acc.saturating_add(add)
+                        })
+                    }
+                    DataType::BinaryView => {
+                        let vals = values.as_any().downcast_ref::<BinaryViewArray>().unwrap();
+                        col.keys().iter().fold(0usize, |acc, k| {
+                            let add = match k {
+                                Some(idx) => {
+                                    let i = idx as usize;
+                                    if vals.is_valid(i) {
+                                        encoded_varlen_entry_bytes(vals.value(i).len())
+                                    } else {
+                                        1
+                                    }
+                                }
+                                None => 1,
+                            };
+                            acc.saturating_add(add)
+                        })
+                    }
+                    _ => {
+                        let vals_bound = estimate_encoded_column_bytes(values, values.len());
+                        let per_row = vals_bound
+                            .div_ceil(values.len().max(1))
+                            .max(64);
+                        num_rows.saturating_mul(per_row)
+                    }
+                }
+            }
+            _ => unreachable!("non-dictionary matched DataType::Dictionary"),
+        },
+        _ => col
+            .get_array_memory_size()
+            .saturating_mul(2)
+            .saturating_add(num_rows.saturating_mul(64)),
+    }
+}
+
+/// Arrow `RowConverter::convert_columns` encodes each dictionary column's
+/// `values()` array into a temporary `Rows` buffer and keeps it live while
+/// allocating and filling the hydrated output `Rows`. Reserve this temporary
+/// scratch before calling `convert_columns` and release it once conversion
+/// finishes.
+fn estimate_dictionary_convert_scratch_bytes(key_arrays: &[ArrayRef]) -> usize {
+    let mut total = 0usize;
+    for col in key_arrays {
+        if matches!(col.data_type(), DataType::Dictionary(_, _)) {
+            downcast_dictionary_array! {
+                col => {
+                    let values = col.values();
+                    let val_len = values.len();
+                    if val_len > 0 {
+                        let scratch = val_len
+                            .saturating_add(1)
+                            .saturating_mul(std::mem::size_of::<usize>())
+                            .saturating_add(1024)
+                            .saturating_add(estimate_encoded_column_bytes(values.as_ref(), val_len));
+                        total = total.saturating_add(scratch);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    total
+}
+
+/// Conservative upper bound on the byte size of `arrow::row::Rows` produced by
+/// `RowConverter::convert_columns(&key_arrays)` BEFORE allocating the encoded
+/// row buffer, so unfeasible keys (including hydrated dictionaries) fail
+/// admission prior to encoding.
+fn estimate_encoded_rows_bytes(key_arrays: &[ArrayRef], num_rows: usize) -> usize {
+    if num_rows == 0 {
+        return 0;
+    }
+    // `Rows::offsets` stores `num_rows + 1` usize entries plus constant slack.
+    let mut total = num_rows
+        .saturating_add(1)
+        .saturating_mul(std::mem::size_of::<usize>())
+        .saturating_add(1024);
+
+    for col in key_arrays {
+        total = total.saturating_add(estimate_encoded_column_bytes(col.as_ref(), num_rows));
+    }
+    total
+}
+
+/// Conservative upper bound on the bytes `RowConverter::convert_columns`
+/// requires to encode `col` (including temporary dictionary-values scratch).
+/// Shared between `byte_bounded_kway_merge` and scalar merge input rechunking
+/// so high-repetition dictionary batches are split before hitting `RowConverter`.
+#[doc(hidden)]
+pub fn estimate_key_column_row_encoding_bytes(col: &ArrayRef, num_rows: usize) -> usize {
+    if num_rows == 0 {
+        return 0;
+    }
+    let cols = std::slice::from_ref(col);
+    estimate_encoded_rows_bytes(cols, num_rows)
+        .saturating_add(estimate_dictionary_convert_scratch_bytes(cols))
+}
+
+/// Lazily-registered `can_spill = false` reservation for [`DynamicKWayMergeState`].
+struct MergeReservation {
+    pool: Arc<dyn MemoryPool>,
+    consumer_name: String,
+    inner: Option<MemoryReservation>,
+}
+
+impl MergeReservation {
+    fn new(pool: Arc<dyn MemoryPool>, consumer_name: String) -> Self {
+        Self {
+            pool,
+            consumer_name,
+            inner: None,
+        }
+    }
+
+    fn try_grow(&mut self, bytes: usize) -> DFResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let res = self.inner.get_or_insert_with(|| {
+            MemoryConsumer::new(self.consumer_name.clone()).register(&self.pool)
+        });
+        match res.try_grow(bytes) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if res.size() == 0 {
+                    self.inner = None;
+                }
+                Err(e)
+            }
+        }
+    }
+
+    fn shrink(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        if let Some(res) = self.inner.as_mut() {
+            let cur = res.size();
+            if bytes >= cur {
+                res.free();
+                self.inner = None;
+            } else {
+                res.shrink(bytes);
+            }
+        }
+    }
+
+    fn free(&mut self) {
+        if let Some(res) = self.inner.take() {
+            res.free();
+        }
+    }
+}
+
+impl Drop for MergeReservation {
+    fn drop(&mut self) {
+        self.free();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum FastKeyKind {
+    Int64,
+    UInt64,
+    Int32,
+    UInt32,
+}
+
+#[derive(Clone, Copy)]
+struct FastKeySpec {
+    col_idx: usize,
+    kind: FastKeyKind,
+    descending: bool,
+    nulls_first: bool,
+}
+
+impl FastKeySpec {
+    fn from_ordering(schema: &SchemaRef, ordering: &LexOrdering) -> Option<Self> {
+        if ordering.len() != 1 {
+            return None;
+        }
+        let sort_expr = &ordering[0];
+        let col = sort_expr.expr.downcast_ref::<Column>()?;
+        let col_idx = col.index();
+        let field = schema.fields().get(col_idx)?;
+        let kind = match field.data_type() {
+            DataType::Int64 => FastKeyKind::Int64,
+            DataType::UInt64 => FastKeyKind::UInt64,
+            DataType::Int32 => FastKeyKind::Int32,
+            DataType::UInt32 => FastKeyKind::UInt32,
+            _ => return None,
+        };
+        Some(Self {
+            col_idx,
+            kind,
+            descending: sort_expr.options.descending,
+            nulls_first: sort_expr.options.nulls_first,
+        })
+    }
+
+    fn extract(&self, batch: &RecordBatch) -> Option<CursorKeys> {
+        let col = batch.columns().get(self.col_idx)?.as_any();
+        match self.kind {
+            FastKeyKind::Int64 => col
+                .downcast_ref::<Int64Array>()
+                .cloned()
+                .map(CursorKeys::Int64),
+            FastKeyKind::UInt64 => col
+                .downcast_ref::<UInt64Array>()
+                .cloned()
+                .map(CursorKeys::UInt64),
+            FastKeyKind::Int32 => col
+                .downcast_ref::<Int32Array>()
+                .cloned()
+                .map(CursorKeys::Int32),
+            FastKeyKind::UInt32 => col
+                .downcast_ref::<UInt32Array>()
+                .cloned()
+                .map(CursorKeys::UInt32),
+        }
+    }
+}
+
+enum CursorKeys {
+    Int64(Int64Array),
+    UInt64(UInt64Array),
+    Int32(Int32Array),
+    UInt32(UInt32Array),
+    Rows(Rows),
+}
+
+#[inline]
+fn cmp_opt_ord<T: Ord>(
+    lhs: Option<T>,
+    rhs: Option<T>,
+    descending: bool,
+    nulls_first: bool,
+) -> Ordering {
+    match (lhs, rhs) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => {
+            if nulls_first {
+                Ordering::Less
+            } else {
+                Ordering::Greater
+            }
+        }
+        (Some(_), None) => {
+            if nulls_first {
+                Ordering::Greater
+            } else {
+                Ordering::Less
+            }
+        }
+        (Some(a), Some(b)) => {
+            let ord = a.cmp(&b);
+            if descending { ord.reverse() } else { ord }
+        }
+    }
+}
+
+fn fixed_schema_row_bytes(schema: &SchemaRef) -> Option<usize> {
+    let mut total = 0usize;
+    for field in schema.fields() {
+        let w = match field.data_type() {
+            DataType::Boolean => 1,
+            DataType::FixedSizeBinary(n) => usize::try_from(*n).ok()?,
+            dt => dt.primitive_width()?,
+        };
+        total = total.saturating_add(w);
+    }
+    Some(total.max(1))
+}
+
+struct DynamicRunCursor {
+    stream: SendableRecordBatchStream,
+    current_batch: Option<RecordBatch>,
+    rows: Option<CursorKeys>,
+    row_idx: usize,
+    exhausted: bool,
+    /// Exact bytes reserved for this cursor (`struct_bytes + batch_bytes + rows_bytes`).
+    live_bytes: usize,
+}
+
+const PER_DYNAMIC_CURSOR_STRUCT_BYTES: usize =
+    std::mem::size_of::<DynamicRunCursor>() + 2 * std::mem::size_of::<usize>();
+
+enum LoadBatchOutcome {
+    Loaded,
+    YieldForReclaim,
+}
+
+/// Linear-space O(k) pull-driven k-way merge backed by `arrow::row::RowConverter`
+/// (with zero-allocation direct comparison for single-column primitive integer
+/// keys) with strict `MemoryPool` admission, pre-convert encoded-size
+/// reservation, zero multi-cursor `grow_oversize`, and budget-bounded staged /
+/// mid-stream reactive suffix-reduction spill via [`SpillManager`].
+struct DynamicKWayMergeState {
+    schema: SchemaRef,
+    ordering: LexOrdering,
+    row_converter: Arc<RowConverter>,
+    fast_key: Option<FastKeySpec>,
+    fixed_row_bytes: Option<usize>,
+    cursors: Vec<DynamicRunCursor>,
+    heap: Vec<usize>,
+    target_output_bytes: usize,
+    max_merge_picks: usize,
+    reservation: MergeReservation,
+    spill_manager: SpillManager,
+    stage_cursor_budget: Option<usize>,
+    total_cursor_bytes: usize,
+    pending_singleton: Option<(usize, RecordBatch, usize)>,
+    pending_refill: Option<usize>,
+    yield_on_pressure: bool,
+    already_yielded_for_reclaim: bool,
+    is_constrained_cgroup: bool,
+    reclaimed_batches: usize,
+}
+
+impl Drop for DynamicKWayMergeState {
+    fn drop(&mut self) {
+        self.pending_singleton = None;
+        self.cursors.clear();
+        self.total_cursor_bytes = 0;
+        self.reservation.free();
+    }
+}
+
+impl DynamicKWayMergeState {
+    #[inline]
+    fn compare_runs_inner(
+        cursors: &[DynamicRunCursor],
+        fast_key: Option<FastKeySpec>,
+        lhs: usize,
+        rhs: usize,
+    ) -> Ordering {
+        if lhs == rhs {
+            return Ordering::Equal;
+        }
+        let lhs_keys = cursors[lhs]
+            .rows
+            .as_ref()
+            .expect("active cursor must have keys");
+        let rhs_keys = cursors[rhs]
+            .rows
+            .as_ref()
+            .expect("active cursor must have keys");
+        let li = cursors[lhs].row_idx;
+        let ri = cursors[rhs].row_idx;
+        let ord = match (lhs_keys, rhs_keys, fast_key) {
+            (CursorKeys::Int64(a), CursorKeys::Int64(b), Some(spec)) => {
+                let lv = (!a.is_null(li)).then(|| a.value(li));
+                let rv = (!b.is_null(ri)).then(|| b.value(ri));
+                cmp_opt_ord(lv, rv, spec.descending, spec.nulls_first)
+            }
+            (CursorKeys::UInt64(a), CursorKeys::UInt64(b), Some(spec)) => {
+                let lv = (!a.is_null(li)).then(|| a.value(li));
+                let rv = (!b.is_null(ri)).then(|| b.value(ri));
+                cmp_opt_ord(lv, rv, spec.descending, spec.nulls_first)
+            }
+            (CursorKeys::Int32(a), CursorKeys::Int32(b), Some(spec)) => {
+                let lv = (!a.is_null(li)).then(|| a.value(li));
+                let rv = (!b.is_null(ri)).then(|| b.value(ri));
+                cmp_opt_ord(lv, rv, spec.descending, spec.nulls_first)
+            }
+            (CursorKeys::UInt32(a), CursorKeys::UInt32(b), Some(spec)) => {
+                let lv = (!a.is_null(li)).then(|| a.value(li));
+                let rv = (!b.is_null(ri)).then(|| b.value(ri));
+                cmp_opt_ord(lv, rv, spec.descending, spec.nulls_first)
+            }
+            (CursorKeys::Rows(a), CursorKeys::Rows(b), _) => a.row(li).cmp(&b.row(ri)),
+            _ => unreachable!("mismatched cursor key representations"),
+        };
+        if ord != Ordering::Equal {
+            ord
+        } else {
+            lhs.cmp(&rhs)
+        }
+    }
+
+    fn heap_push(&mut self, run_idx: usize) {
+        let cursors = &self.cursors;
+        let fast_key = self.fast_key;
+        min_heap_push(&mut self.heap, run_idx, |lhs, rhs| {
+            Self::compare_runs_inner(cursors, fast_key, lhs, rhs)
+        });
+    }
+
+    fn heap_pop(&mut self) -> Option<usize> {
+        let cursors = &self.cursors;
+        let fast_key = self.fast_key;
+        min_heap_pop(&mut self.heap, |lhs, rhs| {
+            Self::compare_runs_inner(cursors, fast_key, lhs, rhs)
+        })
+    }
+
+    #[inline]
+    fn heap_sift_down_root(&mut self) {
+        let cursors = &self.cursors;
+        let fast_key = self.fast_key;
+        min_heap_sift_down(&mut self.heap, 0, |lhs, rhs| {
+            Self::compare_runs_inner(cursors, fast_key, lhs, rhs)
+        });
+    }
+
+    fn rebuild_heap(&mut self) {
+        self.heap.clear();
+        for idx in 0..self.cursors.len() {
+            if self.cursors[idx].current_batch.is_some() {
+                self.heap_push(idx);
+            }
+        }
+    }
+
+    fn active_cursor_indices_excluding(&self, exclude: usize) -> Vec<usize> {
+        self.cursors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (i != exclude && c.current_batch.is_some()).then_some(i))
+            .collect()
+    }
+
+    fn clear_cursor_data(&mut self, run_idx: usize) {
+        let cursor = &mut self.cursors[run_idx];
+        let keep_struct = if cursor.exhausted {
+            0
+        } else {
+            PER_DYNAMIC_CURSOR_STRUCT_BYTES.min(cursor.live_bytes)
+        };
+        let to_free = cursor.live_bytes.saturating_sub(keep_struct);
+        cursor.rows = None;
+        let prev_bytes = cursor
+            .current_batch
+            .take()
+            .map(|b| batch_logical_memory_size(&b))
+            .unwrap_or(0);
+        cursor.row_idx = 0;
+        cursor.live_bytes = keep_struct;
+        self.total_cursor_bytes = self.total_cursor_bytes.saturating_sub(to_free);
+        self.reservation.shrink(to_free);
+        if self.is_constrained_cgroup {
+            self.reclaimed_batches += 1;
+            if prev_bytes >= 2 * 1024 * 1024 || self.reclaimed_batches.is_multiple_of(8) {
+                lance_core::memory::trim_glibc_heap();
+            }
+        }
+    }
+
+    /// Extract direct primitive integer keys (zero allocation) or encode
+    /// `key_arrays` into `Rows` ONLY AFTER conservatively reserving an upper
+    /// bound on the encoded size plus any temporary dictionary-values
+    /// conversion scratch, reconciling to exact `rows.size()` upon completion.
+    fn reserve_and_convert_rows(
+        row_converter: &RowConverter,
+        ordering: &LexOrdering,
+        fast_key: Option<FastKeySpec>,
+        batch: &RecordBatch,
+        reservation: &mut MergeReservation,
+    ) -> DFResult<(CursorKeys, usize)> {
+        if let Some(spec) = fast_key
+            && let Some(keys) = spec.extract(batch)
+        {
+            return Ok((keys, 0));
+        }
+        let key_arrays = eval_key_arrays(batch, ordering)?;
+        let est_rows_bytes = estimate_encoded_rows_bytes(&key_arrays, batch.num_rows());
+        let est_dict_scratch = estimate_dictionary_convert_scratch_bytes(&key_arrays);
+        let est_total = est_rows_bytes.saturating_add(est_dict_scratch);
+        reservation.try_grow(est_total)?;
+        #[cfg(test)]
+        let _ = TEST_CONVERT_COLUMNS_CALLS.try_with(|c| c.set(c.get() + 1));
+        let rows = match row_converter.convert_columns(&key_arrays) {
+            Ok(rows) => rows,
+            Err(e) => {
+                reservation.shrink(est_total);
+                return Err(DataFusionError::from(e));
+            }
+        };
+        let actual_rows_bytes = rows.size();
+        if actual_rows_bytes < est_total {
+            reservation.shrink(est_total - actual_rows_bytes);
+        } else if actual_rows_bytes > est_total
+            && let Err(e) = reservation.try_grow(actual_rows_bytes - est_total)
+        {
+            drop(rows);
+            reservation.shrink(est_total);
+            return Err(e);
+        }
+        Ok((CursorKeys::Rows(rows), actual_rows_bytes))
+    }
+
+    fn try_admit_cursor_batch(
+        &mut self,
+        run_idx: usize,
+        batch: RecordBatch,
+        batch_bytes: usize,
+    ) -> std::result::Result<(), (RecordBatch, DataFusionError)> {
+        if let Err(e) = self.reservation.try_grow(batch_bytes) {
+            return Err((batch, e));
+        }
+        match Self::reserve_and_convert_rows(
+            &self.row_converter,
+            &self.ordering,
+            self.fast_key,
+            &batch,
+            &mut self.reservation,
+        ) {
+            Ok((rows, actual_rows_bytes)) => {
+                let added = batch_bytes.saturating_add(actual_rows_bytes);
+                self.cursors[run_idx].current_batch = Some(batch);
+                self.cursors[run_idx].rows = Some(rows);
+                self.cursors[run_idx].row_idx = 0;
+                self.cursors[run_idx].live_bytes =
+                    self.cursors[run_idx].live_bytes.saturating_add(added);
+                self.total_cursor_bytes = self.total_cursor_bytes.saturating_add(added);
+                Ok(())
+            }
+            Err(e) => {
+                self.reservation.shrink(batch_bytes);
+                Err((batch, e))
+            }
+        }
+    }
+
+    fn prepend_deferred_batch(
+        &mut self,
+        run_idx: usize,
+        batch: RecordBatch,
+        label: &str,
+    ) -> DFResult<()> {
+        let deferred_stream = spill_single_batch_to_stream(batch, &self.spill_manager, label)?;
+        let old_stream = std::mem::replace(
+            &mut self.cursors[run_idx].stream,
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream::empty(),
+            )),
+        );
+        self.cursors[run_idx].stream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&self.schema),
+            deferred_stream.chain(old_stream),
+        ));
+        Ok(())
+    }
+
+    /// Pull the next non-empty batch for `run_idx`, triggering mid-stream
+    /// reactive suffix-reduction spill if a widening refill exceeds
+    /// `stage_cursor_budget` or fails strict `try_grow` while `>= 2` other
+    /// active cursors exist. When `< 2` other cursors remain and
+    /// `yield_on_pressure` is enabled, spills the rejected refill once and
+    /// yields a 0-row batch so downstream consumers sharing the same `MemoryPool`
+    /// (e.g., `BTreeLookupBuffer`) can flush reclaimable state before retry.
+    ///
+    /// Whenever a suffix spill is required, the rejected/widening refill batch
+    /// is spilled to a single-batch `SpillFile` and dropped BEFORE
+    /// `try_reactive_suffix_reduction` runs so zero unreserved batch bytes
+    /// remain resident alongside spill scratch.
+    async fn load_next_batch(&mut self, run_idx: usize) -> DFResult<LoadBatchOutcome> {
+        self.clear_cursor_data(run_idx);
+
+        let mut can_reduce_suffix = true;
+        loop {
+            let mut batch = loop {
+                match self.cursors[run_idx].stream.next().await {
+                    Some(Ok(b)) if b.num_rows() == 0 => continue,
+                    Some(Ok(b)) => break normalize_batch_schema(b, &self.schema)?,
+                    Some(Err(e)) => return Err(e),
+                    None => {
+                        self.cursors[run_idx].exhausted = true;
+                        let struct_free = self.cursors[run_idx].live_bytes;
+                        self.cursors[run_idx].live_bytes = 0;
+                        self.total_cursor_bytes =
+                            self.total_cursor_bytes.saturating_sub(struct_free);
+                        self.reservation.shrink(struct_free);
+                        self.already_yielded_for_reclaim = false;
+                        return Ok(LoadBatchOutcome::Loaded);
+                    }
+                }
+            };
+
+            let batch_bytes = batch_logical_memory_size(&batch);
+            let est_rows_bytes = if self.fast_key.is_some() {
+                0
+            } else {
+                let key_arrays = eval_key_arrays(&batch, &self.ordering)?;
+                estimate_encoded_rows_bytes(&key_arrays, batch.num_rows())
+                    .saturating_add(estimate_dictionary_convert_scratch_bytes(&key_arrays))
+            };
+
+            let over_stage_budget = can_reduce_suffix
+                && self.stage_cursor_budget.is_some_and(|budget| {
+                    self.total_cursor_bytes
+                        .saturating_add(batch_bytes)
+                        .saturating_add(est_rows_bytes)
+                        > budget
+                });
+
+            let mut admission_err: Option<DataFusionError> = None;
+            if !over_stage_budget {
+                match self.try_admit_cursor_batch(run_idx, batch, batch_bytes) {
+                    Ok(()) => {
+                        self.already_yielded_for_reclaim = false;
+                        return Ok(LoadBatchOutcome::Loaded);
+                    }
+                    Err((returned_batch, e)) => {
+                        batch = returned_batch;
+                        admission_err = Some(e);
+                    }
+                }
+            }
+
+            let has_reducible_suffix = can_reduce_suffix
+                && self
+                    .cursors
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, c)| *idx != run_idx && c.current_batch.is_some())
+                    .count()
+                    >= 2;
+
+            if !has_reducible_suffix {
+                let err = match admission_err {
+                    Some(err) => err,
+                    None => {
+                        // `over_stage_budget` triggered with <2 reducible peers:
+                        // retry once directly against strict pool admission.
+                        match self.try_admit_cursor_batch(run_idx, batch, batch_bytes) {
+                            Ok(()) => {
+                                self.already_yielded_for_reclaim = false;
+                                return Ok(LoadBatchOutcome::Loaded);
+                            }
+                            Err((returned_batch, err)) => {
+                                batch = returned_batch;
+                                err
+                            }
+                        }
+                    }
+                };
+                if self.yield_on_pressure && !self.already_yielded_for_reclaim {
+                    self.prepend_deferred_batch(
+                        run_idx,
+                        batch,
+                        "scalar_kway_merge_reclaim_refill",
+                    )?;
+                    return Ok(LoadBatchOutcome::YieldForReclaim);
+                }
+                drop(batch);
+                return Err(err);
+            }
+
+            // Spill and drop `batch` BEFORE running suffix spill so zero
+            // unreserved batch bytes stay resident alongside spill scratch.
+            self.prepend_deferred_batch(run_idx, batch, "scalar_kway_merge_deferred_refill")?;
+            can_reduce_suffix = self.try_reactive_suffix_reduction(run_idx).await?;
+        }
+    }
+
+    /// Merge a subset of other active cursors (`>= 2`) into ONE sorted Arrow IPC
+    /// `SpillFile`, releasing their combined reservations and replacing them
+    /// with a single cursor on that spill stream (exact global order preserved
+    /// by k-way merge associativity).
+    async fn try_reactive_suffix_reduction(&mut self, exclude_idx: usize) -> DFResult<bool> {
+        let mut candidates = self.active_cursor_indices_excluding(exclude_idx);
+        if candidates.len() < 2 {
+            return Ok(false);
+        }
+        // Pick the heaviest active cursors (minimum 2, up to half of active
+        // cursors) so each reduction frees substantial memory immediately
+        // without needlessly pulling tiny cursors into the spill pass.
+        candidates.sort_by(|&a, &b| self.cursors[b].live_bytes.cmp(&self.cursors[a].live_bytes));
+        let max_take = (candidates.len() / 2).max(2);
+        let target_free = self
+            .stage_cursor_budget
+            .map(|b| (b / 2).max(1))
+            .unwrap_or(usize::MAX);
+        let mut take_count = 0usize;
+        let mut planned_free = 0usize;
+        for &idx in candidates.iter().take(max_take) {
+            take_count += 1;
+            planned_free = planned_free.saturating_add(self.cursors[idx].live_bytes);
+            if take_count >= 2 && planned_free >= target_free {
+                break;
+            }
+        }
+        let selected = &candidates[..take_count.max(2)];
+        let target_slot = selected[0];
+
+        let mut subset: Vec<DynamicRunCursor> = Vec::with_capacity(selected.len());
+        let mut subset_bytes = 0usize;
+        for &idx in selected {
+            let empty_stream: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&self.schema),
+                stream::empty(),
+            ));
+            let extracted = std::mem::replace(
+                &mut self.cursors[idx],
+                DynamicRunCursor {
+                    stream: empty_stream,
+                    current_batch: None,
+                    rows: None,
+                    row_idx: 0,
+                    exhausted: true,
+                    live_bytes: 0,
+                },
+            );
+            subset_bytes = subset_bytes.saturating_add(extracted.live_bytes);
+            self.total_cursor_bytes = self.total_cursor_bytes.saturating_sub(extracted.live_bytes);
+            subset.push(extracted);
+        }
+        self.rebuild_heap();
+
+        // Transfer `subset_bytes` accounting into the spill pass; `spill_cursors_to_run`
+        // releases 100% of `subset_bytes` as cursors drain and drop.
+        let spill_stream = Box::pin(spill_cursors_to_run(
+            subset,
+            subset_bytes,
+            Arc::clone(&self.schema),
+            self.ordering.clone(),
+            Arc::clone(&self.row_converter),
+            self.target_output_bytes,
+            self.max_merge_picks,
+            self.stage_cursor_budget,
+            &mut self.reservation,
+            &self.spill_manager,
+            self.is_constrained_cgroup,
+        ))
+        .await?;
+
+        // Seat the single replacement `SpillFile` cursor into `target_slot`.
+        self.cursors[target_slot] = DynamicRunCursor {
+            stream: spill_stream,
+            current_batch: None,
+            rows: None,
+            row_idx: 0,
+            exhausted: false,
+            live_bytes: 0,
+        };
+        if let Err(e) = self.reservation.try_grow(PER_DYNAMIC_CURSOR_STRUCT_BYTES) {
+            self.cursors[target_slot].exhausted = true;
+            return Err(e);
+        }
+        self.cursors[target_slot].live_bytes = PER_DYNAMIC_CURSOR_STRUCT_BYTES;
+        self.total_cursor_bytes = self
+            .total_cursor_bytes
+            .saturating_add(PER_DYNAMIC_CURSOR_STRUCT_BYTES);
+
+        // Pull the first batch of the new spill cursor strictly within budget.
+        let first_batch = loop {
+            match self.cursors[target_slot].stream.next().await {
+                Some(Ok(b)) if b.num_rows() == 0 => continue,
+                Some(Ok(b)) => break Some(b),
+                Some(Err(e)) => return Err(e),
+                None => break None,
+            }
+        };
+        if let Some(batch) = first_batch {
+            let batch_bytes = batch_logical_memory_size(&batch);
+            self.reservation.try_grow(batch_bytes)?;
+            match Self::reserve_and_convert_rows(
+                &self.row_converter,
+                &self.ordering,
+                self.fast_key,
+                &batch,
+                &mut self.reservation,
+            ) {
+                Ok((rows, actual_rows_bytes)) => {
+                    let added = batch_bytes.saturating_add(actual_rows_bytes);
+                    self.cursors[target_slot].current_batch = Some(batch);
+                    self.cursors[target_slot].rows = Some(rows);
+                    self.cursors[target_slot].row_idx = 0;
+                    self.cursors[target_slot].live_bytes =
+                        self.cursors[target_slot].live_bytes.saturating_add(added);
+                    self.total_cursor_bytes = self.total_cursor_bytes.saturating_add(added);
+                    self.heap_push(target_slot);
+                }
+                Err(e) => {
+                    drop(batch);
+                    self.reservation.shrink(batch_bytes);
+                    return Err(e);
+                }
+            }
+        } else {
+            self.cursors[target_slot].exhausted = true;
+            let free = self.cursors[target_slot].live_bytes;
+            self.cursors[target_slot].live_bytes = 0;
+            self.total_cursor_bytes = self.total_cursor_bytes.saturating_sub(free);
+            self.reservation.shrink(free);
+        }
+        Ok(true)
+    }
+
+    async fn next_batch(&mut self) -> DFResult<Option<RecordBatch>> {
+        if let Some(run_idx) = self.pending_refill.take() {
+            match self.load_next_batch(run_idx).await? {
+                LoadBatchOutcome::Loaded => {
+                    if self.cursors[run_idx].current_batch.is_some() {
+                        self.heap_push(run_idx);
+                    }
+                }
+                LoadBatchOutcome::YieldForReclaim => {
+                    self.pending_refill = Some(run_idx);
+                    self.already_yielded_for_reclaim = true;
+                    return Ok(Some(RecordBatch::new_empty(Arc::clone(&self.schema))));
+                }
+            }
+        }
+
+        if let Some((winner, batch, held_bytes)) = self.pending_singleton.take() {
+            self.reservation.shrink(held_bytes);
+            self.pending_refill = Some(winner);
+            return Ok(Some(batch));
+        }
+
+        if self.heap.is_empty() {
+            return Ok(None);
+        }
+
+        let mut picks: Vec<(usize, usize)> = Vec::with_capacity(self.max_merge_picks.min(4096));
+        let mut acc_bytes = 0usize;
+        let fixed_row_bytes = self.fixed_row_bytes;
+
+        while let Some(&winner) = self.heap.first() {
+            let batch_ref = self.cursors[winner]
+                .current_batch
+                .as_ref()
+                .expect("heap entry has live batch");
+            let row_idx = self.cursors[winner].row_idx;
+            let batch_num_rows = batch_ref.num_rows();
+
+            // Opportunistic zero-copy 1-row singleton pass-through (explicitly
+            // allows indivisible singletons above `target_output_bytes`).
+            if batch_num_rows == 1
+                && batch_logical_memory_size(batch_ref) >= self.target_output_bytes
+            {
+                let single_bytes = batch_logical_memory_size(batch_ref);
+                let _ = self.heap_pop();
+                let single = self.cursors[winner].current_batch.take().unwrap();
+                let keep_struct =
+                    PER_DYNAMIC_CURSOR_STRUCT_BYTES.min(self.cursors[winner].live_bytes);
+                let free_cursor = self.cursors[winner].live_bytes.saturating_sub(keep_struct);
+                self.cursors[winner].rows = None;
+                self.cursors[winner].row_idx = 0;
+                self.cursors[winner].live_bytes = keep_struct;
+                self.total_cursor_bytes = self.total_cursor_bytes.saturating_sub(free_cursor);
+
+                if picks.is_empty() {
+                    self.reservation.shrink(free_cursor);
+                    self.pending_refill = Some(winner);
+                    return Ok(Some(single));
+                }
+                // Keep `single_bytes` accounted while flushing pending `picks`.
+                let release_now = free_cursor.saturating_sub(single_bytes);
+                let held_bytes = free_cursor.saturating_sub(release_now);
+                self.reservation.shrink(release_now);
+                let out = self.materialize_picks(&picks, acc_bytes)?;
+                self.pending_singleton = Some((winner, single, held_bytes));
+                return Ok(Some(out));
+            }
+
+            let r_bytes = fixed_row_bytes.unwrap_or_else(|| row_byte_size(batch_ref, row_idx));
+            if !picks.is_empty()
+                && (acc_bytes.saturating_add(r_bytes) > self.target_output_bytes
+                    || picks.len() >= self.max_merge_picks)
+            {
+                break;
+            }
+
+            picks.push((winner, row_idx));
+            acc_bytes = acc_bytes.saturating_add(r_bytes);
+            self.cursors[winner].row_idx += 1;
+
+            if self.cursors[winner].row_idx >= batch_num_rows {
+                let _ = self.heap_pop();
+                let out = self.materialize_picks(&picks, acc_bytes)?;
+                self.clear_cursor_data(winner);
+                self.pending_refill = Some(winner);
+                return Ok(Some(out));
+            } else {
+                self.heap_sift_down_root();
+                if acc_bytes >= self.target_output_bytes || picks.len() >= self.max_merge_picks {
+                    break;
+                }
+            }
+        }
+
+        if picks.is_empty() {
+            return Ok(None);
+        }
+        let out = self.materialize_picks(&picks, acc_bytes)?;
+        Ok(Some(out))
+    }
+
+    fn materialize_picks(
+        &mut self,
+        picks: &[(usize, usize)],
+        est_output_bytes: usize,
+    ) -> DFResult<RecordBatch> {
+        // Zero-copy fast path when every pick came contiguously from a single
+        // run AND either covers the entire batch or is a fixed-width schema
+        // covering at least half the rows (preventing variable-width partial
+        // slices like `[1 MiB, 4 B]` from retaining an unaccounted wide parent
+        // buffer).
+        if let Some(&(first_run, first_row)) = picks.first()
+            && first_row
+                .checked_add(picks.len().saturating_sub(1))
+                .is_some_and(|last_row| picks.last().copied() == Some((first_run, last_row)))
+            && picks.iter().all(|&(r, _)| r == first_run)
+            && let Some(batch) = &self.cursors[first_run].current_batch
+            && (picks.len() == batch.num_rows()
+                || (self.fixed_row_bytes.is_some()
+                    && picks.len().saturating_mul(2) >= batch.num_rows()))
+        {
+            let sliced = batch.slice(first_row, picks.len());
+            return normalize_batch_schema(sliced, &self.schema);
+        }
+        let scratch =
+            est_output_bytes.saturating_add(picks.len().saturating_mul(MERGE_PICK_BYTES_PER_ROW));
+        self.reservation.try_grow(scratch)?;
+        let res = (|| {
+            let mut active_batches: Vec<&RecordBatch> = Vec::with_capacity(self.cursors.len());
+            let mut run_to_dense: Vec<usize> = vec![usize::MAX; self.cursors.len()];
+            for (run_idx, cursor) in self.cursors.iter().enumerate() {
+                if let Some(batch) = &cursor.current_batch {
+                    run_to_dense[run_idx] = active_batches.len();
+                    active_batches.push(batch);
+                }
+            }
+            let dense_picks: Vec<(usize, usize)> = picks
+                .iter()
+                .map(|&(run_idx, row_idx)| (run_to_dense[run_idx], row_idx))
+                .collect();
+            let out = interleave_record_batch(&active_batches, &dense_picks)?;
+            let out = normalize_batch_schema(out, &self.schema)?;
+            debug_assert_eq!(out.schema(), self.schema);
+            Ok(out)
+        })();
+        self.reservation.shrink(scratch);
+        res
+    }
+}
+
+/// Spill a single rejected/deferred batch to an Arrow IPC [`SpillFile`], drop
+/// the batch immediately, and return an unbuffered stream reading it back so
+/// zero unreserved bytes remain resident while sibling cursors spill.
+fn spill_single_batch_to_stream(
+    batch: RecordBatch,
+    spill_manager: &SpillManager,
+    label: &str,
+) -> DFResult<SendableRecordBatchStream> {
+    let schema = batch.schema();
+    let mut in_progress = spill_manager.create_in_progress_file(label)?;
+    let gc_size = in_progress.append_batch(&batch)?;
+    drop(batch);
+    let Some(spill_file) = in_progress.finish()? else {
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::empty(),
+        )));
+    };
+    spill_manager.read_spill_as_stream_unbuffered(spill_file, Some(gc_size))
+}
+
+/// Merge a seated subset of cursors (`>= 2`) into one sorted Arrow IPC
+/// [`SpillFile`] (unlinked on `Drop`), releasing 100% of `subset_bytes` back to
+/// `reservation`, and return an unbuffered stream reading that spill file.
+#[allow(clippy::too_many_arguments)]
+async fn spill_cursors_to_run(
+    subset: Vec<DynamicRunCursor>,
+    subset_bytes: usize,
+    schema: SchemaRef,
+    ordering: LexOrdering,
+    row_converter: Arc<RowConverter>,
+    target_output_bytes: usize,
+    max_merge_picks: usize,
+    stage_cursor_budget: Option<usize>,
+    reservation: &mut MergeReservation,
+    spill_manager: &SpillManager,
+    is_constrained_cgroup: bool,
+) -> DFResult<SendableRecordBatchStream> {
+    let mut sub_res = MergeReservation::new(
+        Arc::clone(&reservation.pool),
+        format!("{}:stage_spill", reservation.consumer_name),
+    );
+    // Transfer accounting cleanly from `reservation` to `sub_res`.
+    if subset_bytes > 0 {
+        reservation.shrink(subset_bytes);
+        if let Err(e) = sub_res.try_grow(subset_bytes) {
+            drop(subset);
+            return Err(e);
+        }
+    }
+
+    let fast_key = FastKeySpec::from_ordering(&schema, &ordering);
+    let fixed_row_bytes = fixed_schema_row_bytes(&schema);
+    let mut sub_state = DynamicKWayMergeState {
+        schema: Arc::clone(&schema),
+        ordering,
+        row_converter,
+        fast_key,
+        fixed_row_bytes,
+        cursors: subset,
+        heap: Vec::new(),
+        target_output_bytes,
+        max_merge_picks,
+        reservation: sub_res,
+        spill_manager: spill_manager.clone(),
+        stage_cursor_budget,
+        total_cursor_bytes: subset_bytes,
+        pending_singleton: None,
+        pending_refill: None,
+        yield_on_pressure: false,
+        already_yielded_for_reclaim: false,
+        is_constrained_cgroup,
+        reclaimed_batches: 0,
+    };
+    sub_state.rebuild_heap();
+
+    let mut in_progress = spill_manager.create_in_progress_file("scalar_kway_merge_stage")?;
+    let mut wrote_any = false;
+    let mut max_batch_bytes = 0usize;
+    while let Some(batch) = sub_state.next_batch().await? {
+        if batch.num_rows() > 0 {
+            let gc_size = in_progress.append_batch(&batch)?;
+            max_batch_bytes = max_batch_bytes.max(gc_size);
+            wrote_any = true;
+        }
+        drop(batch);
+    }
+    // Release every cursor and reservation before opening the read stream.
+    drop(sub_state);
+
+    let Some(spill_file) = in_progress.finish()? else {
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::empty(),
+        )));
+    };
+    if !wrote_any {
+        drop(spill_file);
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::empty(),
+        )));
+    }
+    spill_manager.read_spill_as_stream_unbuffered(spill_file, Some(max_batch_bytes))
+}
+
+fn normalize_batch_schema(batch: RecordBatch, target: &SchemaRef) -> DFResult<RecordBatch> {
+    if batch.schema_ref() == target {
+        Ok(batch)
+    } else {
+        Ok(RecordBatch::try_new(
+            Arc::clone(target),
+            batch.columns().to_vec(),
+        )?)
+    }
+}
+
+fn unify_merge_schema(schema: SchemaRef, streams: &[SendableRecordBatchStream]) -> SchemaRef {
+    let mut fields: Vec<arrow_schema::Field> =
+        schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+    let mut changed = false;
+    for stream in streams {
+        let s = stream.schema();
+        if s.fields().len() != fields.len() {
+            continue;
+        }
+        for (dst, src) in fields.iter_mut().zip(s.fields().iter()) {
+            if src.is_nullable() && !dst.is_nullable() {
+                *dst = dst.clone().with_nullable(true);
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        ))
+    } else {
+        schema
+    }
+}
+
+/// Pull-driven, strictly memory-bounded O(k) k-way merge stream for workspace
+/// scalar index merges (`BTreeIndex::merge_segments` and `merge_pages`).
+///
+/// Guarantees:
+/// - Zero `k × k` comparator matrix (uses linear-space `arrow::row::RowConverter`);
+/// - Pre-convert conservative reservation before `RowConverter::convert_columns`;
+/// - Zero cumulative multi-cursor `grow_oversize` (all `k >= 2` allocations use
+///   strict `try_grow`);
+/// - Automatic budget-bounded staged merge (during seeding) and reactive
+///   suffix-reduction spill (during mid-stream widening refills) via `SpillManager`;
+/// - Clean `DataFusionError::ResourcesExhausted` with `pool.reserved() == 0` if
+///   fewer than 2 inputs fit simultaneously.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn byte_bounded_kway_merge(
+    streams: Vec<SendableRecordBatchStream>,
+    schema: SchemaRef,
+    ordering: LexOrdering,
+    target_output_bytes: usize,
+    max_merge_picks: usize,
+    memory_pool: Arc<dyn MemoryPool>,
+    runtime_env: Arc<RuntimeEnv>,
+    consumer_name: &str,
+) -> DFResult<SendableRecordBatchStream> {
+    byte_bounded_kway_merge_inner(
+        streams,
+        schema,
+        ordering,
+        target_output_bytes,
+        max_merge_picks,
+        memory_pool,
+        runtime_env,
+        consumer_name,
+        false,
+    )
+    .await
+}
+
+/// Like [`byte_bounded_kway_merge`], but when a mid-stream refill fails strict
+/// `try_grow` with `< 2` reducible sibling cursors, spills the rejected batch
+/// once and emits a single 0-row batch so downstream consumers sharing the same
+/// `MemoryPool` (such as `BTreeLookupBuffer`) can flush reclaimable buffers
+/// before the refill retries.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn byte_bounded_kway_merge_with_pressure_yield(
+    streams: Vec<SendableRecordBatchStream>,
+    schema: SchemaRef,
+    ordering: LexOrdering,
+    target_output_bytes: usize,
+    max_merge_picks: usize,
+    memory_pool: Arc<dyn MemoryPool>,
+    runtime_env: Arc<RuntimeEnv>,
+    consumer_name: &str,
+) -> DFResult<SendableRecordBatchStream> {
+    byte_bounded_kway_merge_inner(
+        streams,
+        schema,
+        ordering,
+        target_output_bytes,
+        max_merge_picks,
+        memory_pool,
+        runtime_env,
+        consumer_name,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn byte_bounded_kway_merge_inner(
+    streams: Vec<SendableRecordBatchStream>,
+    schema: SchemaRef,
+    ordering: LexOrdering,
+    target_output_bytes: usize,
+    max_merge_picks: usize,
+    memory_pool: Arc<dyn MemoryPool>,
+    runtime_env: Arc<RuntimeEnv>,
+    consumer_name: &str,
+    yield_on_pressure: bool,
+) -> DFResult<SendableRecordBatchStream> {
+    if streams.is_empty() {
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::empty(),
+        )));
+    }
+    if streams.len() == 1 {
+        return Ok(streams.into_iter().next().unwrap());
+    }
+    let schema = unify_merge_schema(schema, &streams);
+
+    let sort_fields: Vec<SortField> = ordering
+        .iter()
+        .map(|expr| {
+            let dt = expr.expr.data_type(&schema)?;
+            Ok(SortField::new_with_options(dt, expr.options))
+        })
+        .collect::<DFResult<Vec<_>>>()?;
+
+    let row_converter = match RowConverter::new(sort_fields) {
+        Ok(conv) => Arc::new(conv),
+        Err(_) => {
+            // Bounded-fan-in (`<= MAX_MERGE_FAN_IN = 32`) fallback for any exotic
+            // Arrow type not supported by `RowConverter`.
+            return bounded_fanin_comparator_merge(
+                streams,
+                schema,
+                ordering,
+                target_output_bytes,
+                max_merge_picks,
+                memory_pool,
+                consumer_name,
+            )
+            .await;
+        }
+    };
+
+    let fast_key = FastKeySpec::from_ordering(&schema, &ordering);
+    let fixed_row_bytes = fixed_schema_row_bytes(&schema);
+
+    let target_output_bytes = target_output_bytes.max(1024);
+    let max_merge_picks = max_merge_picks.max(1);
+    let metrics = ExecutionPlanMetricsSet::new();
+    let spill_metrics = SpillMetrics::new(&metrics, 0);
+    let spill_manager = SpillManager::new(runtime_env, spill_metrics, Arc::clone(&schema));
+
+    let is_constrained_cgroup = lance_core::memory::constrained_cgroup_limit_bytes(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+    .is_some();
+
+    let stage_cursor_budget = match memory_pool.memory_limit() {
+        MemoryLimit::Finite(limit) if limit > 0 => {
+            let available = limit.saturating_sub(memory_pool.reserved());
+            Some((available / 2).max(256 * 1024).min(limit))
+        }
+        _ => None,
+    };
+
+    let mut reservation =
+        MergeReservation::new(Arc::clone(&memory_pool), consumer_name.to_string());
+    let mut pending_streams: VecDeque<SendableRecordBatchStream> = streams.into();
+
+    let (seated, seated_bytes) = loop {
+        let mut seated: Vec<DynamicRunCursor> = Vec::new();
+        let mut seated_bytes = 0usize;
+        let mut spilled_stage = false;
+
+        while let Some(mut stream) = pending_streams.pop_front() {
+            let first_batch = loop {
+                match stream.next().await {
+                    Some(Ok(b)) if b.num_rows() == 0 => continue,
+                    Some(Ok(b)) => break Some(normalize_batch_schema(b, &schema)?),
+                    Some(Err(e)) => {
+                        drop(seated);
+                        reservation.free();
+                        return Err(e);
+                    }
+                    None => break None,
+                }
+            };
+            let Some(batch) = first_batch else {
+                continue;
+            };
+
+            let batch_bytes = batch_logical_memory_size(&batch);
+            let base_need = PER_DYNAMIC_CURSOR_STRUCT_BYTES.saturating_add(batch_bytes);
+            let admitted = match reservation.try_grow(base_need) {
+                Ok(()) => match DynamicKWayMergeState::reserve_and_convert_rows(
+                    &row_converter,
+                    &ordering,
+                    fast_key,
+                    &batch,
+                    &mut reservation,
+                ) {
+                    Ok(res) => Ok(res),
+                    Err(e) => {
+                        reservation.shrink(base_need);
+                        Err(e)
+                    }
+                },
+                Err(e) => Err(e),
+            };
+            let (rows, actual_rows_bytes) = match admitted {
+                Ok(res) => res,
+                Err(e) => {
+                    if seated.len() >= 2 {
+                        // Spill and drop the rejected head batch BEFORE draining
+                        // `seated` so zero unreserved batch bytes stay resident
+                        // alongside spill scratch, then break out of the inner
+                        // seating loop so the outer loop starts a clean pass
+                        // over the reduced `pending_streams` without discarding
+                        // newly seated runs.
+                        let deferred_head = spill_single_batch_to_stream(
+                            batch,
+                            &spill_manager,
+                            "scalar_kway_merge_deferred_head",
+                        )?;
+                        let deferred_stream: SendableRecordBatchStream =
+                            Box::pin(RecordBatchStreamAdapter::new(
+                                Arc::clone(&schema),
+                                deferred_head.chain(stream),
+                            ));
+                        let spill_stream = spill_cursors_to_run(
+                            std::mem::take(&mut seated),
+                            seated_bytes,
+                            Arc::clone(&schema),
+                            ordering.clone(),
+                            Arc::clone(&row_converter),
+                            target_output_bytes,
+                            max_merge_picks,
+                            stage_cursor_budget,
+                            &mut reservation,
+                            &spill_manager,
+                            is_constrained_cgroup,
+                        )
+                        .await?;
+                        seated_bytes = 0;
+                        pending_streams.push_back(deferred_stream);
+                        pending_streams.push_back(spill_stream);
+                        spilled_stage = true;
+                        break;
+                    } else {
+                        drop(batch);
+                        drop(seated);
+                        reservation.free();
+                        return Err(e);
+                    }
+                }
+            };
+
+            let cursor_bytes = base_need.saturating_add(actual_rows_bytes);
+            seated_bytes = seated_bytes.saturating_add(cursor_bytes);
+            seated.push(DynamicRunCursor {
+                stream,
+                current_batch: Some(batch),
+                rows: Some(rows),
+                row_idx: 0,
+                exhausted: false,
+                live_bytes: cursor_bytes,
+            });
+
+            if !pending_streams.is_empty()
+                && seated.len() >= 2
+                && stage_cursor_budget.is_some_and(|b| seated_bytes >= b)
+            {
+                let spill_stream = spill_cursors_to_run(
+                    std::mem::take(&mut seated),
+                    seated_bytes,
+                    Arc::clone(&schema),
+                    ordering.clone(),
+                    Arc::clone(&row_converter),
+                    target_output_bytes,
+                    max_merge_picks,
+                    stage_cursor_budget,
+                    &mut reservation,
+                    &spill_manager,
+                    is_constrained_cgroup,
+                )
+                .await?;
+                pending_streams.push_back(spill_stream);
+                spilled_stage = true;
+                break;
+            }
+        }
+
+        if !spilled_stage {
+            break (seated, seated_bytes);
+        }
+        debug_assert!(
+            seated.is_empty(),
+            "spilled stage must not discard seated cursors"
+        );
+    };
+
+    if seated.is_empty() {
+        reservation.free();
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(
+            schema,
+            stream::empty(),
+        )));
+    }
+    if seated.len() == 1 {
+        let mut cursor = seated.into_iter().next().unwrap();
+        let first = cursor.current_batch.take();
+        cursor.rows = None;
+        reservation.free();
+        let rest = cursor.stream;
+        let combined = stream::iter(first.into_iter().map(Ok)).chain(rest);
+        return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, combined)));
+    }
+
+    let mut state = DynamicKWayMergeState {
+        schema: Arc::clone(&schema),
+        ordering,
+        row_converter,
+        fast_key,
+        fixed_row_bytes,
+        cursors: seated,
+        heap: Vec::new(),
+        target_output_bytes,
+        max_merge_picks,
+        reservation,
+        spill_manager,
+        stage_cursor_budget,
+        total_cursor_bytes: seated_bytes,
+        pending_singleton: None,
+        pending_refill: None,
+        yield_on_pressure,
+        already_yielded_for_reclaim: false,
+        is_constrained_cgroup,
+        reclaimed_batches: 0,
+    };
+    state.rebuild_heap();
+
+    let out = stream::try_unfold(state, |mut st| async move {
+        match st.next_batch().await? {
+            Some(batch) => Ok(Some((batch, st))),
+            None => {
+                st.cursors.clear();
+                st.total_cursor_bytes = 0;
+                st.reservation.free();
+                Ok(None)
+            }
+        }
+    });
+    Ok(Box::pin(RecordBatchStreamAdapter::new(schema, out)))
+}
+
+/// Bounded-fan-in (`<= MAX_MERGE_FAN_IN = 32`) streaming merge tree fallback
+/// used only when `RowConverter` does not support a column's Arrow DataType.
+async fn bounded_fanin_comparator_merge(
+    mut streams: Vec<SendableRecordBatchStream>,
+    schema: SchemaRef,
+    ordering: LexOrdering,
+    target_output_bytes: usize,
+    max_merge_picks: usize,
+    memory_pool: Arc<dyn MemoryPool>,
+    consumer_name: &str,
+) -> DFResult<SendableRecordBatchStream> {
+    let is_constrained_cgroup = lance_core::memory::constrained_cgroup_limit_bytes(
+        lance_core::memory::cgroup_memory_limit_bytes(),
+    )
+    .is_some();
+    while streams.len() > 1 {
+        let mut next_level = Vec::new();
+        let mut iter = streams.into_iter();
+        loop {
+            let chunk: Vec<_> = iter.by_ref().take(MAX_MERGE_FAN_IN).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            if chunk.len() == 1 {
+                next_level.push(chunk.into_iter().next().unwrap());
+                continue;
+            }
+            let k = chunk.len();
+            let matrix_bytes = k
+                .saturating_mul(k)
+                .saturating_mul(std::mem::size_of::<Option<Vec<DynComparator>>>());
+            let res =
+                MemoryConsumer::new(format!("{consumer_name}:fallback")).register(&memory_pool);
+            res.try_grow(matrix_bytes)?;
+            let state = KWayMergeState::new(
+                Arc::clone(&schema),
+                ordering.clone(),
+                chunk,
+                target_output_bytes,
+                max_merge_picks,
+                false,
+                is_constrained_cgroup,
+                Count::new(),
+            )
+            .await?;
+            let merged: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                state.into_stream(res),
+            ));
+            next_level.push(merged);
+        }
+        streams = next_level;
+    }
+    Ok(streams.into_iter().next().unwrap())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use arrow_array::{StringArray, UInt64Array};
@@ -1783,6 +3483,29 @@ mod tests {
             Field::new("value", DataType::Utf8, true),
             Field::new("_rowaddr", DataType::UInt64, false),
         ]))
+    }
+
+    #[test]
+    fn test_logical_size_counts_view_payload_window_once() {
+        // The payload is a window of a much larger allocation, as in a decoded
+        // IPC message. Only the window counts, not the allocation's capacity.
+        let message = arrow::buffer::Buffer::from(vec![b'x'; 64 * 1024]);
+        let payload = message.slice_with_length(1024, 200);
+        let mut builder = arrow_array::builder::StringViewBuilder::new();
+        let block = builder.append_block(payload);
+        builder.try_append_view(block, 0, 100).unwrap();
+        builder.try_append_view(block, 100, 100).unwrap();
+        let views = Arc::new(builder.finish()) as ArrayRef;
+        let nested = Arc::new(StructArray::new(
+            vec![Arc::new(Field::new("v", DataType::Utf8View, false))].into(),
+            vec![Arc::clone(&views)],
+            None,
+        )) as ArrayRef;
+
+        for column in [views, nested] {
+            let batch = RecordBatch::try_from_iter([("c", column)]).unwrap();
+            assert_eq!(batch_logical_memory_size(&batch), 2 * 16 + 200);
+        }
     }
 
     fn make_sort_plan(batches: Vec<RecordBatch>, max_input_bytes: usize) -> Arc<dyn ExecutionPlan> {
@@ -2749,5 +4472,925 @@ mod tests {
         let min =
             rewrite_constrained_sorts(sort, MIN_CONSTRAINED_SORT_POOL_BYTES as usize).unwrap();
         assert_eq!(min.name(), "ByteBoundedSortExec");
+    }
+
+    fn make_kway_ordering() -> LexOrdering {
+        [PhysicalSortExpr {
+            expr: Arc::new(Column::new("value", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        }]
+        .into()
+    }
+
+    fn make_test_pool(limit_bytes: usize) -> (Arc<PeakRecordingPool>, Arc<dyn MemoryPool>) {
+        use datafusion_execution::memory_pool::FairSpillPool;
+        let peak = Arc::new(PeakRecordingPool::new(Arc::new(FairSpillPool::new(
+            limit_bytes,
+        ))));
+        let pool: Arc<dyn MemoryPool> = Arc::clone(&peak) as Arc<dyn MemoryPool>;
+        (peak, pool)
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_1024_narrow_int64_under_24mib() {
+        use arrow_array::Int64Array;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Int64, true),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let mut streams = Vec::with_capacity(1024);
+        for seg in 0..1024i64 {
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(vec![seg, seg + 1024])),
+                    Arc::new(UInt64Array::from(vec![seg as u64, (seg + 1024) as u64])),
+                ],
+            )
+            .unwrap();
+            let s: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                stream::iter(vec![Ok(batch)]),
+            ));
+            streams.push(s);
+        }
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let merged = byte_bounded_kway_merge(
+            streams,
+            Arc::clone(&schema),
+            make_kway_ordering(),
+            16 * 1024,
+            1024,
+            Arc::clone(&pool),
+            runtime_env,
+            "TestKWayNarrow",
+        )
+        .await
+        .unwrap();
+        let out: Vec<RecordBatch> = merged.try_collect().await.unwrap();
+        let got: Vec<i64> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(0)
+                    .as_any()
+                    .downcast_ref::<Int64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got, (0..2048i64).collect::<Vec<_>>());
+        assert_eq!(pool.reserved(), 0);
+        assert!(
+            peak.peak_reserved() <= pool_limit,
+            "narrow k=1024 peak {} exceeded {}",
+            peak.peak_reserved(),
+            pool_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_1024_wide_16kib_staged_spill_under_24mib() {
+        let schema = make_utf8_schema();
+        let pad = "w".repeat(16 * 1024 - 10);
+        let mut streams = Vec::with_capacity(1024);
+        for seg in (0..1024u64).rev() {
+            let key = format!("k_{seg:06}_{pad}");
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(key.as_str())])),
+                    Arc::new(UInt64Array::from(vec![seg])),
+                ],
+            )
+            .unwrap();
+            let s: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                stream::iter(vec![Ok(batch)]),
+            ));
+            streams.push(s);
+        }
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let merged = byte_bounded_kway_merge(
+            streams,
+            Arc::clone(&schema),
+            make_kway_ordering(),
+            16 * 1024,
+            1024,
+            Arc::clone(&pool),
+            runtime_env,
+            "TestKWayWideStaged",
+        )
+        .await
+        .unwrap();
+        let out: Vec<RecordBatch> = merged.try_collect().await.unwrap();
+        let got: Vec<u64> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(got, (0..1024u64).collect::<Vec<_>>());
+        assert_eq!(pool.reserved(), 0);
+        assert!(
+            peak.peak_reserved() <= pool_limit,
+            "wide k=1024 staged merge peak {} exceeded {}",
+            peak.peak_reserved(),
+            pool_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_1024_null_then_16kib_reactive_suffix_reduction() {
+        let schema = make_utf8_schema();
+        let pad = "r".repeat(16 * 1024 - 10);
+        let mut streams = Vec::with_capacity(1024);
+        for seg in (0..1024u64).rev() {
+            let null_batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                    Arc::new(UInt64Array::from(vec![10_000 + seg])),
+                ],
+            )
+            .unwrap();
+            let key = format!("k_{seg:06}_{pad}");
+            let wide_batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(key.as_str())])),
+                    Arc::new(UInt64Array::from(vec![seg])),
+                ],
+            )
+            .unwrap();
+            let s: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                stream::iter(vec![Ok(null_batch), Ok(wide_batch)]),
+            ));
+            streams.push(s);
+        }
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let merged = byte_bounded_kway_merge(
+            streams,
+            Arc::clone(&schema),
+            make_kway_ordering(),
+            16 * 1024,
+            1024,
+            Arc::clone(&pool),
+            runtime_env,
+            "TestKWayWideningRefill",
+        )
+        .await
+        .unwrap();
+        let out: Vec<RecordBatch> = merged.try_collect().await.unwrap();
+        let mut null_count = 0usize;
+        let mut non_null_ids = Vec::new();
+        for b in &out {
+            let vals = b.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+            let ids = b.column(1).as_any().downcast_ref::<UInt64Array>().unwrap();
+            for i in 0..b.num_rows() {
+                if vals.is_null(i) {
+                    assert!(
+                        non_null_ids.is_empty(),
+                        "nulls_first violated: saw null after non-null"
+                    );
+                    null_count += 1;
+                } else {
+                    non_null_ids.push(ids.value(i));
+                }
+            }
+        }
+        assert_eq!(null_count, 1024);
+        assert_eq!(non_null_ids, (0..1024u64).collect::<Vec<_>>());
+        assert_eq!(pool.reserved(), 0);
+        assert!(
+            peak.peak_reserved() <= pool_limit,
+            "widening refill k=1024 peak {} exceeded {}",
+            peak.peak_reserved(),
+            pool_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_rejects_unfeasible_16mib_keys_before_convert() {
+        let schema = make_utf8_schema();
+        let big_a = "a".repeat(16 * 1024 * 1024);
+        let big_b = "b".repeat(16 * 1024 * 1024);
+        let s0: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(big_a.as_str())])),
+                    Arc::new(UInt64Array::from(vec![0u64])),
+                ],
+            )
+            .unwrap())]),
+        ));
+        let s1: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(big_b.as_str())])),
+                    Arc::new(UInt64Array::from(vec![1u64])),
+                ],
+            )
+            .unwrap())]),
+        ));
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let (err, calls) = TEST_CONVERT_COLUMNS_CALLS
+            .scope(std::cell::Cell::new(0), async {
+                let Err(err) = byte_bounded_kway_merge(
+                    vec![s0, s1],
+                    Arc::clone(&schema),
+                    make_kway_ordering(),
+                    1024 * 1024,
+                    1024,
+                    Arc::clone(&pool),
+                    runtime_env,
+                    "TestKWayReject16MiB",
+                )
+                .await
+                else {
+                    panic!("expected ResourcesExhausted for 2 x 16 MiB keys in 24 MiB pool")
+                };
+                let calls = TEST_CONVERT_COLUMNS_CALLS.with(|c| c.get());
+                (err, calls)
+            })
+            .await;
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            calls, 0,
+            "pre-convert conservative reservation must reject 16 MiB key BEFORE RowConverter::convert_columns"
+        );
+        assert_eq!(pool.reserved(), 0);
+        assert!(peak.peak_reserved() <= pool_limit);
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_rejects_dictionary_hydrated_64mib_before_convert() {
+        use arrow_array::{DictionaryArray, Int32Array, types::Int32Type};
+
+        // 4,096 dictionary references to ONE 16 KiB string (~32 KiB compressed,
+        // > 64 MiB when Arrow RowConverter hydrates every row reference).
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", dict_type, true),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let one_16k = "d".repeat(16 * 1024);
+        let values = Arc::new(StringArray::from(vec![Some(one_16k.as_str())]));
+        let keys = Int32Array::from(vec![0i32; 4096]);
+        let dict_arr = Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values).unwrap());
+        let batch0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                dict_arr.clone(),
+                Arc::new(UInt64Array::from_iter_values(0..4096u64)),
+            ],
+        )
+        .unwrap();
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                dict_arr,
+                Arc::new(UInt64Array::from_iter_values(4096..8192u64)),
+            ],
+        )
+        .unwrap();
+        let s0: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(batch0)]),
+        ));
+        let s1: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(batch1)]),
+        ));
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let (err, calls) = TEST_CONVERT_COLUMNS_CALLS
+            .scope(std::cell::Cell::new(0), async {
+                let Err(err) = byte_bounded_kway_merge(
+                    vec![s0, s1],
+                    Arc::clone(&schema),
+                    make_kway_ordering(),
+                    1024 * 1024,
+                    1024,
+                    Arc::clone(&pool),
+                    runtime_env,
+                    "TestKWayRejectDict64MiB",
+                )
+                .await
+                else {
+                    panic!(
+                        "expected ResourcesExhausted for 4096x16KiB hydrated dictionary in 24 MiB pool"
+                    )
+                };
+                let calls = TEST_CONVERT_COLUMNS_CALLS.with(|c| c.get());
+                (err, calls)
+            })
+            .await;
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            calls, 0,
+            "hydrated dictionary estimate must reject 64 MiB batch BEFORE RowConverter::convert_columns"
+        );
+        assert_eq!(pool.reserved(), 0);
+        assert!(peak.peak_reserved() <= pool_limit);
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_spills_rejected_head_before_stage_spill() {
+        // Two 2.5 MiB UTF-8 heads + one unfeasible 16 MiB third head under 24 MiB:
+        // seeding spills & drops the rejected 16 MiB head before spilling the
+        // seated pair, then cleanly fails admission on re-pop with 0 leaked bytes.
+        let schema = make_utf8_schema();
+        let make_stream_with_key = |prefix: &str, size: usize, row_id: u64| {
+            let s = format!("{prefix}_{}", "z".repeat(size));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(s.as_str())])),
+                    Arc::new(UInt64Array::from(vec![row_id])),
+                ],
+            )
+            .unwrap();
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                stream::iter(vec![Ok(batch)]),
+            )) as SendableRecordBatchStream
+        };
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let Err(err) = byte_bounded_kway_merge(
+            vec![
+                make_stream_with_key("a", 5 * 1024 * 1024 / 2, 0),
+                make_stream_with_key("b", 5 * 1024 * 1024 / 2, 1),
+                make_stream_with_key("c", 16 * 1024 * 1024, 2),
+            ],
+            Arc::clone(&schema),
+            make_kway_ordering(),
+            1024 * 1024,
+            1024,
+            Arc::clone(&pool),
+            runtime_env,
+            "TestKWayDeferredRejectedHead",
+        )
+        .await
+        else {
+            panic!("expected ResourcesExhausted for 16 MiB third head in 24 MiB pool")
+        };
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(pool.reserved(), 0);
+        assert!(peak.peak_reserved() <= pool_limit);
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_recovers_after_rejected_head_spill() {
+        // Two 2.5 MiB UTF-8 heads + one feasible 8 MiB third head under 24 MiB:
+        // seating the 3rd head (~26.4 MiB total) triggers rejected-head + stage
+        // spill, after which the requeued streams (~21.3 MiB) seat cleanly and
+        // MUST preserve all 3 rows in exact sorted order.
+        let schema = make_utf8_schema();
+        let make_stream_with_key = |prefix: &str, size: usize, row_id: u64| {
+            let s = format!("{prefix}_{}", "r".repeat(size));
+            let batch = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(StringArray::from(vec![Some(s.as_str())])),
+                    Arc::new(UInt64Array::from(vec![row_id])),
+                ],
+            )
+            .unwrap();
+            Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                stream::iter(vec![Ok(batch)]),
+            )) as SendableRecordBatchStream
+        };
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let merged = byte_bounded_kway_merge(
+            vec![
+                make_stream_with_key("a", 5 * 1024 * 1024 / 2, 0),
+                make_stream_with_key("c", 5 * 1024 * 1024 / 2, 2),
+                make_stream_with_key("b", 8 * 1024 * 1024, 1),
+            ],
+            Arc::clone(&schema),
+            make_kway_ordering(),
+            1024 * 1024,
+            1024,
+            Arc::clone(&pool),
+            runtime_env,
+            "TestKWayRecoverRejectedHead",
+        )
+        .await
+        .unwrap();
+        let out: Vec<RecordBatch> = merged.try_collect().await.unwrap();
+        let out_ids: Vec<u64> = out
+            .iter()
+            .flat_map(|b| {
+                b.column(1)
+                    .as_any()
+                    .downcast_ref::<UInt64Array>()
+                    .unwrap()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect();
+        assert_eq!(
+            out_ids,
+            vec![0, 1, 2],
+            "all 3 rows must survive rejected-head spill recovery in exact sorted order"
+        );
+        assert_eq!(pool.reserved(), 0);
+        assert!(
+            peak.peak_reserved() <= pool_limit,
+            "peak {} exceeded pool limit {}",
+            peak.peak_reserved(),
+            pool_limit
+        );
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_rejects_low_repetition_10mib_dictionary_before_convert() {
+        use arrow_array::{DictionaryArray, Int32Array, types::Int32Type};
+
+        // ONE 10 MiB UTF-8 dictionary value referenced ONCE: Arrow's
+        // RowConverter encodes `dict.values()` into a temporary `Rows` (~10.3 MiB)
+        // AND keeps it live while allocating the hydrated output `Rows` (~10.3 MiB),
+        // so batch (~10 MiB) + convert peak (~20.6 MiB) = ~30.6 MiB > 24 MiB pool.
+        let dict_type = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("value", dict_type, true),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let ten_mib = "x".repeat(10 * 1024 * 1024);
+        let values = Arc::new(StringArray::from(vec![Some(ten_mib.as_str())]));
+        let keys = Int32Array::from(vec![0i32]);
+        let dict_arr = Arc::new(DictionaryArray::<Int32Type>::try_new(keys, values).unwrap());
+        let batch0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![dict_arr.clone(), Arc::new(UInt64Array::from(vec![0u64]))],
+        )
+        .unwrap();
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![dict_arr, Arc::new(UInt64Array::from(vec![1u64]))],
+        )
+        .unwrap();
+        let s0: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(batch0)]),
+        ));
+        let s1: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(batch1)]),
+        ));
+
+        let pool_limit = 24 * 1024 * 1024;
+        let (peak, pool) = make_test_pool(pool_limit);
+        let runtime_env = Arc::new(
+            datafusion_execution::runtime_env::RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let (err, calls) = TEST_CONVERT_COLUMNS_CALLS
+            .scope(std::cell::Cell::new(0), async {
+                let Err(err) = byte_bounded_kway_merge(
+                    vec![s0, s1],
+                    Arc::clone(&schema),
+                    make_kway_ordering(),
+                    1024 * 1024,
+                    1024,
+                    Arc::clone(&pool),
+                    runtime_env,
+                    "TestKWayRejectLowRepDict10MiB",
+                )
+                .await
+                else {
+                    panic!(
+                        "expected ResourcesExhausted for single-reference 10 MiB dictionary in 24 MiB pool"
+                    )
+                };
+                let calls = TEST_CONVERT_COLUMNS_CALLS.with(|c| c.get());
+                (err, calls)
+            })
+            .await;
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted, got {err:?}"
+        );
+        assert_eq!(
+            calls, 0,
+            "dictionary values scratch reservation must reject 10 MiB dictionary BEFORE RowConverter::convert_columns"
+        );
+        assert_eq!(pool.reserved(), 0);
+        assert!(peak.peak_reserved() <= pool_limit);
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_sort_24mib_retains_slice_peak_with_downstream_consumer() {
+        // Exact r1 counterexample: 1,472 × 4 KiB UTF-8 keys (~6 MiB) sorted
+        // under a 24 MiB FairSpillPool while a downstream `can_spill = false`
+        // consumer holds steady reservations across all lazy slices.
+        let schema = make_utf8_schema();
+        let pad = "s".repeat(4096 - 10);
+        let mut vals = Vec::with_capacity(1472);
+        let mut addrs_in = Vec::with_capacity(1472);
+        for id in (0..1472u64).rev() {
+            vals.push(Some(format!("k_{id:06}_{pad}")));
+            addrs_in.push(id);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vals)),
+                Arc::new(UInt64Array::from(addrs_in)),
+            ],
+        )
+        .unwrap();
+
+        let pool_bytes = 24 * 1024 * 1024_u64;
+        let plan = make_sort_plan(vec![batch], 4 * 1024 * 1024);
+        let opts = LanceExecutionOptions {
+            mem_pool_size: Some(pool_bytes),
+            use_spilling: true,
+            ..Default::default()
+        };
+        let ctx = new_task_context(&opts).unwrap();
+        let pool = Arc::clone(ctx.memory_pool());
+        let mut stream = execute_plan_with_context(plan, opts, ctx).unwrap();
+
+        let downstream = MemoryConsumer::new("DownstreamBuilder").register(&pool);
+        let mut out_ids = Vec::with_capacity(1472);
+        let mut slice_count = 0usize;
+        while let Some(b) = stream.next().await {
+            let b = b.unwrap();
+            slice_count += 1;
+            // Simulate a downstream `can_spill = false` builder reserving bytes
+            // between slices (which would starve slice 2 if sort shrunk/regrew).
+            downstream.try_grow(512 * 1024).unwrap();
+            let ids = b.column(1).as_any().downcast_ref::<UInt64Array>().unwrap();
+            out_ids.extend(ids.values().iter().copied());
+        }
+        downstream.free();
+        assert!(slice_count >= 2, "expected multiple lazy slices");
+        assert_eq!(out_ids, (0..1472u64).collect::<Vec<_>>());
+        assert_eq!(pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_fast_key_primitive_orders_and_nulls() {
+        use datafusion_execution::memory_pool::FairSpillPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_physical_expr::expressions::Column;
+
+        let make_rt = |pool: Arc<dyn MemoryPool>| {
+            Arc::new(
+                RuntimeEnvBuilder::new()
+                    .with_memory_pool(pool)
+                    .build()
+                    .unwrap(),
+            )
+        };
+
+        let cases = [
+            (
+                false,
+                true,
+                vec![(None, 0), (Some(-10), 1), (Some(5), 2), (Some(40), 3)],
+                vec![(None, 10), (Some(-20), 11), (Some(5), 12), (Some(100), 13)],
+                vec![
+                    (None, 0),
+                    (None, 10),
+                    (Some(-20), 11),
+                    (Some(-10), 1),
+                    (Some(5), 2),
+                    (Some(5), 12),
+                    (Some(40), 3),
+                    (Some(100), 13),
+                ],
+            ),
+            (
+                false,
+                false,
+                vec![(Some(-10), 1), (Some(5), 2), (Some(40), 3), (None, 0)],
+                vec![(Some(-20), 11), (Some(5), 12), (Some(100), 13), (None, 10)],
+                vec![
+                    (Some(-20), 11),
+                    (Some(-10), 1),
+                    (Some(5), 2),
+                    (Some(5), 12),
+                    (Some(40), 3),
+                    (Some(100), 13),
+                    (None, 0),
+                    (None, 10),
+                ],
+            ),
+            (
+                true,
+                true,
+                vec![(None, 0), (Some(40), 3), (Some(5), 2), (Some(-10), 1)],
+                vec![(None, 10), (Some(100), 13), (Some(5), 12), (Some(-20), 11)],
+                vec![
+                    (None, 0),
+                    (None, 10),
+                    (Some(100), 13),
+                    (Some(40), 3),
+                    (Some(5), 2),
+                    (Some(5), 12),
+                    (Some(-10), 1),
+                    (Some(-20), 11),
+                ],
+            ),
+            (
+                true,
+                false,
+                vec![(Some(40), 3), (Some(5), 2), (Some(-10), 1), (None, 0)],
+                vec![(Some(100), 13), (Some(5), 12), (Some(-20), 11), (None, 10)],
+                vec![
+                    (Some(100), 13),
+                    (Some(40), 3),
+                    (Some(5), 2),
+                    (Some(5), 12),
+                    (Some(-10), 1),
+                    (Some(-20), 11),
+                    (None, 0),
+                    (None, 10),
+                ],
+            ),
+        ];
+
+        for (descending, nulls_first, r0, r1, expected) in cases {
+            let schema = Arc::new(Schema::new(vec![
+                Field::new("k", DataType::Int64, true),
+                Field::new("id", DataType::UInt64, false),
+            ]));
+
+            let to_stream = |rows: Vec<(Option<i64>, u64)>| -> SendableRecordBatchStream {
+                let b = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![
+                        Arc::new(Int64Array::from(
+                            rows.iter().map(|r| r.0).collect::<Vec<_>>(),
+                        )),
+                        Arc::new(UInt64Array::from(
+                            rows.iter().map(|r| r.1).collect::<Vec<_>>(),
+                        )),
+                    ],
+                )
+                .unwrap();
+                Box::pin(RecordBatchStreamAdapter::new(
+                    Arc::clone(&schema),
+                    stream::iter(vec![Ok(b)]),
+                ))
+            };
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
+            let sort_expr = PhysicalSortExpr {
+                expr: Arc::new(Column::new("k", 0)),
+                options: SortOptions {
+                    descending,
+                    nulls_first,
+                },
+            };
+            let mut merged = byte_bounded_kway_merge(
+                vec![to_stream(r0), to_stream(r1)],
+                Arc::clone(&schema),
+                [sort_expr].into(),
+                1024,
+                4,
+                Arc::clone(&pool),
+                make_rt(Arc::clone(&pool)),
+                "FastKeyInt64Test",
+            )
+            .await
+            .unwrap();
+
+            let mut got = Vec::new();
+            while let Some(b) = merged.next().await {
+                let b = b.unwrap();
+                let ks = b.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+                let ids = b.column(1).as_any().downcast_ref::<UInt64Array>().unwrap();
+                for i in 0..b.num_rows() {
+                    got.push(((!ks.is_null(i)).then(|| ks.value(i)), ids.value(i)));
+                }
+            }
+            assert_eq!(
+                got, expected,
+                "desc={descending}, nulls_first={nulls_first}"
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // Also cover UInt64, Int32, and UInt32 fast-key extractors.
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
+        for dt in [DataType::UInt64, DataType::Int32, DataType::UInt32] {
+            let schema = Arc::new(Schema::new(vec![Field::new("k", dt.clone(), true)]));
+            let make_batch = |vals: [Option<i32>; 2]| -> RecordBatch {
+                let arr: ArrayRef = match dt {
+                    DataType::UInt64 => Arc::new(UInt64Array::from(
+                        vals.map(|v| v.map(|x| x as u64)).to_vec(),
+                    )),
+                    DataType::Int32 => Arc::new(Int32Array::from(vals.to_vec())),
+                    DataType::UInt32 => Arc::new(UInt32Array::from(
+                        vals.map(|v| v.map(|x| x as u32)).to_vec(),
+                    )),
+                    _ => unreachable!(),
+                };
+                RecordBatch::try_new(Arc::clone(&schema), vec![arr]).unwrap()
+            };
+            let s0: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                stream::iter(vec![Ok(make_batch([None, Some(2)]))]),
+            ));
+            let s1: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+                Arc::clone(&schema),
+                stream::iter(vec![Ok(make_batch([Some(1), Some(3)]))]),
+            ));
+            let sort_expr = PhysicalSortExpr {
+                expr: Arc::new(Column::new("k", 0)),
+                options: SortOptions {
+                    descending: false,
+                    nulls_first: true,
+                },
+            };
+            let mut merged = byte_bounded_kway_merge(
+                vec![s0, s1],
+                Arc::clone(&schema),
+                [sort_expr].into(),
+                1024,
+                2,
+                Arc::clone(&pool),
+                make_rt(Arc::clone(&pool)),
+                "FastKeyTypesTest",
+            )
+            .await
+            .unwrap();
+            let mut rows = 0usize;
+            while let Some(b) = merged.next().await {
+                rows += b.unwrap().num_rows();
+            }
+            assert_eq!(rows, 4);
+            assert_eq!(pool.reserved(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_byte_bounded_kway_merge_varlen_partial_slice_does_not_retain_wide_parent() {
+        use datafusion_execution::memory_pool::FairSpillPool;
+        use datafusion_execution::runtime_env::RuntimeEnvBuilder;
+        use datafusion_physical_expr::expressions::Column;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Utf8, true),
+            Field::new("id", DataType::UInt64, false),
+        ]));
+        let wide_1mib = format!("a_{}", "x".repeat(1024 * 1024));
+        let batch_0 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![wide_1mib.as_str(), "z"])),
+                Arc::new(UInt64Array::from(vec![0u64, 1])),
+            ],
+        )
+        .unwrap();
+        let batch_1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["zz"])),
+                Arc::new(UInt64Array::from(vec![2u64])),
+            ],
+        )
+        .unwrap();
+        let stream_0: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(batch_0)]),
+        ));
+        let stream_1: SendableRecordBatchStream = Box::pin(RecordBatchStreamAdapter::new(
+            Arc::clone(&schema),
+            stream::iter(vec![Ok(batch_1)]),
+        ));
+        let pool: Arc<dyn MemoryPool> = Arc::new(FairSpillPool::new(16 * 1024 * 1024));
+        let rt = Arc::new(
+            RuntimeEnvBuilder::new()
+                .with_memory_pool(Arc::clone(&pool))
+                .build()
+                .unwrap(),
+        );
+        let sort_expr = PhysicalSortExpr {
+            expr: Arc::new(Column::new("k", 0)),
+            options: SortOptions {
+                descending: false,
+                nulls_first: true,
+            },
+        };
+        // Two streams enter `DynamicKWayMergeState`; `max_merge_picks = 1`
+        // forces batch 1 to emit only the 1-row `"z"` tail out of the 2-row
+        // `[1 MiB, "z"]` parent batch (`picks.len() * 2 >= batch.num_rows()`).
+        // Because the schema is variable-width, the partial slice MUST NOT take
+        // the zero-copy `batch.slice` path that would retain the 1 MiB parent.
+        let mut merged = byte_bounded_kway_merge(
+            vec![stream_0, stream_1],
+            Arc::clone(&schema),
+            [sort_expr].into(),
+            64 * 1024,
+            1,
+            Arc::clone(&pool),
+            rt,
+            "VarlenSliceNoRetain",
+        )
+        .await
+        .unwrap();
+        let b0 = merged.next().await.unwrap().unwrap();
+        assert_eq!(b0.num_rows(), 1);
+        let b1 = merged.next().await.unwrap().unwrap();
+        assert_eq!(b1.num_rows(), 1);
+        let b1_keys = b1.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(b1_keys.value(0), "z");
+        assert!(
+            b1.get_array_memory_size() < 4096,
+            "tiny tail slice retained wide parent buffer: physical_bytes={}",
+            b1.get_array_memory_size()
+        );
+        let b2 = merged.next().await.unwrap().unwrap();
+        assert_eq!(b2.num_rows(), 1);
+        let b2_keys = b2.column(0).as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(b2_keys.value(0), "zz");
+        assert!(merged.next().await.is_none());
+        assert_eq!(pool.reserved(), 0);
     }
 }
