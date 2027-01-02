@@ -7,6 +7,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 
 def _run_without_numpy(code: str) -> subprocess.CompletedProcess:
     # Hide numpy from both `import` and `find_spec`, then run the snippet in a
@@ -104,6 +106,43 @@ def test_add_columns_without_numpy(tmp_path):
             fragment = ds.get_fragments()[0]
             _, schema = fragment.merge_columns(as_table("merged"), columns=["a"])
             assert "merged" in schema.to_pyarrow().names
+            print("ok")
+            """
+        )
+    )
+    assert result.returncode == 0, result.stderr
+    assert "ok" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        '[{"x": 2}]',
+        '[{"x": 2.0}]',
+        '{"x": [2]}',
+        '{"x": [2.0]}',
+        '{"x": iter([2.0])}',
+    ],
+)
+def test_write_integer_schema_without_numpy(tmp_path, source):
+    # The check for fractions looks for NumPy values, which cannot exist here.
+    uri = str(tmp_path / "ds.lance")
+    result = _run_without_numpy(
+        textwrap.dedent(
+            f"""
+            import pyarrow as pa
+            import lance
+
+            schema = pa.schema([("x", pa.int64())])
+            ds = lance.write_dataset({source}, {uri!r}, schema=schema)
+            assert ds.to_table().to_pylist() == [{{"x": 2}}]
+
+            try:
+                lance.write_dataset([{{"x": 1.5}}], {uri!r}, schema=schema)
+            except ValueError as error:
+                assert "would drop the fraction" in str(error)
+            else:
+                raise AssertionError("the fraction was not refused")
             print("ok")
             """
         )

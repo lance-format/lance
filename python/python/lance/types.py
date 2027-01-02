@@ -7,8 +7,9 @@ import datetime
 import decimal
 import itertools
 import math
+import numbers
 from dataclasses import dataclass
-from functools import singledispatch
+from functools import partial, singledispatch
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -26,11 +27,13 @@ from pyarrow import RecordBatch
 
 from .dependencies import (
     _check_for_hugging_face,
+    _check_for_numpy,
     _check_for_pandas,
     _check_for_polars,
     _is_pydantic_base_model,
     _validate_pydantic_list,
 )
+from .dependencies import numpy as np
 from .dependencies import pandas as pd
 from .dependencies import polars as pl
 
@@ -346,13 +349,141 @@ def _arrow_scanner_source(data_obj: pa.dataset.Scanner, schema=None) -> _WriteSo
     return _cast_source(_WriteSource.from_reader(data_obj.to_reader()), schema)
 
 
+def _check_row_fractions(rows: list[dict[str, Any]], schema: pa.Schema) -> None:
+    _check_fractions(lambda name: [row.get(name) for row in rows], schema)
+
+
+def _check_fractions(
+    get_column: Callable[[str], Optional[Iterable[Any]]], schema: pa.Schema
+) -> None:
+    """Refuse Python numbers with a fraction in the integer columns of ``schema``.
+
+    Arrow refuses to cast 1.5 to an integer, but stores 1 when it builds an
+    integer array from Python objects. Call this after that conversion succeeded,
+    so that Arrow reports every other mismatch.
+    """
+    for field in schema:
+        if _holds_integers(field.type):
+            column = get_column(field.name)
+            if column is not None and not _is_typed_column(column):
+                _check_whole_numbers(column, field.type, field.name)
+
+
+def _is_numpy_array(value: Any) -> bool:
+    # NumPy is optional: np.ndarray raises when it is not installed.
+    return _check_for_numpy(value) and isinstance(value, np.ndarray)
+
+
+def _is_typed_column(column: Any) -> bool:
+    """Whether Arrow converts *column* with a safe cast, not object by object.
+
+    This only holds for a whole column: Arrow reads a NumPy array inside a row
+    one object at a time.
+    """
+    return (_is_numpy_array(column) or _check_for_pandas(column)) and getattr(
+        getattr(column, "dtype", None), "kind", "O"
+    ) != "O"
+
+
+def _unwrap_scalar_array(value: Any) -> Any:
+    # Arrow reads a zero-dimensional array as the value it holds.
+    while _is_numpy_array(value) and value.ndim == 0:
+        value = value[()]
+    return value
+
+
+def _struct_items(rows: list[Any], index: int, name: str) -> list[Any]:
+    """Return the values Arrow stores in field *name*, at *index*, of a struct."""
+    items = []
+    for row in rows:
+        if isinstance(row, tuple):
+            items.append(row[index])
+            continue
+        if isinstance(row, list):
+            # (name, value) pairs. Arrow stores the first one of each name.
+            row = dict(reversed(row))
+        if isinstance(row, dict):
+            # Arrow also takes names as bytes.
+            items += [row.get(name), row.get(name.encode())]
+    return items
+
+
+def _storage_type(dtype: pa.DataType) -> pa.DataType:
+    while True:
+        if isinstance(dtype, pa.BaseExtensionType):
+            dtype = dtype.storage_type
+        elif pa.types.is_dictionary(dtype):
+            dtype = dtype.value_type
+        else:
+            return dtype
+
+
+def _holds_integers(dtype: pa.DataType) -> bool:
+    dtype = _storage_type(dtype)
+    return pa.types.is_integer(dtype) or any(
+        _holds_integers(dtype.field(i).type) for i in range(dtype.num_fields)
+    )
+
+
+def _check_whole_numbers(values: Iterable[Any], dtype: pa.DataType, path: str) -> None:
+    if (
+        isinstance(values, (pa.Array, pa.ChunkedArray, pa.Scalar))
+        or getattr(getattr(values, "dtype", None), "kind", None) in ("i", "u", "b")
+        or not _holds_integers(dtype)
+    ):
+        # Arrow checks its own values, and integer arrays hold no fractions.
+        return
+    dtype = _storage_type(dtype)
+    if pa.types.is_integer(dtype):
+        if set(map(type, values)) <= {int, type(None)}:
+            return
+        for value in map(_unwrap_scalar_array, values):
+            if (
+                isinstance(value, numbers.Number)
+                and not isinstance(value, numbers.Integral)
+                # pandas marks missing values with NaN, which Arrow reads as null.
+                and value == value
+                and value != int(value)
+            ):
+                raise ValueError(
+                    f"Cannot write {value!r} to {path!r}: its type {dtype} would "
+                    "drop the fraction. Round the value or use a wider type"
+                )
+        return
+    rows = [value for value in values if isinstance(value, Iterable)]
+    if pa.types.is_struct(dtype):
+        for i in range(dtype.num_fields):
+            child = dtype.field(i)
+            items = _struct_items(rows, i, child.name)
+            _check_whole_numbers(items, child.type, f"{path}.{child.name}")
+    elif pa.types.is_map(dtype):
+        for row in rows:
+            entries = list(row.items() if isinstance(row, dict) else row)
+            _check_whole_numbers([k for k, _ in entries], dtype.key_type, path)
+            _check_whole_numbers([v for _, v in entries], dtype.item_type, path)
+    elif dtype.num_fields == 1:
+        for row in rows:
+            _check_whole_numbers(row, dtype.field(0).type, f"{path}[]")
+
+
 @_coerce_source.register(dict)
 def _dict_source(data_obj: dict[str, object], schema=None) -> _WriteSource:
     # DatasetDict subclasses dict, so singledispatch reaches this handler first.
     if _check_for_hugging_face(data_obj):
         _coerce_source.register(type(data_obj), _hugging_face_source)
         return _hugging_face_source(data_obj, schema)
-    return _coerce_source(pa.Table.from_pydict(data_obj, schema=schema))
+    if schema is None:
+        return _coerce_source(pa.Table.from_pydict(data_obj))
+    # An iterator can be read only once, and the check reads the values again.
+    names = set(schema.names)
+    columns = {
+        name: list(column) if isinstance(column, Iterator) else column
+        for name, column in data_obj.items()
+        if name in names
+    }
+    table = pa.Table.from_pydict(columns, schema=schema)
+    _check_fractions(columns.get, schema)
+    return _coerce_source(table)
 
 
 def _fill_missing_keys(rows: list[object]) -> list[object]:
@@ -379,6 +510,8 @@ def _list_source(data_obj: list[object], schema=None) -> _WriteSource:
         if schema is None:
             data_obj = _fill_missing_keys(data_obj)
         batch = pa.RecordBatch.from_pylist(data_obj, schema=schema)
+        if schema is not None:
+            _check_row_fractions(data_obj, schema)
         return _coerce_source(batch)
     if data_obj and _is_pydantic_base_model(data_obj[0]):
         model_class = type(data_obj[0])
@@ -411,7 +544,21 @@ def _iterable_source(data_obj, schema) -> _WriteSource:
 
 
 def _pandas_source(data_obj, schema=None) -> _WriteSource:
-    return _coerce_source(pa.Table.from_pandas(data_obj, schema=schema))
+    table = pa.Table.from_pandas(data_obj, schema=schema)
+    if schema is not None:
+        _check_fractions(partial(_pandas_column, data_obj), schema)
+    return _coerce_source(table)
+
+
+def _pandas_column(data_obj, name: str):
+    """Return the column or index level that Arrow stores in field *name*."""
+    if name in data_obj.columns:
+        return data_obj[name]
+    index = data_obj.index
+    if name not in index.names and name.startswith("__index_level_"):
+        # Arrow's name for a level by its position
+        return index.get_level_values(int(name[len("__index_level_") : -len("__")]))
+    return index.get_level_values(name)
 
 
 def _polars_source(data_obj, schema=None) -> _WriteSource:
@@ -461,7 +608,9 @@ def _hugging_face_source(data_obj, schema=None) -> _WriteSource:
                 if inferred:
                     yield _conform_to_inferred_schema(batch, batch_schema)
                     continue
-                yield pa.RecordBatch.from_pylist(batch, schema=batch_schema)
+                converted = pa.RecordBatch.from_pylist(batch, schema=batch_schema)
+                _check_row_fractions(batch, batch_schema)
+                yield converted
 
         if schema is None and data_obj.features is not None:
             schema = data_obj.features.arrow_schema
