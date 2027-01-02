@@ -59,7 +59,6 @@ use crate::index::scalar::{
     load_fts_training_data, load_training_data, scan_training_data,
 };
 use crate::index::segment::segment_has_merge_primitive;
-use crate::index::vector::builder::rename_identity_column_to_row_id;
 use crate::index::vector::details::vector_index_details_default;
 
 mod vector_plan;
@@ -1610,13 +1609,13 @@ pub fn is_definition_only_segment(metadata: &IndexMetadata) -> bool {
 /// segment built before the row-address migration keeps taking row ids, so
 /// appending to it must not start handing it addresses. On a dataset without
 /// stable row ids the two columns hold the same numbers either way.
-async fn scan_vector_fragments(
+pub(super) async fn scan_vector_fragments(
     dataset: &Dataset,
     field_path: &str,
     column_nullable: bool,
     fragments: &[Fragment],
     row_addr_domain: bool,
-) -> Result<impl lance_io::stream::RecordBatchStream + Unpin + 'static> {
+) -> Result<impl lance_io::stream::RecordBatchStream + Unpin + 'static + use<>> {
     let mut scanner = dataset.scan();
     scanner.with_fragments(fragments.to_vec());
     if row_addr_domain {
@@ -1629,17 +1628,14 @@ async fn scan_vector_fragments(
         let column_expr = lance_datafusion::logical_expr::field_path_to_expr(field_path)?;
         scanner.filter_expr(column_expr.is_not_null());
     }
-    if let Some(batch_bytes) = super::vector::builder::constrained_vector_batch_bytes() {
-        super::vector::builder::configure_constrained_vector_scan(
-            &mut scanner,
-            dataset,
-            field_path,
-            batch_bytes,
-        )?;
-    }
-    Ok(rename_identity_column_to_row_id(
-        scanner.try_into_stream().await?,
-    ))
+    let fragment_ids: Vec<u32> = fragments.iter().map(|f| f.id as u32).collect();
+    super::vector::builder::open_bounded_vector_scan_stream(
+        &mut scanner,
+        dataset,
+        field_path,
+        Some(&fragment_ids),
+    )
+    .await
 }
 
 /// Train a column whose index is still only a definition, from the parameters
