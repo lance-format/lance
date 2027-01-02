@@ -29,6 +29,7 @@ import org.apache.arrow.c.ArrowArrayStream;
 import org.apache.arrow.c.Data;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -51,6 +52,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
@@ -183,7 +185,8 @@ class LanceScannerFullTextSearchTest {
       IntVector ids = (IntVector) root.getVector("id");
       VarCharVector docs = (VarCharVector) root.getVector("doc");
       VarCharVector titles = (VarCharVector) root.getVector("title");
-      List<String> documents = Arrays.asList("hello world", null, "hello", "hello world");
+      // Distinct document lengths avoid a score tie at the top-2 cutoff for "hello".
+      List<String> documents = Arrays.asList("hello world", null, "hello", "hello world world");
       for (int i = 0; i < documents.size(); i++) {
         ids.setSafe(i, i);
         if (documents.get(i) == null) {
@@ -244,6 +247,59 @@ class LanceScannerFullTextSearchTest {
       dataset.close();
       throw error;
     }
+  }
+
+  @Test
+  void testUnorderedResultsPreserveFullTextWinners() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      ScanOptions ranked =
+          new ScanOptions.Builder()
+              .fullTextQuery(
+                  FullTextQuery.match("hello", "doc"),
+                  FtsQueryOptions.builder().indexName("simple_idx").build())
+              .columns(List.of("id", "_score"))
+              .limit(2)
+              .build();
+      List<Map.Entry<Integer, Float>> expected = readHits(dataset, ranked);
+      assertEquals(2, expected.size());
+      assertEquals(2, expected.get(0).getKey());
+      assertEquals(0, expected.get(1).getKey());
+      assertTrue(expected.get(0).getValue() > expected.get(1).getValue());
+
+      ScanOptions unordered = new ScanOptions.Builder(ranked).orderedResults(false).build();
+      List<Map.Entry<Integer, Float>> hits = readHits(dataset, unordered);
+      hits.sort(Map.Entry.<Integer, Float>comparingByValue().reversed());
+      assertEquals(expected, hits);
+
+      ColumnOrdering.Builder order = new ColumnOrdering.Builder();
+      order.setColumnName("id");
+      for (ScanOptions page :
+          List.of(
+              new ScanOptions.Builder(ranked).offset(1).build(),
+              new ScanOptions.Builder(ranked).setColumnOrderings(List.of(order.build())).build())) {
+        assertEquals(
+            readHits(dataset, page),
+            readHits(dataset, new ScanOptions.Builder(page).orderedResults(false).build()));
+      }
+    }
+  }
+
+  private static List<Map.Entry<Integer, Float>> readHits(Dataset dataset, ScanOptions options)
+      throws Exception {
+    List<Map.Entry<Integer, Float>> hits = new ArrayList<>();
+    try (LanceScanner scanner = dataset.newScan(options);
+        ArrowReader reader = scanner.scanBatches()) {
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        IntVector ids = (IntVector) root.getVector("id");
+        Float4Vector scores = (Float4Vector) root.getVector("_score");
+        for (int i = 0; i < root.getRowCount(); i++) {
+          hits.add(Map.entry(ids.get(i), scores.get(i)));
+        }
+      }
+    }
+    return hits;
   }
 
   private static List<Integer> readIds(ArrowReader reader) throws Exception {

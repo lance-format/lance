@@ -340,6 +340,7 @@ pub(crate) struct ScannerOptions<'a> {
     pub batch_readahead_obj: JObject<'a>,
     pub fragment_readahead_obj: JObject<'a>,
     pub scan_in_order: jboolean,
+    pub ordered_results: jboolean,
     pub late_materialization_obj: JObject<'a>,
     pub column_orderings: JObject<'a>,
     pub use_scalar_index: jboolean,
@@ -690,6 +691,7 @@ pub(crate) fn build_scanner_with_options<'a>(
     }
 
     scanner.scan_in_order(options.scan_in_order == JNI_TRUE);
+    scanner.ordered_results(options.ordered_results == JNI_TRUE);
 
     env.get_optional(&options.late_materialization_obj, |env, java_obj| {
         let style_name = env.get_string_from_method(&java_obj, "toRustString")?;
@@ -767,6 +769,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     batch_readahead_obj: JObject<'local>, // Optional<Integer>
     fragment_readahead_obj: JObject<'local>, // Optional<Integer>
     scan_in_order: jboolean,              // boolean
+    ordered_results: jboolean,            // boolean
     late_materialization_obj: JObject<'local>, // Optional<MaterializationStyle>
     column_orderings: JObject<'local>,    // Optional<List<ColumnOrdering>>
     use_scalar_index: jboolean,           // boolean
@@ -806,6 +809,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             batch_readahead_obj,
             fragment_readahead_obj,
             scan_in_order,
+            ordered_results,
             late_materialization_obj,
             column_orderings,
             use_scalar_index,
@@ -847,6 +851,7 @@ fn inner_create_scanner<'local>(
     batch_readahead_obj: JObject<'local>,
     fragment_readahead_obj: JObject<'local>,
     scan_in_order: jboolean,
+    ordered_results: jboolean,
     late_materialization_obj: JObject<'local>,
     column_orderings: JObject<'local>,
     use_scalar_index: jboolean,
@@ -887,6 +892,7 @@ fn inner_create_scanner<'local>(
         batch_readahead_obj,
         fragment_readahead_obj,
         scan_in_order,
+        ordered_results,
         late_materialization_obj,
         column_orderings,
         use_scalar_index,

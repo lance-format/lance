@@ -36,6 +36,7 @@ import org.lance.ipc.Query;
 import org.lance.ipc.ScanOptions;
 
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.TinyIntVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
@@ -72,6 +73,49 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class VectorIndexTest {
+
+  @Test
+  public void testUnorderedAsyncVectorSearch(@TempDir Path tempDir) throws Exception {
+    // Each fragment contains 80 two-dimensional vectors. Row i is [2i, 2i + 1].
+    try (TestVectorDataset fixture = new TestVectorDataset(tempDir.resolve("unordered"), 160, 2);
+        Dataset dataset = fixture.create(true);
+        RootAllocator allocator = new RootAllocator()) {
+      String column = TestVectorDataset.vectorColumnName;
+      IndexParams params =
+          IndexParams.builder()
+              .setVectorIndexParams(VectorIndexParams.ivfFlat(2, DistanceType.L2))
+              .build();
+      dataset.createIndex(
+          IndexOptions.builder(List.of(column), IndexType.IVF_FLAT, params).build());
+      Query query =
+          new Query.Builder()
+              .setColumn(column)
+              .setKey(new float[] {0, 1})
+              .setK(3)
+              .setNprobes(2)
+              .build();
+      ScanOptions options =
+          new ScanOptions.Builder()
+              .nearest(query)
+              .columns(List.of("i", "_distance"))
+              .orderedResults(false)
+              .build();
+      try (AsyncScanner scanner = AsyncScanner.create(dataset, options, allocator);
+          ArrowReader reader = scanner.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
+        List<Map.Entry<Integer, Float>> hits = new ArrayList<>();
+        while (reader.loadNextBatch()) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          IntVector ids = (IntVector) root.getVector("i");
+          Float4Vector distances = (Float4Vector) root.getVector("_distance");
+          for (int i = 0; i < root.getRowCount(); i++) {
+            hits.add(Map.entry(ids.get(i), distances.get(i)));
+          }
+        }
+        hits.sort(Map.Entry.comparingByKey());
+        assertEquals(List.of(Map.entry(0, 0f), Map.entry(1, 8f), Map.entry(2, 32f)), hits);
+      }
+    }
+  }
 
   @Test
   public void testSearchVectorIndexPartitionsByQuery(@TempDir Path tempDir) throws Exception {
