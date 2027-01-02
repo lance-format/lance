@@ -1135,10 +1135,32 @@ pub(crate) fn extract_metadata_map(
     obj: &JObject<'_>,
     method: &str,
 ) -> Result<HashMap<String, String>> {
+    use jni::objects::JMethodID;
+    use jni::signature::{Primitive, ReturnType};
+    use std::sync::OnceLock;
+
     let map = env
         .call_method(obj, method, "()Ljava/util/Map;", &[])?
         .l()?;
     if map.is_null() {
+        return Ok(HashMap::new());
+    }
+    // Most fragments have no user metadata. Avoid initializing JMap and
+    // its entry iterator (including their method lookups) for an empty map.
+    static IS_EMPTY: OnceLock<JMethodID> = OnceLock::new();
+    let is_empty = match IS_EMPTY.get() {
+        Some(id) => id,
+        None => {
+            let id = env.get_method_id("java/util/Map", "isEmpty", "()Z")?;
+            IS_EMPTY.get_or_init(|| id)
+        }
+    };
+    // SAFETY: the getter above returns java.util.Map, a bootstrap interface.
+    // Its isEmpty method takes no arguments and returns a boolean.
+    let empty = unsafe {
+        env.call_method_unchecked(&map, *is_empty, ReturnType::Primitive(Primitive::Boolean), &[])?.z()?
+    };
+    if empty {
         return Ok(HashMap::new());
     }
     let jmap = JMap::from_env(env, &map)?;

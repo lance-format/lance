@@ -658,8 +658,8 @@ pub fn to_rust_map(env: &mut JNIEnv, jmap: &JMap) -> Result<HashMap<String, Stri
         let mut iter = jmap.iter(env)?;
 
         while let Some((key, value)) = iter.next(env)? {
-            let key_jstring = JString::from(key);
-            let value_jstring = JString::from(value);
+            let key_jstring = env.auto_local(JString::from(key));
+            let value_jstring = env.auto_local(JString::from(value));
             let key_string: String = env.get_string(&key_jstring)?.into();
             let value_string: String = env.get_string(&value_jstring)?.into();
             map.insert(key_string, value_string);
