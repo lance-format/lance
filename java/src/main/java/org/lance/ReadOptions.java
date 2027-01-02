@@ -188,10 +188,14 @@ public class ReadOptions {
      * Index cache size in bytes. Index cache is a LRU cache with TTL. This number specifies the
      * size of the index cache in bytes. Default is 6 GiB.
      *
-     * @param indexCacheSizeBytes the index cache size in bytes
+     * @param indexCacheSizeBytes the index cache size in bytes (must be non-negative)
      * @return this builder
      */
     public Builder setIndexCacheSizeBytes(long indexCacheSizeBytes) {
+      Preconditions.checkArgument(
+          indexCacheSizeBytes >= 0,
+          "indexCacheSizeBytes must be >= 0, got %s",
+          indexCacheSizeBytes);
       this.indexCacheSizeBytes = indexCacheSizeBytes;
       return this;
     }
@@ -201,7 +205,7 @@ public class ReadOptions {
      * converted to a byte budget ({@code indexCacheSize * 20 MB}) and stored the same way as {@link
      * #setIndexCacheSizeBytes(long)}. Index cache is an LRU cache with TTL.
      *
-     * @param indexCacheSize the number of ~20 MB index entries to cache
+     * @param indexCacheSize the number of ~20 MB index entries to cache (must be non-negative)
      * @return this builder
      * @deprecated Use {@link #setIndexCacheSizeBytes(long)} to set the cache size in bytes
      *     directly. When neither is set, the default cache size is 6 GiB.
@@ -209,18 +213,21 @@ public class ReadOptions {
     @Deprecated
     public Builder setIndexCacheSize(int indexCacheSize) {
       long assumedEntrySize = 20 * 1024 * 1024; // 20MB per entry
-      this.indexCacheSizeBytes = indexCacheSize * assumedEntrySize;
-      return this;
+      return setIndexCacheSizeBytes(indexCacheSize * assumedEntrySize);
     }
 
     /**
      * Size of the metadata cache in bytes. This cache stores metadata in memory for faster open
      * table and scans. If it is zero, metadata cache is disabled. Default is 1 GiB.
      *
-     * @param metadataCacheSizeBytes the metadata cache size in bytes
+     * @param metadataCacheSizeBytes the metadata cache size in bytes (must be non-negative)
      * @return this builder
      */
     public Builder setMetadataCacheSizeBytes(long metadataCacheSizeBytes) {
+      Preconditions.checkArgument(
+          metadataCacheSizeBytes >= 0,
+          "metadataCacheSizeBytes must be >= 0, got %s",
+          metadataCacheSizeBytes);
       this.metadataCacheSizeBytes = metadataCacheSizeBytes;
       return this;
     }
@@ -229,15 +236,14 @@ public class ReadOptions {
      * Metadata cache size for the fragment metadata. If it is zero, metadata cache is disabled.
      * This method is deprecated. Use {@link #setMetadataCacheSizeBytes(long)} instead.
      *
-     * @param metadataCacheSize the metadata cache size (entry count)
+     * @param metadataCacheSize the metadata cache size (entry count, must be non-negative)
      * @return this builder
      * @deprecated Use {@link #setMetadataCacheSizeBytes(long)} instead
      */
     @Deprecated
     public Builder setMetadataCacheSize(int metadataCacheSize) {
       long assumedEntrySize = 4 * 1024 * 1024; // 4MB per entry
-      this.metadataCacheSizeBytes = metadataCacheSize * assumedEntrySize;
-      return this;
+      return setMetadataCacheSizeBytes(metadataCacheSize * assumedEntrySize);
     }
 
     /**
