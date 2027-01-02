@@ -34,6 +34,7 @@ import lance
 from lance._dataset.scanner import _is_blob_field
 from lance.dependencies import numpy as np
 from lance.dependencies import torch
+from lance.lance import _parse_field_path
 from lance.log import LOGGER
 from lance.udf import _quoted
 
@@ -121,6 +122,7 @@ def _efficient_sample(
         yield load_batch()
 
 
+_SEARCH_COLUMNS = ("query_index", "_distance", "_score")
 # Lists shuffle faster at ordinary shard counts. Above this cutoff,
 # storing shard IDs as packed integers avoids boxing millions of IDs.
 _COMPACT_SHARD_ORDER_MIN = 1 << 20
@@ -1190,20 +1192,77 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
         batch_size: int,
         columns: Optional[Union[List[str], Dict[str, str]]],
         batch_readahead: int,
+        *,
+        include_scores: bool = False,
     ) -> Generator[pa.RecordBatch, None, None]:
         # Offsets passed to take and take_scan address the whole dataset, not the
         # saved scan, so resolve the selected rows once and take them by ID.
         snapshot = copy.copy(dataset)
-        row_ids = snapshot.to_table(
-            columns=[],
+        raw_schema = getattr(getattr(snapshot, "_ds", None), "schema", None)
+        if raw_schema is not None and isinstance(columns, (list, tuple)):
+            stored = set(raw_schema.names)
+            computed: List[str] = [
+                c
+                for c in columns
+                if isinstance(c, str) and c in _SEARCH_COLUMNS and c not in stored
+            ]
+            take_cols: Optional[Union[List[str], Dict[str, str]]] = [
+                c for c in columns if c not in computed
+            ]
+        else:
+            computed = []
+            take_cols = columns
+
+        selected = snapshot.to_table(
+            columns=computed or [],
             with_row_id=True,
             scan_in_order=True,
             batch_readahead=batch_readahead,
             include_deleted_rows=False,
-        )["_rowid"].combine_chunks()
+        )
+        row_ids = selected["_rowid"].combine_chunks()
+        if include_scores:
+            score_names = [
+                n for n in selected.column_names if n not in ("_rowid", "_rowaddr")
+            ]
+        else:
+            score_names = list(dict.fromkeys(computed))
+        if not score_names:
+            for start in self._batch_starts(len(row_ids), batch_size):
+                ids = row_ids.slice(start, batch_size)
+                yield from snapshot.take_row_ids(ids, columns=take_cols).to_batches()
+            return
+
+        scores = selected.select(score_names).combine_chunks()
         for start in self._batch_starts(len(row_ids), batch_size):
             ids = row_ids.slice(start, batch_size)
-            yield from snapshot.take_row_ids(ids, columns=columns).to_batches()
+            batch = pa.table(snapshot.take_row_ids(ids, columns=take_cols))
+            taken_names = list(batch.column_names)
+            score_slice = scores.slice(start, batch_size)
+            for name in score_slice.column_names:
+                if name not in batch.column_names:
+                    batch = batch.append_column(
+                        score_slice.schema.field(name), score_slice[name]
+                    )
+            if isinstance(columns, (list, tuple)):
+                requested = list(
+                    dict.fromkeys(
+                        c if c in computed else _parse_field_path(c)[0] for c in columns
+                    )
+                )
+            else:
+                requested = taken_names
+            extra_scores = [n for n in score_slice.column_names if n not in requested]
+            if extra_scores:
+                trailing: List[str] = []
+                while requested and requested[-1] in ("_rowid", "_rowaddr"):
+                    trailing.insert(0, requested.pop())
+                leading = ["query_index"] if "query_index" in extra_scores else []
+                after = [n for n in extra_scores if n != "query_index"]
+                order = [*leading, *requested, *after, *trailing]
+            else:
+                order = requested
+            yield from batch.select(order).to_batches()
 
     def _sample_all(
         self,
@@ -1257,6 +1316,7 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
                 dataset, batch_size, columns, batch_readahead, filter, with_row_id
             )
 
+        include_scores = columns is None
         columns = _take_columns(dataset, columns, with_row_id)
         if filter is not None:
             return self._sample_by_row_id(
@@ -1264,7 +1324,11 @@ class ShardedBatchSampler(Sampler, _SharedEpoch):
             )
         if _has_saved_row_selection(dataset):
             return self._sample_saved_selection(
-                dataset, batch_size, columns, batch_readahead
+                dataset,
+                batch_size,
+                columns,
+                batch_readahead,
+                include_scores=include_scores,
             )
         return self._sample_all(dataset, batch_size, columns, batch_readahead)
 

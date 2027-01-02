@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
+import copy
 import random
 import subprocess
 import sys
@@ -725,6 +726,280 @@ def test_sharded_batch_sampler_filter_one_row_fragments(tmp_path: Path):
     }
     # The per-rank shards are disjoint and cover the filtered stream.
     assert sorted(i for ids in shards.values() for i in ids) == list(range(8))
+
+
+def test_sharded_batch_sampler_preserves_saved_search_scores(tmp_path: Path):
+    uri = tmp_path / "search.lance"
+    data = pa.table(
+        {
+            "id": pa.array(range(5), type=pa.int64()),
+            "name": [f"n{i}" for i in range(5)],
+            "text": [f"hello item {i}" for i in range(5)],
+            "s": pa.array([{"a": i, "b": i * 10} for i in range(5)]),
+            "vec": pa.FixedSizeListArray.from_arrays(
+                pa.array(np.arange(20, dtype=np.float32)), 4
+            ),
+        }
+    )
+    ds = lance.write_dataset(data, uri, max_rows_per_file=2)
+    ds.create_scalar_index("text", index_type="INVERTED")
+
+    def collect(view, columns=None, batch_size=2, with_row_id=None, **sampler_kwargs):
+        batches = [
+            batch
+            for rank in range(2)
+            for batch in ShardedBatchSampler(rank=rank, world_size=2, **sampler_kwargs)(
+                view, columns=columns, batch_size=batch_size, with_row_id=with_row_id
+            )
+        ]
+        return batches, (pa.Table.from_batches(batches) if batches else None)
+
+    nearest_opts = {"nearest": {"column": "vec", "q": [0, 1, 2, 3], "k": 5}}
+    nearest_view = lance.dataset(uri, default_scan_options=nearest_opts)
+    for cols in (
+        None,
+        ["id"],
+        ["vec"],
+        ["id", "_distance"],
+        ["_distance", "id"],
+        ["_distance"],
+        list(nearest_view.schema.names),
+    ):
+        _, got = collect(nearest_view, columns=cols)
+        if cols in (["id"], ["vec"]):
+            # Explicit column lists without search columns match main.
+            exp = nearest_view.to_table(columns=cols).select(cols)
+        else:
+            exp = nearest_view.to_table(columns=cols)
+        key = "id" if "id" in got.column_names else got.schema.names[0]
+        assert got.schema.names == exp.schema.names
+        if key == "vec":
+            assert sorted(got["vec"].to_pylist()) == sorted(exp["vec"].to_pylist())
+        else:
+            assert got.sort_by(key).equals(exp.sort_by(key))
+
+    fts_opts = {"full_text_query": "hello"}
+    fts_view = lance.dataset(uri, default_scan_options=fts_opts)
+    for cols, wr in (
+        (None, None),
+        (["id"], None),
+        (["_score", "id"], None),
+        (["_score"], None),
+        (["id", "_score"], True),
+    ):
+        _, got = collect(fts_view, columns=cols, with_row_id=wr)
+        exp = fts_view.to_table(columns=cols, with_row_id=bool(wr))
+        if cols == ["id"]:
+            exp = exp.select(["id"])
+        key = "id" if "id" in got.column_names else got.schema.names[0]
+        assert got.schema.names == exp.schema.names
+        if key == "vec":
+            assert sorted(got["vec"].to_pylist()) == sorted(exp["vec"].to_pylist())
+        else:
+            assert got.sort_by(key).equals(exp.sort_by(key))
+
+    multi_opts = {
+        "nearest": {"column": "vec", "q": [[0, 1, 2, 3], [4, 5, 6, 7]], "k": 3}
+    }
+    multi_view = lance.dataset(uri, default_scan_options=multi_opts)
+    _, got_qi = collect(multi_view, columns=["id", "query_index"])
+    exp_qi = multi_view.to_table(columns=["id", "query_index"]).select(
+        ["id", "query_index"]
+    )
+    assert got_qi.schema.names == ["id", "query_index"]
+    assert got_qi.sort_by([("query_index", "ascending"), ("id", "ascending")]).equals(
+        exp_qi.sort_by([("query_index", "ascending"), ("id", "ascending")])
+    )
+    _, got_all = collect(multi_view, columns=list(multi_view.schema.names))
+    exp_all = multi_view.to_table(columns=list(multi_view.schema.names))
+    assert got_all.schema.names == exp_all.schema.names
+    assert got_all.sort_by([("query_index", "ascending"), ("id", "ascending")]).equals(
+        exp_all.sort_by([("query_index", "ascending"), ("id", "ascending")])
+    )
+
+    # Default columns=None keeps autoprojected scores with metadata or saved columns.
+    for view, key in (
+        (nearest_view, "id"),
+        (fts_view, "id"),
+        (multi_view, [("query_index", "ascending"), ("id", "ascending")]),
+    ):
+        _, got_default = collect(view, columns=None, with_row_id=True)
+        exp_default = view.to_table(columns=None, with_row_id=True)
+        assert got_default.schema.names == exp_default.schema.names
+        assert got_default.sort_by(key).equals(exp_default.sort_by(key))
+
+    _, got_multi_none = collect(multi_view, columns=None)
+    exp_multi_none = multi_view.to_table(columns=None)
+    assert got_multi_none.schema.names == exp_multi_none.schema.names
+    assert got_multi_none.sort_by(
+        [("query_index", "ascending"), ("id", "ascending")]
+    ).equals(
+        exp_multi_none.sort_by([("query_index", "ascending"), ("id", "ascending")])
+    )
+
+    for saved_extra in ({"columns": ["id"]}, {"columns": ["id"], "with_row_id": True}):
+        saved_view = lance.dataset(
+            uri, default_scan_options={**nearest_opts, **saved_extra}
+        )
+        _, got_saved = collect(saved_view, columns=None)
+        exp_saved = saved_view.to_table(columns=None)
+        assert got_saved.schema.names == exp_saved.schema.names
+        assert got_saved.sort_by("id").equals(exp_saved.sort_by("id"))
+
+    noauto_view = lance.dataset(
+        uri,
+        default_scan_options={**nearest_opts, "disable_scoring_autoprojection": True},
+    )
+    _, got_noauto = collect(noauto_view, columns=None)
+    assert "_distance" not in got_noauto.schema.names
+    assert got_noauto.sort_by("id").equals(
+        noauto_view.to_table(columns=None).sort_by("id")
+    )
+
+    addr_view = lance.dataset(
+        uri, default_scan_options={**fts_opts, "with_row_address": True}
+    )
+    _, got_addr_none = collect(addr_view, columns=None)
+    exp_addr_none = addr_view.to_table(columns=None)
+    assert got_addr_none.schema.names == exp_addr_none.schema.names
+    assert got_addr_none.sort_by("id").equals(exp_addr_none.sort_by("id"))
+    _, got_addr = collect(addr_view, columns=["id", "_score"], with_row_id=True)
+    exp_addr = addr_view.to_table(columns=["id", "_score"], with_row_id=True)
+    assert got_addr.schema.names == exp_addr.schema.names
+    assert got_addr.sort_by("id").equals(exp_addr.sort_by("id"))
+
+    zero_view = lance.dataset(
+        uri, default_scan_options={**fts_opts, "disable_scoring_autoprojection": True}
+    )
+    zero_batches, zero_table = collect(zero_view, columns=[], batch_size=2)
+    assert zero_table.column_names == []
+    assert sorted(batch.num_rows for batch in zero_batches) == [1, 2, 2]
+
+    empty_view = lance.dataset(
+        uri, default_scan_options={"full_text_query": "nomatchxyz"}
+    )
+    empty_batches, empty_table = collect(empty_view, columns=["id"])
+    assert empty_batches == [] and empty_table is None
+
+    even_counts = [
+        len(
+            list(
+                ShardedBatchSampler(rank=rank, world_size=2, even_batches=False)(
+                    fts_view, columns=["id"], batch_size=2
+                )
+            )
+        )
+        for rank in range(2)
+    ]
+    assert even_counts == [1, 1]
+
+    _, rand_table = collect(fts_view, columns=["id", "_score"], randomize=True, seed=7)
+    assert sorted(rand_table["id"].to_pylist()) == [0, 1, 2, 3, 4]
+
+    # Preserve column order for quoted, nested, and multi-child struct names.
+    _, got_quoted = collect(nearest_view, columns=["`name`", "_distance", "id"])
+    assert got_quoted.schema.names == ["name", "_distance", "id"]
+    _, got_nested = collect(nearest_view, columns=["s.b", "_distance", "id"])
+    assert got_nested.schema.names == ["s", "_distance", "id"]
+    _, got_mixed_rid = collect(
+        nearest_view, columns=["_distance", "`id`", "s.b"], with_row_id=True
+    )
+    assert got_mixed_rid.schema.names == ["_distance", "id", "s", "_rowid"]
+    _, got_nested_rid = collect(
+        nearest_view, columns=["s.b", "_distance", "id"], with_row_id=True
+    )
+    assert got_nested_rid.schema.names == ["s", "_distance", "id", "_rowid"]
+    for multi_cols in (["s.a", "s.b", "_distance"], ["s.a", "_distance", "s.b"]):
+        _, got_multi_s = collect(nearest_view, columns=multi_cols)
+        assert got_multi_s.schema.names == ["s", "_distance"]
+        assert got_multi_s.schema.field("s").type.names == ["a", "b"]
+
+    # Stored `_score` and `_distance` win over computed scores, including proxies
+    # without `_ds`.
+    stored_uri = tmp_path / "stored_score.lance"
+    stored_vals = pa.array([10.0, 20.0, 30.0, 40.0, 50.0], type=pa.float32())
+    stored_ds = lance.write_dataset(
+        data.append_column("_score", stored_vals).append_column(
+            "_distance", stored_vals
+        ),
+        stored_uri,
+        max_rows_per_file=2,
+    )
+    stored_ds.create_scalar_index("text", index_type="INVERTED")
+    stored_view = lance.dataset(stored_uri, default_scan_options=fts_opts)
+    _, got_stored = collect(stored_view, columns=["id", "_score"])
+    assert sorted(got_stored.to_pylist(), key=lambda r: r["id"]) == [
+        {"id": i, "_score": float((i + 1) * 10)} for i in range(5)
+    ]
+
+    class _ProxyDataset:
+        def __init__(self, inner):
+            self._inner = inner
+            self._default_scan_options = inner._default_scan_options
+
+        def __copy__(self):
+            return _ProxyDataset(copy.copy(self._inner))
+
+        def to_table(self, *args, **kwargs):
+            return self._inner.to_table(*args, **kwargs)
+
+        def take_row_ids(self, *args, **kwargs):
+            return self._inner.take_row_ids(*args, **kwargs)
+
+    _, got_proxy_score = collect(_ProxyDataset(stored_view), columns=["id", "_score"])
+    assert sorted(got_proxy_score.to_pylist(), key=lambda r: r["id"]) == [
+        {"id": i, "_score": float((i + 1) * 10)} for i in range(5)
+    ]
+    stored_near_view = lance.dataset(stored_uri, default_scan_options=nearest_opts)
+    _, got_proxy_dist = collect(
+        _ProxyDataset(stored_near_view), columns=["id", "_distance"]
+    )
+    assert sorted(got_proxy_dist.to_pylist(), key=lambda r: r["id"]) == [
+        {"id": i, "_distance": float((i + 1) * 10)} for i in range(5)
+    ]
+    # Without `_ds`, explicit search columns fall back to `take_row_ids` like main.
+    with pytest.raises(ValueError, match="_distance"):
+        collect(_ProxyDataset(nearest_view), columns=["id", "_distance"])
+
+
+@pytest.mark.parametrize("storage_version", ["2.2", "2.0"])
+def test_sharded_batch_sampler_saved_fts_bounds_payload_memory(
+    tmp_path: Path, storage_version: str
+):
+    n_rows = 2000
+    payload_bytes = 4096
+    uri = tmp_path / f"fts_mem_{storage_version}.lance"
+    ds = lance.write_dataset(
+        pa.table(
+            {
+                "id": pa.array(range(n_rows), type=pa.int64()),
+                "text": pa.array([f"hello token {i}" for i in range(n_rows)]),
+                "payload": pa.array(
+                    [b"p" * payload_bytes for _ in range(n_rows)], type=pa.binary()
+                ),
+            }
+        ),
+        uri,
+        data_storage_version=storage_version,
+    )
+    ds.create_scalar_index("text", index_type="INVERTED")
+    view = lance.dataset(uri, default_scan_options={"full_text_query": "hello"})
+
+    full_bytes = next(
+        view.scanner(batch_size=32, scan_in_order=True).to_batches()
+    ).get_total_buffer_size()
+    max_batch_bytes = 0
+    batches = []
+    for rank in range(2):
+        for batch in ShardedBatchSampler(rank=rank, world_size=2)(view, batch_size=32):
+            max_batch_bytes = max(max_batch_bytes, batch.get_total_buffer_size())
+            batches.append(batch)
+
+    assert max_batch_bytes < full_bytes * 0.10
+    got = pa.Table.from_batches(batches)
+    exp = view.to_table()
+    assert got.schema.names == exp.schema.names
+    assert got.sort_by("id").equals(exp.sort_by("id"))
 
 
 def test_edge_cases():
