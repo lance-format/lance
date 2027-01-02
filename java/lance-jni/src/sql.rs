@@ -4,6 +4,7 @@
 use crate::arrow_compat::{reject_java_narrow_decimals, widen_stream_for_java};
 use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::error::Result;
+use crate::ffi::take_ffi_arrow_array_stream;
 use crate::traits::FromJString;
 use crate::{Error, JNIEnvExt, RT, block_on};
 use arrow::ffi_stream::{ArrowArrayStreamReader, FFI_ArrowArrayStream};
@@ -92,12 +93,25 @@ fn sql_builder(
     extra_table_names: JObject,
     extra_stream_addrs: JObject,
 ) -> Result<SqlQueryBuilder> {
+    // Take ownership of every exported C Data stream up front so any early error (or a failure on
+    // an earlier relation in the loop below) drops and releases all remaining streams.
+    let ffi_streams: Vec<FFI_ArrowArrayStream> = env
+        .get_longs(&extra_stream_addrs)?
+        .into_iter()
+        .map(|addr| unsafe { take_ffi_arrow_array_stream(addr) })
+        .collect();
     let sql_str = sql.extract(env)?;
     let table_str = env.get_string_opt(&table_name)?;
     // Read every env-derived input before taking the dataset guard below, which holds a mutable borrow of `env`
     // for its lifetime (a second `env` borrow while it is alive would not compile).
     let names = env.get_strings(&extra_table_names)?;
-    let addrs = env.get_longs(&extra_stream_addrs)?;
+    if names.len() != ffi_streams.len() {
+        return Err(Error::input_error(format!(
+            "Mismatched registered Arrow table names ({}) and streams ({})",
+            names.len(),
+            ffi_streams.len()
+        )));
+    }
 
     let dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(java_dataset, NATIVE_DATASET) }?;
@@ -112,11 +126,10 @@ fn sql_builder(
         builder = builder.table_name(table.as_str())
     }
 
-    // Register each caller-supplied relation (parallel name/address lists, read above). Each stream was exported
+    // Register each caller-supplied relation (parallel name/stream lists, taken above). Each stream was exported
     // to a C-Data stream on the Java side; import it to RecordBatches and register it under its name.
-    for (name, addr) in names.into_iter().zip(addrs) {
-        let stream_ptr = addr as *mut FFI_ArrowArrayStream;
-        let reader = unsafe { ArrowArrayStreamReader::from_raw(stream_ptr)? };
+    for (name, ffi_stream) in names.into_iter().zip(ffi_streams) {
+        let reader = ArrowArrayStreamReader::try_new(ffi_stream)?;
         reject_java_narrow_decimals(&arrow::record_batch::RecordBatchReader::schema(&reader))?;
         let mut batches = Vec::new();
         for batch in reader {
