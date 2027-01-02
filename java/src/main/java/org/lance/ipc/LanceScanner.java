@@ -16,6 +16,7 @@ package org.lance.ipc;
 import org.lance.Dataset;
 import org.lance.JniLoader;
 import org.lance.LanceException;
+import org.lance.LanceScanException;
 import org.lance.LockManager;
 import org.lance.ReadOptions;
 import org.lance.Session;
@@ -171,13 +172,18 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
    */
   private native void releaseNativeScanner(long handle);
 
+  /**
+   * Opens a batch reader. Native failures during {@link ArrowReader#loadNextBatch()} throw {@link
+   * LanceScanException} with the native error category.
+   */
   @Override
   public ArrowReader scanBatches() {
     try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
       Preconditions.checkArgument(nativeScannerHandle != 0, "Scanner is closed");
       try (ArrowArrayStream s = ArrowArrayStream.allocateNew(allocator)) {
-        openStream(s.memoryAddress());
-        return importStream(allocator, s);
+        String[] errorCode = new String[1];
+        openStreamWithErrorCode(s.memoryAddress(), errorCode);
+        return new ScanBatchReader(allocator, importStream(allocator, s), errorCode);
       } catch (IOException e) {
         throw new LanceException("Failed to open scan stream", e);
       }
@@ -245,6 +251,9 @@ public class LanceScanner implements org.apache.arrow.dataset.scanner.Scanner {
   }
 
   private native void openStream(long streamAddress) throws IOException;
+
+  private native void openStreamWithErrorCode(long streamAddress, String[] errorCode)
+      throws IOException;
 
   @Override
   public Iterable<? extends ScanTask> scan() {

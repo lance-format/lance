@@ -4127,7 +4127,8 @@ def test_scanner_head_preserves_scan(tmp_path, stop):
     assert scanner.to_table() == expected
 
 
-def test_scanner_head_uses_subclass_reader(tmp_path):
+@pytest.mark.parametrize("method", ["head", "to_table", "to_batches"])
+def test_scanner_uses_subclass_reader(tmp_path, method):
     data = pa.table({"id": [0, 1, 2]})
     ds = lance.write_dataset(data, tmp_path)
 
@@ -4136,7 +4137,12 @@ def test_scanner_head_uses_subclass_reader(tmp_path):
             return super().to_reader().read_all().slice(1).to_reader()
 
     scanner = SkipFirst(ds.scanner()._scanner, ds)
-    assert scanner.head(1) == data.slice(1, 1)
+    if method == "head":
+        assert scanner.head(1) == data.slice(1, 1)
+    elif method == "to_table":
+        assert scanner.to_table() == data.slice(1)
+    else:
+        assert pa.Table.from_batches(scanner.to_batches()) == data.slice(1)
 
 
 def test_scanner_head_uses_subclass_table():

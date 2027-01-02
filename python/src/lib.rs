@@ -294,6 +294,7 @@ fn lance(py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     )?;
     m.add_wrapped(wrap_pyfunction!(cancel::_bound_cancel_tokens))?;
     m.add_class::<Scanner>()?;
+    m.add_class::<error::ScanErrorState>()?;
     m.add_class::<scanner::PyAggregateSplitPlan>()?;
     m.add_class::<Dataset>()?;
     m.add_class::<fts::PyCheckedIndexedBm25>()?;

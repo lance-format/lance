@@ -62,7 +62,7 @@ use tokio::sync::oneshot;
 use ::lance::dataset::scanner::Scanner as LanceScanner;
 
 use crate::dataset::Dataset;
-use crate::error::PythonErrorExt;
+use crate::error::{PythonErrorExt, ScanErrorState, scan_error};
 use crate::reader::LanceReader;
 use crate::rt;
 use crate::schema::logical_arrow_schema;
@@ -313,7 +313,7 @@ impl Scanner {
     fn count_rows(self_: PyRef<'_, Self>) -> PyResult<u64> {
         let scanner = self_.scanner.clone();
         rt().spawn(Some(self_.py()), async move { scanner.count_rows().await })?
-            .map_err(|err| PyValueError::new_err(err.to_string()))
+            .map_err(|error| scan_error(self_.py(), error))
     }
 
     /// Clone this scan without limit, offset, and ordering.
@@ -537,6 +537,20 @@ impl Scanner {
             .map_err(|err| PyValueError::new_err(err.to_string()))?;
 
         Ok(PyArrowType(Box::new(reader)))
+    }
+
+    fn to_pyarrow_with_errors(self_: PyRef<'_, Self>) -> PyResult<(PyBatchReader, ScanErrorState)> {
+        let scanner = self_.scanner.clone();
+        let reader = rt()
+            .spawn(Some(self_.py()), async move {
+                scanner
+                    .try_into_stream()
+                    .await
+                    .map(LanceReader::from_stream)
+            })?
+            .map_err(|error| scan_error(self_.py(), error))?;
+        let errors = reader.errors.clone();
+        Ok((PyArrowType(Box::new(reader)), errors))
     }
 }
 

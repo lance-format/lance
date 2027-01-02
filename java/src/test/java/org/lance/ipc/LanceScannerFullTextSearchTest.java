@@ -15,6 +15,8 @@ package org.lance.ipc;
 
 import org.lance.Dataset;
 import org.lance.DocumentGranularity;
+import org.lance.LanceScanException;
+import org.lance.LanceScanException.ErrorCode;
 import org.lance.WriteParams;
 import org.lance.index.Index;
 import org.lance.index.IndexOptions;
@@ -39,6 +41,7 @@ import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -46,7 +49,10 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -57,10 +63,112 @@ import java.util.stream.Stream;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LanceScannerFullTextSearchTest {
+
+  @ParameterizedTest
+  @ValueSource(strings = {"execution", "io", "success"})
+  void testBatchErrorCode(String failure, @TempDir Path dir) throws Exception {
+    Path uri = dir.resolve("test.lance");
+    try (var allocator = new RootAllocator();
+        var root =
+            VectorSchemaRoot.of(
+                new VarCharVector("doc", allocator), new VarCharVector("title", allocator))) {
+      root.allocateNew();
+      for (var vector : root.getFieldVectors()) {
+        ((VarCharVector) vector).setSafe(0, "hello".getBytes(StandardCharsets.UTF_8));
+        ((VarCharVector) vector).setSafe(1, "hello".getBytes(StandardCharsets.UTF_8));
+      }
+      root.setRowCount(2);
+      var out = new ByteArrayOutputStream();
+      try (var writer = new ArrowStreamWriter(root, null, out)) {
+        writer.start();
+        writer.writeBatch();
+        writer.end();
+      }
+      try (var input =
+              new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+          var dataset =
+              Dataset.write()
+                  .allocator(allocator)
+                  .reader(input)
+                  .uri(uri.toString())
+                  .maxRowsPerFile(1)
+                  .execute()) {
+        assertEquals(2, dataset.getFragments().size());
+        ScanOptions options;
+        if (failure.equals("io")) {
+          try (var files = Files.list(uri.resolve("data"))) {
+            var dataFiles = files.filter(p -> p.toString().endsWith(".lance")).iterator();
+            assertTrue(dataFiles.hasNext());
+            while (dataFiles.hasNext()) {
+              Path file = dataFiles.next();
+              Files.move(file, dir.resolve(file.getFileName()));
+            }
+          }
+          options = new ScanOptions.Builder().build();
+        } else {
+          var fields = List.of("doc", "title");
+          for (String field : fields) {
+            var config =
+                InvertedIndexParams.builder()
+                    .baseTokenizer(
+                        failure.equals("execution") && field.equals("title")
+                            ? "whitespace"
+                            : "simple")
+                    .build();
+            var params = IndexParams.builder().setScalarIndexParams(config).build();
+            dataset.createIndex(
+                IndexOptions.builder(List.of(field), IndexType.INVERTED, params)
+                    .withIndexName(field + "_idx")
+                    .build());
+          }
+          options =
+              new ScanOptions.Builder()
+                  .fullTextQuery(FullTextQuery.combinedFields("hello", fields))
+                  .build();
+        }
+        try (var scanner = dataset.newScan(options);
+            var first = scanner.scanBatches();
+            var second = scanner.scanBatches()) {
+          scanner.close();
+          assertBatchErrorCode(first, failure);
+          assertBatchErrorCode(second, failure);
+        }
+        try (var scanner = AsyncScanner.create(dataset, options, allocator);
+            var first = scanner.scanBatchesAsync().get(10, TimeUnit.SECONDS);
+            var second = scanner.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
+          scanner.close();
+          assertBatchErrorCode(first, failure);
+          assertBatchErrorCode(second, failure);
+        }
+      }
+    }
+  }
+
+  private static void assertBatchErrorCode(ArrowReader reader, String failure) throws IOException {
+    if (failure.equals("success")) {
+      int rows = 0;
+      while (reader.loadNextBatch()) {
+        rows += reader.getVectorSchemaRoot().getRowCount();
+      }
+      assertEquals(2, rows);
+    } else {
+      LanceScanException error = assertThrows(LanceScanException.class, reader::loadNextBatch);
+      assertEquals(
+          failure.equals("execution") ? ErrorCode.EXECUTION : ErrorCode.IO, error.getErrorCode());
+      assertNotNull(error.getMessage());
+      assertInstanceOf(IOException.class, error.getCause());
+      assertTrue(
+          error
+              .getMessage()
+              .contains(failure.equals("execution") ? "combined_fields" : "Not found"));
+    }
+  }
 
   @Test
   void testNamedFtsOptionsCopyAndReset() {

@@ -102,7 +102,7 @@ public class AsyncScannerTest {
     pendingTasksField.setAccessible(true);
     ConcurrentHashMap<Long, CompletableFuture<ArrowReader>> pendingTasks =
         (ConcurrentHashMap<Long, CompletableFuture<ArrowReader>>) pendingTasksField.get(scanner);
-    CompletableFuture<ArrowReader> pendingTask = new CompletableFuture<>();
+    CompletableFuture<ArrowReader> pendingTask = newPendingScan();
     pendingTasks.put(1L, pendingTask);
 
     Method failTask = AsyncScanner.class.getDeclaredMethod("failTask", long.class, String.class);
@@ -125,7 +125,7 @@ public class AsyncScannerTest {
     field.setAccessible(true);
     ConcurrentHashMap<Long, CompletableFuture<ArrowReader>> tasks =
         (ConcurrentHashMap<Long, CompletableFuture<ArrowReader>>) field.get(scanner);
-    CompletableFuture<ArrowReader> future = new CompletableFuture<>();
+    CompletableFuture<ArrowReader> future = newPendingScan();
     tasks.put(42L, future);
     scanner.close();
     assertTrue(future.isCancelled());
@@ -363,9 +363,18 @@ public class AsyncScannerTest {
             });
   }
 
+  @SuppressWarnings("unchecked")
+  private static CompletableFuture<ArrowReader> newPendingScan()
+      throws ReflectiveOperationException {
+    Class<?> pendingScan = Class.forName("org.lance.ipc.AsyncScanner$PendingScan");
+    Constructor<?> constructor = pendingScan.getDeclaredConstructor();
+    constructor.setAccessible(true);
+    return (CompletableFuture<ArrowReader>) constructor.newInstance();
+  }
+
   private static class ScanCompletion implements AutoCloseable {
     final AsyncScanner scanner;
-    final CompletableFuture<ArrowReader> future = new CompletableFuture<>();
+    final CompletableFuture<ArrowReader> future = newPendingScan();
     final ConcurrentHashMap<Long, CompletableFuture<ArrowReader>> tasks;
     final AtomicInteger releases = new AtomicInteger();
     final ArrowArrayStream stream;

@@ -21,6 +21,48 @@ use pyo3::{
 
 use lance::Error as LanceError;
 
+/// Per-reader error details retained before Arrow serializes the failure to text.
+#[pyo3::pyclass(name = "_ScanErrorState", module = "lance.lance", skip_from_py_object)]
+#[derive(Clone, Default)]
+pub(crate) struct ScanErrorState {
+    inner: std::sync::Arc<std::sync::Mutex<Option<(String, String)>>>,
+}
+
+impl ScanErrorState {
+    pub(crate) fn record(&self, error: &LanceError) {
+        // Only this code writes the slot, and no Python code runs while it is locked.
+        let mut slot = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *slot = Some((error.error_code().to_string(), error.to_string()));
+    }
+}
+
+#[pyo3::pymethods]
+impl ScanErrorState {
+    fn take(&self) -> Option<(String, String)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+}
+
+/// Keep the existing Python exception class while adding a structured native cause.
+pub(crate) fn scan_error(py: Python<'_>, error: LanceError) -> PyErr {
+    let result = PyValueError::new_err(error.to_string());
+    let cause = PyModule::import(py, "lance.errors")
+        .and_then(|module| module.getattr("ScanError"))
+        .and_then(|class| class.call1((error.error_code(), error.to_string())))
+        .map(PyErr::from_value);
+    match cause {
+        Ok(cause) => result.set_cause(py, Some(cause)),
+        Err(error) => log::warn!("Failed to preserve scan error category: {error}"),
+    }
+    result
+}
+
 /// Return the `retryable` flag for a commit-conflict error.
 ///
 /// Mirrors the Rust conflict contract: `RetryableCommitConflict`,

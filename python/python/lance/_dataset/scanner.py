@@ -32,6 +32,7 @@ from pyarrow import RecordBatch, Schema
 from ..dependencies import _check_for_numpy, _check_for_pandas
 from ..dependencies import numpy as np
 from ..dependencies import pandas as pd
+from ..errors import ScanError
 from ..fragment import FragmentSlice, LanceFragment
 from ..lance import (
     PySearchFilter,
@@ -2437,8 +2438,20 @@ class LanceScanner(pa.dataset.Scanner):
     def to_table(self) -> pa.Table:
         """
         Read the data into memory and return a pyarrow Table.
+
+        Native failures attach :class:`lance.errors.ScanError` as ``__cause__``.
         """
-        return self.to_reader().read_all()
+        if type(self).to_reader is not LanceScanner.to_reader:
+            return self.to_reader().read_all()
+        reader, errors = self._scanner.to_pyarrow_with_errors()
+        with reader:
+            try:
+                return reader.read_all()
+            except pa.ArrowException as error:
+                details = errors.take()
+                if details is not None:
+                    raise error from ScanError(*details)
+                raise
 
     def to_reader(self) -> pa.RecordBatchReader:
         return self._scanner.to_pyarrow()
@@ -2535,7 +2548,21 @@ class LanceScanner(pa.dataset.Scanner):
         return reader.read_all(), next_token
 
     def to_batches(self) -> Iterator[RecordBatch]:
-        yield from self.to_reader()
+        """Read batches, attaching a native :class:`lance.errors.ScanError` cause
+        when the scan fails.
+        """
+        if type(self).to_reader is not LanceScanner.to_reader:
+            yield from self.to_reader()
+            return
+        reader, errors = self._scanner.to_pyarrow_with_errors()
+        with reader:
+            try:
+                yield from reader
+            except pa.ArrowException as error:
+                details = errors.take()
+                if details is not None:
+                    raise error from ScanError(*details)
+                raise
 
     def to_pandas(
         self, *, blob_mode: str = _BLOB_PANDAS_MODE_LAZY, **kwargs: Any
@@ -2863,6 +2890,8 @@ class LanceScanner(pa.dataset.Scanner):
 
     def count_rows(self) -> int:
         """Count rows matching the scanner filter.
+
+        Native failures attach :class:`lance.errors.ScanError` as ``__cause__``.
 
         Returns
         -------

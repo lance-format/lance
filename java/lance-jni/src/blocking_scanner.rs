@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::arrow_compat::{aggregate_input, widen_stream_for_java, widened_schema};
 use crate::error::{Error, Result};
 use crate::ffi::JNIEnvExt;
+use crate::stream_error::StreamError;
 use crate::traits::{FromJObjectWithEnv, import_vec_from_method, import_vec_to_rust};
 use arrow::array::{ArrayRef, FixedSizeListArray, Float32Array};
 use arrow::ffi::FFI_ArrowSchema;
@@ -958,6 +959,25 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_openStream(
     stream_addr: jlong,
 ) {
     ok_or_throw_without_return!(env, inner_open_stream(&mut env, j_scanner, stream_addr));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_org_lance_ipc_LanceScanner_openStreamWithErrorCode(
+    mut env: JNIEnv,
+    j_scanner: JObject,
+    stream_addr: jlong,
+    error_code: JObject,
+) {
+    let result: Result<()> = (|| {
+        check_output_stream(stream_addr)?;
+        let errors = StreamError::new(&env, error_code)?;
+        let scanner = scanner_ref(&mut env, j_scanner)?;
+        let stream = errors.wrap(widen_stream_for_java(scanner.open_stream()?));
+        let ffi_stream = to_ffi_arrow_array_stream(stream, RT.handle().clone())?;
+        unsafe { std::ptr::write_unaligned(stream_addr as *mut FFI_ArrowArrayStream, ffi_stream) };
+        Ok(())
+    })();
+    ok_or_throw_without_return!(env, result);
 }
 
 fn inner_open_stream(env: &mut JNIEnv, j_scanner: JObject, stream_addr: jlong) -> Result<()> {

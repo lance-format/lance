@@ -8,6 +8,7 @@ use crate::blocking_dataset::{BlockingDataset, NATIVE_DATASET};
 use crate::blocking_scanner::{ScannerOptions, build_scanner_with_options};
 use crate::dispatcher::{DISPATCHER, DispatcherMessage};
 use crate::error::Result;
+use crate::stream_error::StreamError;
 use crate::task_tracker::{TASK_TRACKER, TaskInfo};
 use crate::{RT, block_on};
 use arrow::ffi::FFI_ArrowSchema;
@@ -67,6 +68,7 @@ impl AsyncScanner {
         scanner: Arc<Scanner>,
         task_id: u64,
         scanner_global_ref: jni::objects::GlobalRef,
+        errors: StreamError,
     ) {
         // Two-phase registration to prevent race condition:
         // 1. Pre-register with placeholder handle BEFORE spawning
@@ -104,7 +106,7 @@ impl AsyncScanner {
                 Ok(stream) => {
                     // Convert to FFI pointer
                     match to_ffi_arrow_array_stream(
-                        widen_stream_for_java(stream),
+                        errors.wrap(widen_stream_for_java(stream)),
                         RT.handle().clone(),
                     ) {
                         Ok(ffi_stream) => {
@@ -349,11 +351,21 @@ pub extern "system" fn Java_org_lance_ipc_AsyncScanner_nativeStartScan(
     mut env: JNIEnv,
     j_scanner: JObject,
     task_id: jlong,
+    error_code: JObject,
 ) {
-    ok_or_throw_without_return!(env, inner_start_scan(&mut env, j_scanner, task_id as u64));
+    ok_or_throw_without_return!(
+        env,
+        inner_start_scan(&mut env, j_scanner, task_id as u64, error_code)
+    );
 }
 
-fn inner_start_scan(env: &mut JNIEnv, j_scanner: JObject, task_id: u64) -> Result<()> {
+fn inner_start_scan(
+    env: &mut JNIEnv,
+    j_scanner: JObject,
+    task_id: u64,
+    error_code: JObject,
+) -> Result<()> {
+    let errors = StreamError::new(env, error_code)?;
     // Create global reference first, before borrowing scanner
     let scanner_global_ref = env.new_global_ref(&j_scanner)?;
 
@@ -365,7 +377,7 @@ fn inner_start_scan(env: &mut JNIEnv, j_scanner: JObject, task_id: u64) -> Resul
         guard.inner.clone()
     };
 
-    AsyncScanner::start_scan_with_scanner(scanner, task_id, scanner_global_ref);
+    AsyncScanner::start_scan_with_scanner(scanner, task_id, scanner_global_ref, errors);
     Ok(())
 }
 

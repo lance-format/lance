@@ -2239,8 +2239,9 @@ public class DatasetTest {
     }
   }
 
-  @Test
-  void testProjectedDictionarySchema(@TempDir Path tempDir) throws Exception {
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  void testProjectedDictionarySchema(boolean asynchronous, @TempDir Path tempDir) throws Exception {
     String path = tempDir.resolve("projected").toString();
     ScanOptions options = new ScanOptions.Builder().columns(List.of("category")).build();
     try (RootAllocator allocator = new RootAllocator()) {
@@ -2248,7 +2249,8 @@ public class DatasetTest {
       try (Dataset dataset = Dataset.open(path, allocator);
           LanceScanner scanner = dataset.newScan(options);
           AsyncScanner async = AsyncScanner.create(dataset, options, allocator);
-          ArrowReader batches = scanner.scanBatches()) {
+          ArrowReader batches =
+              asynchronous ? async.scanBatchesAsync().get() : scanner.scanBatches()) {
         Field category = dataset.getSchema().findField("category");
         Schema projected = new Schema(List.of(category));
         assertEquals(projected, scanner.schema());
@@ -2260,6 +2262,10 @@ public class DatasetTest {
         assertEquals(category.getDictionary().getIndexType(), indices.getType());
         assertEquals(
             category.getType(), batches.lookup(indices.getDictionary().getId()).getVectorType());
+        assertEquals(
+            batches.lookup(indices.getDictionary().getId()),
+            batches.getDictionaryVectors().get(indices.getDictionary().getId()));
+        batches.close(false);
       }
     }
   }

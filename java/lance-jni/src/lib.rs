@@ -70,6 +70,7 @@ mod session;
 mod sq_model;
 mod sql;
 mod storage_options;
+mod stream_error;
 mod task_tracker;
 pub mod traits;
 mod transaction;
