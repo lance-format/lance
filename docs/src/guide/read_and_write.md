@@ -959,7 +959,10 @@ scalar indices and `_rowoffset` is rejected. Workers that share a session
 cache the metadata of data files, as full opens of the table do. Deletion
 files, row ID sequences and the partial manifest are not cached.
 The bytes are not a stable format: use them only with the same Lance
-version and the table they came from. Unpublished datasets and legacy
+version and the table they came from. A state taken from a branch is read
+with that branch's URI (the `uri` of the branch's dataset,
+`<table root>/tree/<branch>`), and the table root is rejected.
+Unpublished datasets and legacy
 storage are rejected, and the fragment slice restrictions above apply.
 `serialize_partial_state` rejects a slice of a fragment that is not in the
 snapshot. It also rejects a slice that ends past its fragment when the
