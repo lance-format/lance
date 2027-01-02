@@ -3,7 +3,7 @@
 
 use arrow::pyarrow::PyArrowType;
 use arrow_array::RecordBatch;
-use arrow_schema::Schema as ArrowSchema;
+use arrow_schema::{ArrowError, Schema as ArrowSchema, ffi::FFI_ArrowSchema};
 use lance::datatypes::{Field, Schema};
 use lance_arrow::json::{convert_lance_json_to_arrow, has_json_fields};
 use lance_file::datatypes::{Fields, FieldsWithMeta};
@@ -14,8 +14,19 @@ use pyo3::{
     basic::CompareOp,
     exceptions::{PyNotImplementedError, PyValueError},
     prelude::*,
-    types::PyTuple,
+    types::{PyCapsule, PyTuple},
 };
+
+// Each capsule owns its schema until a consumer moves it or the capsule is dropped.
+fn schema_capsule(
+    py: Python<'_>,
+    value: impl TryInto<FFI_ArrowSchema, Error = ArrowError>,
+) -> PyResult<Bound<'_, PyCapsule>> {
+    let schema = value
+        .try_into()
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    PyCapsule::new_with_value(py, schema, c"arrow_schema")
+}
 
 #[pyclass(name = "LanceField", module = "lance.schema", from_py_object)]
 #[derive(Clone)]
@@ -90,6 +101,13 @@ impl LanceField {
     pub fn to_arrow(&self) -> PyArrowType<arrow_schema::Field> {
         PyArrowType((&self.0).into())
     }
+
+    /// Export the field through the Arrow PyCapsule interface.
+    ///
+    /// For example, use ``pyarrow.field(field)`` with PyArrow 16 or later.
+    fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        schema_capsule(py, self.to_arrow().0)
+    }
 }
 
 /// A Lance Schema.
@@ -125,6 +143,14 @@ impl LanceSchema {
     /// Convert the schema to a PyArrow schema.
     pub fn to_pyarrow(&self) -> PyArrowType<ArrowSchema> {
         PyArrowType(ArrowSchema::from(&self.0))
+    }
+
+    /// Export the schema through the Arrow PyCapsule interface.
+    ///
+    /// For example, ``pyarrow.schema(dataset.lance_schema)`` gives the same
+    /// Arrow schema as ``dataset.lance_schema.to_pyarrow()``.
+    fn __arrow_c_schema__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyCapsule>> {
+        schema_capsule(py, self.to_pyarrow().0)
     }
 
     /// Create a Lance schema from a PyArrow schema.
