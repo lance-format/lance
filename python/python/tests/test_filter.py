@@ -1046,6 +1046,19 @@ def test_pyarrow_filter_with_wider_literal(tmp_path: Path, expr, indexed):
             (pc.field("tag") == "a") & pc.field("score").is_valid(),
             id="float_is_valid",
         ),
+        pytest.param(pc.field("tag").isin(["a", "c"]), id="string_isin"),
+        pytest.param(~pc.field("tag").isin(["a", "c"]), id="string_not_isin"),
+        pytest.param(
+            ~pc.field("tag").isin(["a"]).is_null() & (pc.field("tag") != "a"),
+            id="string_isin_is_null",
+        ),
+        pytest.param(pc.field("name").isin(["b"]), id="large_string_isin"),
+        pytest.param(~pc.field("code").isin([10, 70000]), id="int16_not_isin"),
+        pytest.param(pc.field("raw").isin([b"a", b"z"]), id="binary_isin"),
+        pytest.param(~pc.field("s", "tag").isin(["a"]), id="struct_field_not_isin"),
+        pytest.param(
+            (pc.field("tag") == "b") | ~pc.field("code").isin([10]), id="nested_isin"
+        ),
     ],
 )
 @pytest.mark.parametrize("indexed", [False, True])
@@ -1124,12 +1137,28 @@ def test_pyarrow_filter_rejects_other_dictionaries(tmp_path: Path, values, expr)
 @pytest.mark.parametrize(
     "expr",
     [
-        pytest.param(pc.field("tag").isin(["a"]), id="isin"),
-        pytest.param(pc.field("tag").isin(["a"]).is_null(), id="isin_is_null"),
         pytest.param(pc.field("code").isin([float(2**53)]), id="float_isin"),
+        pytest.param(
+            (pc.field("tag") == "b") | ~pc.field("code").isin([0.0]),
+            id="nested_float_isin",
+        ),
         pytest.param(pc.if_else(pc.field("tag") == "a", False, True), id="if_else"),
         pytest.param(
-            (pc.field("tag") == "b") | ~pc.field("code").isin([0]), id="nested_isin"
+            pc.if_else(pc.field("tag") == "a", False, True).isin([True]),
+            id="isin_of_if_else",
+        ),
+        pytest.param(
+            pc.if_else(
+                pc.field("tag").is_valid(),
+                pc.if_else(pc.field("tag") == "a", False, True),
+                False,
+            ),
+            id="nested_if_else",
+        ),
+        pytest.param(
+            pc.field("tag").isin(["a"])
+            & pc.field("day").isin([datetime(2024, 1, 1, 12)]),
+            id="datetime_isin",
         ),
         pytest.param(
             pc.struct_field(
@@ -1140,7 +1169,7 @@ def test_pyarrow_filter_rejects_other_dictionaries(tmp_path: Path, values, expr)
         ),
     ],
 )
-def test_pyarrow_filter_rejects_dictionary_isin_and_if_else(tmp_path: Path, expr):
+def test_pyarrow_filter_rejects_dictionary_float_isin_and_if_else(tmp_path: Path, expr):
     """Lance evaluates `isin` with a float list on large integers, and `if_else`
     with a null condition, differently from PyArrow. On a dictionary column both
     are rejected, so that `delete` cannot remove rows that PyArrow leaves out."""
@@ -1151,6 +1180,7 @@ def test_pyarrow_filter_rejects_dictionary_isin_and_if_else(tmp_path: Path, expr
             "tag": pa.array(["a", None, "b"]).dictionary_encode(),
             "code": pa.array([2**53, 2**53 + 1, None], pa.int64()).dictionary_encode(),
             "s": pa.array([{"tag": v} for v in ["a", None, "b"]], struct_type),
+            "day": [date(2024, 1, 1), None, date(2024, 1, 2)],
         }
     )
     ds = lance.write_dataset(table, tmp_path)
@@ -1190,6 +1220,27 @@ def test_pyarrow_filter_rejects_dictionary_with_float(tmp_path: Path, expr):
     with pytest.raises(pa.ArrowInvalid, match="unsafe casts"):
         ds.delete((pc.field("tag") == "a") & expr)
     assert ds.count_rows() == 3
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "color IN ('red', 'blue')",
+        "color NOT IN ('red', 'blue')",
+        "size IN (1, 3)",
+        "color NOT IN ('red', 'pink') AND size <> 3",
+    ],
+)
+def test_duckdb_in_list_on_pandas_categorical(tmp_path: Path, predicate):
+    duckdb = pytest.importorskip("duckdb")
+
+    colors = pd.Categorical(["red", "green", None, "blue"])
+    sizes = pd.Categorical([1, 2, 3, None])
+    df = pd.DataFrame({"id": [1, 2, 3, 4], "color": colors, "size": sizes})
+    ds = lance.write_dataset(df, tmp_path)  # noqa: F841
+    actual = duckdb.sql(f"SELECT id FROM ds WHERE {predicate} ORDER BY id").fetchall()
+    expected = duckdb.sql(f"SELECT id FROM df WHERE {predicate} ORDER BY id")
+    assert actual == expected.fetchall()
 
 
 def test_duckdb_filter_on_nanosecond_timestamp(tmp_path: Path):
