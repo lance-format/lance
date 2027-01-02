@@ -2904,6 +2904,18 @@ impl ManifestNamespace {
         }
     }
 
+    pub(super) async fn table_storage_path(
+        &self,
+        table_id: &[String],
+    ) -> Result<Option<lance_io::storage::Path>> {
+        let (namespace, table_name) = Self::split_object_id(table_id);
+        let object_id = Self::build_object_id(&namespace, &table_name);
+        let Some(info) = self.query_manifest_for_table(&object_id).boxed().await? else {
+            return Ok(None);
+        };
+        Ok(Some(self.join_location(&info.location)?))
+    }
+
     async fn location_has_actual_manifests(&self, location: &str) -> Result<bool> {
         let path = self.join_location(location)?;
         Self::path_has_actual_manifests(&self.storage, &path).await

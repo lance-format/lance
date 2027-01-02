@@ -61,8 +61,8 @@ pub struct DirectoryNamespaceBuilder {
     table_version_tracking_enabled: bool,
     /// When true, enables migration mode where the namespace checks the manifest first
     /// before falling back to directory listing for root-level tables. When false (default),
-    /// root-level tables use directory listing directly without checking the manifest,
-    /// avoiding extra object store calls.
+    /// root-level tables use directory listing directly without checking the manifest
+    /// unless a deregistration marker is present, avoiding extra object store calls.
     dir_listing_to_manifest_migration_enabled: bool,
     credential_vendor_properties: HashMap<String, String>,
     /// Transferred to DirectoryNamespace, which retains it for its lifetime even
@@ -165,7 +165,8 @@ impl DirectoryNamespaceBuilder {
     ///
     /// When enabled, root-level table operations check the manifest first before
     /// falling back to directory listing. When disabled (default), root-level tables
-    /// use directory listing directly, avoiding extra object store calls.
+    /// use directory listing directly unless a deregistration marker is present,
+    /// avoiding extra object store calls.
     /// Only relevant when both `manifest_enabled` and `dir_listing_enabled` are true.
     pub fn dir_listing_to_manifest_migration_enabled(mut self, enabled: bool) -> Self {
         self.dir_listing_to_manifest_migration_enabled = enabled;
