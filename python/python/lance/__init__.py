@@ -237,6 +237,13 @@ def dataset(
         physical reads in a logical scheduler request after one read fails. The
         default is ``"best_effort"``.
 
+        For native local paths and ``file://`` URIs, reads default to
+        ``local_read_mode="buffered"`` and ``local_read_engine="standard"``.
+        On Linux, set ``local_read_mode="direct"`` to request direct I/O or
+        ``local_read_engine="io_uring"`` for buffered io_uring reads. These
+        optimizations cannot be combined. Small files and filesystems without
+        direct I/O support may still use buffered reads.
+
         Unscoped options apply to the primary store and registered bases
         within the same storage authority. A ``base_<id>.<key>`` entry overrides
         ``<key>`` for the base with that manifest ID within that authority.

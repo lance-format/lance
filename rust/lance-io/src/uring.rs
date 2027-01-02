@@ -15,7 +15,8 @@
 //!
 //! # Configuration
 //!
-//! The io_uring reader is enabled by using the `file+uring://` URI scheme instead of `file://`.
+//! Enable the io_uring reader with `local_read_engine=io_uring` on a local path
+//! or with the `file+uring://` URI scheme.
 //! Additional tuning parameters are controlled by environment variables:
 //!
 //! - `LANCE_URING_CURRENT_THREAD` - Use thread-local io_uring (default: false)
