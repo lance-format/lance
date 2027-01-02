@@ -185,6 +185,29 @@ pub(crate) fn build_full_text_search_query<'a>(
             Ok(FtsQuery::Phrase(query))
         }
         "MULTI_MATCH" => {
+            let matches =
+                env.get_optional_from_method(&java_obj, "getMatchQueries", |env, list| {
+                    import_vec_to_rust(env, &list, |env, clause| {
+                        env.with_local_frame(16, |env| {
+                            match build_full_text_search_query(env, clause)? {
+                                FtsQuery::Match(query) => Ok(query),
+                                _ => Err(Error::input_error(
+                                    "multiMatch requires MatchQuery clauses".to_string(),
+                                )),
+                            }
+                        })
+                    })
+                })?;
+            if let Some(match_queries) = matches {
+                // The list form constructs the Rust struct directly, bypassing try_new.
+                if match_queries.is_empty() {
+                    return Err(Error::input_error(
+                        "Cannot create MultiMatchQuery with no match queries".to_string(),
+                    ));
+                }
+                return Ok(FtsQuery::MultiMatch(FtsMultiMatchQuery { match_queries }));
+            }
+
             let query_text = env.get_string_from_method(&java_obj, "getQueryText")?;
             let columns: Vec<String> =
                 import_vec_from_method(env, &java_obj, "getColumns", |env, elem| {

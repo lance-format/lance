@@ -18,10 +18,12 @@ import org.lance.DocumentGranularity;
 import com.google.common.base.MoreObjects;
 import org.apache.arrow.util.Preconditions;
 
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.stream.Collectors;
 
 /**
  * Base type for full text search queries used by Lance scanner.
@@ -185,6 +187,26 @@ public abstract class FullTextQuery {
   public static FullTextQuery multiMatch(
       String queryText, List<String> columns, List<Float> boosts, Operator operator) {
     return new MultiMatchQuery(queryText, columns, boosts, operator);
+  }
+
+  /**
+   * Matches any of the given match queries and keeps the highest score per document. Each query has
+   * its own text, column and match options. Columns may repeat.
+   *
+   * <p>Each column must resolve to a field in the dataset. Multi-match supports row documents only.
+   * The scanner rejects clauses that resolve to {@link DocumentGranularity#LIST_ELEMENT}.
+   *
+   * <pre>{@code
+   * FullTextQuery query = FullTextQuery.multiMatch(List.of(
+   *     FullTextQuery.match("car", "body"), FullTextQuery.match("auto", "body")));
+   * }</pre>
+   *
+   * @param matchQueries a non-empty list of {@link MatchQuery} instances
+   * @return a multi-match query with the supplied clauses in order
+   * @throws IllegalArgumentException if the list is null, empty or contains a non-match clause
+   */
+  public static MultiMatchQuery multiMatch(List<? extends FullTextQuery> matchQueries) {
+    return new MultiMatchQuery(matchQueries);
   }
 
   public static FullTextQuery combinedFields(String queryText, List<String> columns) {
@@ -421,12 +443,13 @@ public abstract class FullTextQuery {
     }
   }
 
-  /** Multi-match query across multiple columns. */
+  /** Multi-match query that keeps the best matching clause's score per document. */
   public static final class MultiMatchQuery extends FullTextQuery {
     private final String queryText;
     private final List<String> columns;
     private final Optional<List<Float>> boosts;
     private final Operator operator;
+    private final Optional<List<MatchQuery>> matchQueries;
 
     MultiMatchQuery(String queryText, List<String> columns, List<Float> boosts, Operator operator) {
       Preconditions.checkArgument(
@@ -439,6 +462,33 @@ public abstract class FullTextQuery {
           Collections.unmodifiableList(new java.util.ArrayList<>(Objects.requireNonNull(columns)));
       this.boosts = boosts == null ? Optional.empty() : Optional.of(boosts);
       this.operator = operator == null ? Operator.OR : operator;
+      this.matchQueries = Optional.empty();
+    }
+
+    private MultiMatchQuery(List<? extends FullTextQuery> queries) {
+      Preconditions.checkArgument(
+          queries != null && !queries.isEmpty(), "matchQueries must not be null or empty");
+      List<MatchQuery> matches = new ArrayList<>(queries.size());
+      for (FullTextQuery query : queries) {
+        Preconditions.checkArgument(
+            query instanceof MatchQuery, "multiMatch requires MatchQuery clauses");
+        matches.add((MatchQuery) query);
+      }
+      this.matchQueries = Optional.of(Collections.unmodifiableList(matches));
+      this.columns =
+          matches.stream().map(MatchQuery::getColumn).collect(Collectors.toUnmodifiableList());
+      this.boosts =
+          Optional.of(
+              matches.stream().map(MatchQuery::getBoost).collect(Collectors.toUnmodifiableList()));
+      MatchQuery first = matches.get(0);
+      this.queryText =
+          matches.stream().allMatch(m -> m.getQueryText().equals(first.getQueryText()))
+              ? first.getQueryText()
+              : null;
+      this.operator =
+          matches.stream().allMatch(m -> m.getOperator() == first.getOperator())
+              ? first.getOperator()
+              : null;
     }
 
     @Override
@@ -446,19 +496,34 @@ public abstract class FullTextQuery {
       return Type.MULTI_MATCH;
     }
 
+    /** Returns the explicit clauses, or empty for the shared-text overloads. */
+    public Optional<List<MatchQuery>> getMatchQueries() {
+      return matchQueries;
+    }
+
+    /**
+     * @throws IllegalStateException if the clauses use different query texts
+     */
     public String getQueryText() {
+      Preconditions.checkState(queryText != null, "Query texts differ. Use getMatchQueries()");
       return queryText;
     }
 
+    /** Returns the columns in clause order, including repeated columns. */
     public List<String> getColumns() {
       return columns;
     }
 
+    /** For explicit clauses, returns each clause's boost in order, including default boosts. */
     public Optional<List<Float>> getBoosts() {
       return boosts;
     }
 
+    /**
+     * @throws IllegalStateException if the clauses use different operators
+     */
     public Operator getOperator() {
+      Preconditions.checkState(operator != null, "Operators differ. Use getMatchQueries()");
       return operator;
     }
 
@@ -468,6 +533,7 @@ public abstract class FullTextQuery {
       if (!(o instanceof MultiMatchQuery)) return false;
       MultiMatchQuery other = (MultiMatchQuery) o;
       return operator == other.operator
+          && Objects.equals(matchQueries, other.matchQueries)
           && Objects.equals(queryText, other.queryText)
           && Objects.equals(columns, other.columns)
           && Objects.equals(boosts, other.boosts);
@@ -475,11 +541,17 @@ public abstract class FullTextQuery {
 
     @Override
     public int hashCode() {
-      return Objects.hash(queryText, columns, operator, boosts);
+      return Objects.hash(queryText, columns, operator, boosts, matchQueries);
     }
 
     @Override
     public String toString() {
+      if (matchQueries.isPresent()) {
+        return MoreObjects.toStringHelper(this)
+            .add("type", getType())
+            .add("matchQueries", matchQueries.get())
+            .toString();
+      }
       return MoreObjects.toStringHelper(this)
           .add("type", getType())
           .add("queryText", queryText)

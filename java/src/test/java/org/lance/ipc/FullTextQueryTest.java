@@ -27,6 +27,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 public class FullTextQueryTest {
@@ -108,6 +109,7 @@ public class FullTextQueryTest {
     assertEquals("hello", q.getQueryText());
     assertEquals(Arrays.asList("title", "body"), q.getColumns());
     assertFalse(q.getBoosts().isPresent());
+    assertFalse(q.getMatchQueries().isPresent());
     assertEquals(FullTextQuery.Operator.OR, q.getOperator());
   }
 
@@ -128,6 +130,55 @@ public class FullTextQueryTest {
     assertEquals(0.5f, q.getBoosts().get().get(1));
     assertEquals(FullTextQuery.Operator.AND, q.getOperator());
     assertNotNull(q.toString());
+  }
+
+  @Test
+  void testMultiMatchWithIndependentClauses() {
+    FullTextQuery first = FullTextQuery.match("car", "body");
+    FullTextQuery second =
+        FullTextQuery.match(
+            "auto parts", "body", 2.0f, Optional.of(1), 10, FullTextQuery.Operator.AND, 1);
+    List<FullTextQuery> input = Arrays.asList(first, second);
+    FullTextQuery.MultiMatchQuery query = FullTextQuery.multiMatch(input);
+    input.set(1, first);
+
+    assertEquals(FullTextQuery.Type.MULTI_MATCH, query.getType());
+    assertEquals(List.of(first, second), query.getMatchQueries().orElseThrow());
+    assertThrows(UnsupportedOperationException.class, () -> query.getMatchQueries().get().clear());
+    assertEquals(List.of("body", "body"), query.getColumns());
+    assertEquals(List.of(1.0f, 2.0f), query.getBoosts().orElseThrow());
+    assertThrows(IllegalStateException.class, query::getQueryText);
+    assertThrows(IllegalStateException.class, query::getOperator);
+    FullTextQuery copy = FullTextQuery.multiMatch(List.of(first, second));
+    assertEquals(query, copy);
+    assertEquals(query.hashCode(), copy.hashCode());
+    assertNotEquals(query, FullTextQuery.multiMatch(input));
+  }
+
+  @Test
+  void testMultiMatchIncludesPerClauseOptionsInEquality() {
+    FullTextQuery exact = FullTextQuery.match("cello", "doc");
+    FullTextQuery fuzzy =
+        FullTextQuery.match("cello", "doc", 1.0f, Optional.of(1), 50, FullTextQuery.Operator.OR, 0);
+    FullTextQuery.MultiMatchQuery mixed = FullTextQuery.multiMatch(List.of(exact, fuzzy));
+    FullTextQuery.MultiMatchQuery exactOnly = FullTextQuery.multiMatch(List.of(exact, exact));
+
+    assertEquals("cello", mixed.getQueryText());
+    assertEquals(FullTextQuery.Operator.OR, mixed.getOperator());
+    assertNotEquals(exactOnly, mixed);
+    assertNotEquals(exactOnly.hashCode(), mixed.hashCode());
+  }
+
+  @Test
+  void testMultiMatchRequiresMatchClauses() {
+    assertThrows(IllegalArgumentException.class, () -> FullTextQuery.multiMatch(null));
+    assertThrows(IllegalArgumentException.class, () -> FullTextQuery.multiMatch(List.of()));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> FullTextQuery.multiMatch(Arrays.asList(FullTextQuery.match("car", "body"), null)));
+    assertThrows(
+        IllegalArgumentException.class,
+        () -> FullTextQuery.multiMatch(List.of(FullTextQuery.phrase("car parts", "body"))));
   }
 
   @Test
