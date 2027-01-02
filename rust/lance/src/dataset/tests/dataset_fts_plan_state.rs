@@ -721,6 +721,67 @@ async fn named_fts_scanner_infers_list_document_granularity() {
 }
 
 #[rstest]
+#[tokio::test]
+async fn optimize_keeps_element_granularity_without_documents(
+    #[values(true, false)] null_lists: bool,
+) {
+    let batch = |captions: &[&str]| {
+        let mut text = ListBuilder::new(StringBuilder::new());
+        for caption in captions {
+            text.values().append_value(caption);
+        }
+        text.append(!captions.is_empty() || !null_lists);
+        RecordBatch::try_from_iter_with_nullable([(
+            "text",
+            Arc::new(text.finish()) as ArrayRef,
+            true,
+        )])
+        .unwrap()
+    };
+    let mut dataset = write(batch(&[]), true).await;
+    let params = InvertedIndexParams::default()
+        .base_tokenizer("raw".into())
+        .document_granularity(DocumentGranularity::ListElement);
+    dataset
+        .create_index(&["text"], IndexType::Inverted, None, &params, false)
+        .await
+        .unwrap();
+
+    // The first append leaves the index without any document, the second adds
+    // the first text it has ever seen.
+    for (captions, expected) in [
+        (vec![], vec![]),
+        (vec!["world", "hello"], vec![(2u64, vec![1u32])]),
+    ] {
+        let batch = batch(&captions);
+        let schema = batch.schema();
+        dataset
+            .append(RecordBatchIterator::new(vec![Ok(batch)], schema), None)
+            .await
+            .unwrap();
+        dataset
+            .optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        let query = MatchQuery::new("hello".into())
+            .with_column(Some("text".into()))
+            .with_document_granularity(DocumentGranularity::ListElement);
+        let mut scanner = dataset.scan();
+        scanner
+            .with_row_id()
+            .full_text_search(FullTextSearchQuery::new_query(query.into()))
+            .unwrap();
+        let hits = results(scanner.create_plan().await.unwrap()).await;
+        assert_eq!(
+            hits.into_iter()
+                .map(|(id, coordinates, _)| (id, coordinates))
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+}
+
+#[rstest]
 #[case::canonical("Document.Text")]
 #[case::case_alias("document.text")]
 #[case::quoted("`Document`.`Text`")]
