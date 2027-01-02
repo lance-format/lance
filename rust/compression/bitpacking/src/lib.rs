@@ -29,7 +29,7 @@ mod simd_aarch64;
 #[cfg(target_arch = "x86_64")]
 mod simd_x86;
 
-pub use bitpacker_internal::{BitPacker, BitPacker4x, BitPacker8x};
+pub use bitpacker_internal::{BitPacker, BitPacker4x, BitPacker8x, BitPackerUninit};
 
 pub const FL_ORDER: [usize; 8] = [0, 4, 2, 6, 1, 5, 3, 7];
 

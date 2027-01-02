@@ -315,14 +315,15 @@ macro_rules! declare_bitpacker {
         }
 
         struct DeltaIntegrate {
-            current: DataType,
+            // Backend-private carry state initialized via `set1(initial as i32)`.
+            carry: DataType,
             output_ptr: *mut DataType,
         }
 
         impl DeltaIntegrate {
             unsafe fn new(initial: u32, output_ptr: *mut DataType) -> DeltaIntegrate {
                 DeltaIntegrate {
-                    current: set1(initial as i32),
+                    carry: set1(initial as i32),
                     output_ptr,
                 }
             }
@@ -331,21 +332,22 @@ macro_rules! declare_bitpacker {
         impl Sink for DeltaIntegrate {
             #[inline]
             unsafe fn process(&mut self, delta: DataType) {
-                self.current = integrate_delta(self.current, delta);
-                store_unaligned(self.output_ptr, self.current);
+                let output = integrate_delta(&mut self.carry, delta);
+                store_unaligned(self.output_ptr, output);
                 self.output_ptr = self.output_ptr.add(1);
             }
         }
 
         struct StrictDeltaIntegrate {
-            current: DataType,
+            // Backend-private carry state initialized via `set1(initial as i32)`.
+            carry: DataType,
             output_ptr: *mut DataType,
         }
 
         impl StrictDeltaIntegrate {
             unsafe fn new(initial: u32, output_ptr: *mut DataType) -> StrictDeltaIntegrate {
                 StrictDeltaIntegrate {
-                    current: set1(initial as i32),
+                    carry: set1(initial as i32),
                     output_ptr,
                 }
             }
@@ -354,8 +356,8 @@ macro_rules! declare_bitpacker {
         impl Sink for StrictDeltaIntegrate {
             #[inline]
             unsafe fn process(&mut self, delta: DataType) {
-                self.current = integrate_delta(self.current, add(delta, set1(1)));
-                store_unaligned(self.output_ptr, self.current);
+                let output = integrate_delta(&mut self.carry, add(delta, set1(1)));
+                store_unaligned(self.output_ptr, output);
                 self.output_ptr = self.output_ptr.add(1);
             }
         }
@@ -463,7 +465,7 @@ macro_rules! declare_bitpacker {
             #[$cpufeature]
             unsafe fn decompress(
                 compressed: &[u8],
-                decompressed: &mut [u32],
+                decompressed: &mut [core::mem::MaybeUninit<u32>],
                 num_bits: u8,
             ) -> usize {
                 assert!(
@@ -481,7 +483,7 @@ macro_rules! declare_bitpacker {
             unsafe fn decompress_sorted(
                 initial: u32,
                 compressed: &[u8],
-                decompressed: &mut [u32],
+                decompressed: &mut [core::mem::MaybeUninit<u32>],
                 num_bits: u8,
             ) -> usize {
                 assert!(
@@ -499,7 +501,7 @@ macro_rules! declare_bitpacker {
             unsafe fn decompress_strictly_sorted(
                 initial: Option<u32>,
                 compressed: &[u8],
-                decompressed: &mut [u32],
+                decompressed: &mut [core::mem::MaybeUninit<u32>],
                 num_bits: u8,
             ) -> usize {
                 assert!(

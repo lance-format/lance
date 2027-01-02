@@ -100,10 +100,9 @@ pub(super) unsafe fn find_next_geq_avx2(
             // Lane mask of docs[i] < target.
             let below = _mm256_cmpgt_epi32(target_lanes, docs_lanes);
             let mask = _mm256_movemask_ps(_mm256_castsi256_ps(below)) as u32;
-            if mask != 0xFF {
-                return pos + mask.trailing_ones() as usize;
-            }
-            return pos + 8;
+            // The movemask sets only the low eight bits. If all lanes are
+            // below target, trailing_ones returns 8 and the lookahead matches.
+            return pos + mask.trailing_ones() as usize;
         }
         find_next_geq_scalar(docs, pos, end, target)
     }
