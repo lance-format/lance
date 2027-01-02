@@ -39,11 +39,13 @@ import org.lance.index.scalar.ZoneStats;
 import org.lance.index.vector.IvfPartitionAssignments;
 import org.lance.index.vector.RefinedVectorCandidate;
 import org.lance.index.vector.VectorIndexCandidates;
+import org.lance.ipc.CheckedIndexedBm25;
 import org.lance.ipc.DataStatistics;
 import org.lance.ipc.FragmentSlice;
 import org.lance.ipc.FtsGlobalStatistics;
 import org.lance.ipc.FtsQueryOptions;
 import org.lance.ipc.FullTextQuery;
+import org.lance.ipc.IndexedBm25Options;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.memwal.InitializeMemWalParams;
@@ -1633,6 +1635,28 @@ public class Dataset implements Closeable {
   private native Version nativeGetVersion();
 
   /**
+   * Returns the opaque identity of the currently opened snapshot, without a storage read. A table
+   * recreated at the same URI can reuse a version number. Compare identities when passing work
+   * between readers that must use the same revision.
+   *
+   * <pre>{@code
+   * String expected = dataset.getSnapshotIdentity().orElseThrow();
+   * boolean matches = worker.getSnapshotIdentity().filter(expected::equals).isPresent();
+   * }</pre>
+   *
+   * @return the snapshot identity, or empty for historical manifests without the required
+   *     transaction identity or commit timestamp
+   */
+  public Optional<String> getSnapshotIdentity() {
+    try (LockManager.ReadLock readLock = lockManager.acquireReadLock()) {
+      Preconditions.checkArgument(nativeDatasetHandle != 0, "Dataset is closed");
+      return Optional.ofNullable(nativeGetSnapshotIdentity());
+    }
+  }
+
+  private native String nativeGetSnapshotIdentity();
+
+  /**
    * Gets the table UUID from the opened snapshot without accessing storage. Versions and branches
    * share a UUID. Independent clones have their own UUID.
    *
@@ -2826,6 +2850,46 @@ public class Dataset implements Closeable {
 
   private native byte[] nativeGetFtsGlobalStatistics(
       FullTextQuery query, Optional<String> indexName);
+
+  /**
+   * Imports trusted global BM25 statistics for repeated searches of assigned index segments.
+   *
+   * <p>Use the original exact, unboosted AND/OR Match on a single top-level UTF-8 column, at row
+   * granularity. The native importer checks the pinned dataset version, column, named index, and
+   * its complete committed segment set. V1 statistics do not identify the source query, analyzer,
+   * or immutable revision. Keep the original query, statistics, and producer's snapshot identity
+   * together in trusted transport.
+   *
+   * <pre>{@code
+   * FullTextQuery query = FullTextQuery.match("apple", "text");
+   * FtsQueryOptions index = FtsQueryOptions.builder().indexName("text_idx").build();
+   * IndexedBm25Options options = IndexedBm25Options.builder()
+   *     .indexName("text_idx")
+   *     .statistics(dataset.getFtsGlobalStatistics(query, index))
+   *     .expectedSnapshotIdentity(dataset.getSnapshotIdentity().orElseThrow())
+   *     .build();
+   * try (CheckedIndexedBm25 context = worker.prepareIndexedBm25(query, options);
+   *      ArrowReader reader = context.searchIndexedSegments(context.getSegmentOrder(), 10)) {
+   *   while (reader.loadNextBatch()) {
+   *     VectorSchemaRoot batch = reader.getVectorSchemaRoot();
+   *     // Merge the candidates across workers.
+   *   }
+   * }
+   * }</pre>
+   *
+   * @return a process-local context bound to the checked snapshot. Close readers and the context
+   *     before closing this dataset.
+   */
+  public CheckedIndexedBm25 prepareIndexedBm25(FullTextQuery query, IndexedBm25Options options) {
+    Preconditions.checkNotNull(query, "query must not be null");
+    Preconditions.checkNotNull(options, "options must not be null");
+    try (LockManager.ReadLock readLock = acquireReadLock()) {
+      return nativePrepareIndexedBm25(query, options);
+    }
+  }
+
+  private native CheckedIndexedBm25 nativePrepareIndexedBm25(
+      FullTextQuery query, IndexedBm25Options options);
 
   /**
    * Describe indices on this dataset filtered by criteria.

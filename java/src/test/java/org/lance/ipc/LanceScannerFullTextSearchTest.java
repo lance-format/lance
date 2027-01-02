@@ -50,8 +50,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -225,6 +228,19 @@ class LanceScannerFullTextSearchTest {
                         .build())
                 .build();
         String name = tokenizer + "_idx";
+        if (coverage.equals("segments") && tokenizer.equals("simple")) {
+          List<Index> segments = new ArrayList<>();
+          for (var fragment : dataset.getFragments()) {
+            segments.add(
+                dataset.createIndex(
+                    IndexOptions.builder(List.of("doc"), IndexType.INVERTED, params)
+                        .withIndexName(name)
+                        .withFragmentIds(List.of(fragment.getId()))
+                        .build()));
+          }
+          dataset.commitExistingIndexSegments(name, "doc", segments);
+          continue;
+        }
         IndexOptions.Builder builder =
             IndexOptions.builder(Collections.singletonList("doc"), IndexType.INVERTED, params)
                 .withIndexName(name);
@@ -296,6 +312,171 @@ class LanceScannerFullTextSearchTest {
             FullTextQuery.match(
                 "cello", "doc", 1.0f, Optional.empty(), 50, FullTextQuery.Operator.OR, 0),
             2L));
+  }
+
+  @Test
+  void testAssignedBm25ScoresAndSegmentLimits() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "segments")) {
+      FullTextQuery query = FullTextQuery.match("hello", "doc");
+      FtsQueryOptions index = FtsQueryOptions.builder().indexName("simple_idx").build();
+      String identity = dataset.getSnapshotIdentity().orElseThrow();
+      byte[] payload = dataset.getFtsGlobalStatistics(query, index).toBytes();
+      IndexedBm25Options options =
+          IndexedBm25Options.builder()
+              .indexName("simple_idx")
+              .statistics(FtsGlobalStatistics.fromBytes(payload))
+              .expectedSnapshotIdentity(identity)
+              .build();
+      assertEquals(64 * 1024 * 1024, options.getMaxImportBytes());
+
+      ScanOptions scan =
+          new ScanOptions.Builder()
+              .fullTextQuery(query, index)
+              .withRowId(true)
+              .columns(List.of("_score"))
+              .build();
+      Map<Long, Float> expected = new HashMap<>();
+      try (LanceScanner scanner = dataset.newScan(scan);
+          ArrowReader reader = scanner.scanBatches()) {
+        while (reader.loadNextBatch()) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          for (int i = 0; i < root.getRowCount(); i++) {
+            expected.put(
+                (Long) root.getVector("_rowid").getObject(i),
+                (Float) root.getVector("_score").getObject(i));
+          }
+        }
+      }
+      assertEquals(3, expected.size());
+      try (CheckedIndexedBm25 context = dataset.prepareIndexedBm25(query, options)) {
+        assertEquals(identity, context.getSnapshotIdentity());
+        List<UUID> order = context.getSegmentOrder();
+        assertEquals(2, order.size());
+        List<UUID> reversed = List.of(order.get(1), order.get(0));
+        try (ArrowReader reader = context.searchIndexedSegments(reversed, 1)) {
+          VectorSchemaRoot root = reader.getVectorSchemaRoot();
+          assertEquals(
+              identity, root.getSchema().getCustomMetadata().get("lance.fts.snapshot_identity"));
+          assertEquals("1", root.getSchema().getCustomMetadata().get("lance.fts.segment_limit"));
+          int count = 0;
+          while (reader.loadNextBatch()) {
+            for (int i = 0; i < root.getRowCount(); i++) {
+              assertEquals((long) count, root.getVector("segment_ordinal").getObject(i));
+              assertEquals(
+                  order.get(count).toString(),
+                  root.getVector("segment_uuid").getObject(i).toString());
+              assertEquals(0L, root.getVector("segment_rank").getObject(i));
+              assertEquals(
+                  expected.get(root.getVector("row_id").getObject(i)),
+                  root.getVector("score").getObject(i));
+              count++;
+            }
+          }
+          assertEquals(2, count);
+        }
+
+        for (UUID segment : order) {
+          try (ArrowReader reader = context.searchIndexedSegments(List.of(segment))) {
+            while (reader.loadNextBatch()) {
+              VectorSchemaRoot root = reader.getVectorSchemaRoot();
+              for (int i = 0; i < root.getRowCount(); i++) {
+                assertEquals(
+                    segment.toString(), root.getVector("segment_uuid").getObject(i).toString());
+                assertEquals(
+                    expected.remove(root.getVector("row_id").getObject(i)),
+                    root.getVector("score").getObject(i));
+              }
+            }
+          }
+        }
+        assertTrue(expected.isEmpty());
+      }
+    }
+  }
+
+  @Test
+  void testCheckedBm25RejectsMismatchedInputs() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      FullTextQuery query = FullTextQuery.match("hello", "doc");
+      FtsGlobalStatistics stats = dataset.getFtsGlobalStatistics(query);
+      String identity = dataset.getSnapshotIdentity().orElseThrow();
+      IndexedBm25Options.Builder builder =
+          IndexedBm25Options.builder()
+              .indexName("simple_idx")
+              .statistics(stats)
+              .expectedSnapshotIdentity(identity);
+      IndexedBm25Options options = builder.build();
+      assertThrows(IllegalArgumentException.class, () -> builder.maxImportBytes(0));
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> dataset.prepareIndexedBm25(query, builder.maxImportBytes(1).build()));
+      builder.maxImportBytes(options.getMaxImportBytes());
+      assertThrows(
+          IllegalArgumentException.class,
+          () ->
+              dataset.prepareIndexedBm25(query, builder.expectedSnapshotIdentity("wrong").build()));
+      builder.expectedSnapshotIdentity(identity);
+      assertThrows(
+          IllegalArgumentException.class,
+          () -> dataset.prepareIndexedBm25(query, builder.indexName("raw_idx").build()));
+      assertThrows(
+          UnsupportedOperationException.class,
+          () -> dataset.prepareIndexedBm25(FullTextQuery.phrase("hello", "doc"), options));
+
+      try (CheckedIndexedBm25 context = dataset.prepareIndexedBm25(query, options)) {
+        List<UUID> order = context.getSegmentOrder();
+        UUID id = order.get(0);
+        assertThrows(
+            IllegalArgumentException.class, () -> context.searchIndexedSegments(order, -1));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> context.searchIndexedSegments(List.of(id, id), 0));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> context.searchIndexedSegments(List.of(id, UUID.randomUUID()), 1));
+        try (ArrowReader reader = context.searchIndexedSegments(order, 0);
+            ArrowReader empty = context.searchIndexedSegments(List.of())) {
+          assertEquals(5, reader.getVectorSchemaRoot().getFieldVectors().size());
+          assertEquals(0, countCandidates(reader));
+          assertEquals(0, countCandidates(empty));
+        }
+        try (ArrowReader reader = context.searchIndexedSegments(order)) {
+          context.close();
+          assertThrows(IllegalStateException.class, () -> context.searchIndexedSegments(order));
+          assertEquals(3, countCandidates(reader));
+        }
+      }
+    }
+  }
+
+  @Test
+  void testCheckedBm25ExcludesUnindexedTail() throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "partial")) {
+      FullTextQuery query = FullTextQuery.match("hello", "doc");
+      FtsQueryOptions index = FtsQueryOptions.builder().indexName("raw_idx").build();
+      IndexedBm25Options options =
+          IndexedBm25Options.builder()
+              .indexName("raw_idx")
+              .statistics(dataset.getFtsGlobalStatistics(query, index))
+              .expectedSnapshotIdentity(dataset.getSnapshotIdentity().orElseThrow())
+              .build();
+      // Only row 2 matches with the raw analyzer, and only rows 0 and 1 are indexed.
+      try (CheckedIndexedBm25 context = dataset.prepareIndexedBm25(query, options);
+          ArrowReader reader = context.searchIndexedSegments(context.getSegmentOrder())) {
+        assertEquals(0, countCandidates(reader));
+      }
+    }
+  }
+
+  private static int countCandidates(ArrowReader reader) throws Exception {
+    int count = 0;
+    while (reader.loadNextBatch()) {
+      count += reader.getVectorSchemaRoot().getRowCount();
+    }
+    return count;
   }
 
   @ParameterizedTest
