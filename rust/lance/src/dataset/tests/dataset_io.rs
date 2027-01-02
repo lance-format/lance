@@ -4770,7 +4770,7 @@ async fn append_dictionary(
     (0..130)
         .map(|value| (value != 129).then(|| format!("value-{value}")))
         .collect(),
-    vec![Some(0_i8), None]
+    (0..=i8::MAX).map(Some).chain([None]).collect()
 )]
 #[tokio::test]
 async fn write_rejects_dictionary_null_index_outside_declared_key_range(
@@ -4927,7 +4927,8 @@ async fn scan_dictionary_batches_spanning_pages(
 #[rstest]
 #[tokio::test]
 async fn write_splits_files_before_dictionary_outgrows_key_type(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
     #[values(false, true)] is_compaction: bool,
     #[values(false, true)] enable_stable_row_ids: bool,
 ) {
@@ -5011,6 +5012,88 @@ async fn write_splits_files_before_dictionary_outgrows_key_type(
         concat_utf8(&actual).as_ref(),
         concat_utf8(&batches).as_ref()
     );
+    dataset.validate().await.unwrap();
+}
+
+/// Two Int8 dictionary batches of 64 values each, the first with a null. The 2.0 encoder
+/// stores the null as one more value, so the 129 values take two files there. From 2.1 on
+/// nulls are stored apart and one file holds everything.
+#[rstest]
+#[tokio::test]
+async fn write_counts_nulls_in_v2_0_dictionaries(
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1)] version: LanceFileVersion,
+) {
+    let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
+        "d",
+        DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8)),
+        true,
+    )]));
+    let batches = [("a", Some(5)), ("b", None)]
+        .into_iter()
+        .map(|(prefix, null_row)| {
+            let values = StringArray::from_iter_values((0..64).map(|i| format!("{prefix}{i}")));
+            let keys = (0..640)
+                .map(|row| (Some(row) != null_row).then_some((row % 64) as i8))
+                .collect::<Int8Array>();
+            let dictionary = Int8DictionaryArray::try_new(keys, Arc::new(values)).unwrap();
+            RecordBatch::try_new(schema.clone(), vec![Arc::new(dictionary)]).unwrap()
+        })
+        .collect::<Vec<_>>();
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(batches.into_iter().map(Ok), schema.clone()),
+        "memory://",
+        Some(WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    let num_files = if version == LanceFileVersion::V2_0 {
+        2
+    } else {
+        1
+    };
+    assert_eq!(dataset.get_fragments().len(), num_files);
+
+    let read = async |dataset: &Dataset| {
+        let batches = dataset
+            .scan()
+            .try_into_stream()
+            .await
+            .unwrap()
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        batches
+            .iter()
+            .flat_map(|batch| {
+                let values = arrow_cast::cast(&batch["d"], &DataType::Utf8).unwrap();
+                as_string_array(&values)
+                    .iter()
+                    .map(|value| value.map(str::to_string))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    let expected = (0..1280)
+        .map(|row| {
+            let prefix = if row < 640 { "a" } else { "b" };
+            (row != 5).then(|| format!("{prefix}{}", row % 64))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(read(&dataset).await, expected);
+
+    compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(dataset.get_fragments().len(), num_files);
+    assert_eq!(read(&dataset).await, expected);
+    // Once compaction has kept the files apart, it leaves them alone.
+    let metrics = compact_files(&mut dataset, CompactionOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!((metrics.fragments_removed, metrics.fragments_added), (0, 0));
     dataset.validate().await.unwrap();
 }
 
@@ -5112,7 +5195,8 @@ async fn write_splits_files_before_map_dictionary_outgrows_key_type(
 #[rstest]
 #[tokio::test]
 async fn compaction_skips_fragments_dictionary_keeps_apart(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
 ) {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "d",
@@ -5220,7 +5304,8 @@ async fn compaction_skips_fragments_dictionary_keeps_apart(
 #[rstest]
 #[tokio::test]
 async fn compaction_merges_rewritten_fragments_whose_dictionaries_fit(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
 ) {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "d",
@@ -5268,7 +5353,8 @@ async fn compaction_merges_rewritten_fragments_whose_dictionaries_fit(
 #[rstest]
 #[tokio::test]
 async fn compaction_merges_across_boundaries_dictionary_does_not_split(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
 ) {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "d",
@@ -5321,7 +5407,8 @@ async fn compaction_merges_across_boundaries_dictionary_does_not_split(
 #[rstest]
 #[tokio::test]
 async fn write_keeps_max_rows_per_file_after_dictionary_close(
-    #[values(LanceFileVersion::V2_1, LanceFileVersion::V2_2)] version: LanceFileVersion,
+    #[values(LanceFileVersion::V2_0, LanceFileVersion::V2_1, LanceFileVersion::V2_2)]
+    version: LanceFileVersion,
 ) {
     let schema = Arc::new(ArrowSchema::new(vec![ArrowField::new(
         "d",
