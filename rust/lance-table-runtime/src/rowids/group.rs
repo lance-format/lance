@@ -1,19 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Shared source-merged row-ID lookup for high-overlap fragment sets.
+//! Which fragments of a snapshot to look in for a row ID.
 //!
-//! When more than [`GROUP_OVERLAP_THRESHOLD`] non-range fragments overlap in
-//! row-ID space, per-fragment warm probing becomes O(F) per request. Building a
-//! single deletion-free [`MergedSourceGroup`] over those immutable fragment
-//! sources restores O(1) warm resolution while sharing the group across
-//! snapshots (deletes and incremental appends only filter deletions or probe
-//! the small uncovered delta). Cache capacity and live-density gates preserve
-//! pruned per-fragment lookups under tight memory pressure.
+//! A request looks only in the fragments whose row-ID ranges contain a requested ID. Where more
+//! than [`GROUP_OVERLAP_THRESHOLD`] fragments overlap, that is still many lookups, so those
+//! fragments share one deletion-free [`MergedSourceGroup`]. Snapshots share the group too: deletes
+//! only filter its answers, and new fragments are looked up next to it until they overlap too much
+//! themselves. No group is built if the cache is too small for it or most of its rows are deleted.
+//!
+//! [`GROUP_OVERLAP_THRESHOLD`]: lance_table::rowids::merged_group::GROUP_OVERLAP_THRESHOLD
 
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 use futures::{Stream, StreamExt, TryStreamExt};
 use lance_core::cache::{CacheKey, CacheKeySchema, CacheNamespace, InternalCacheKey, KeyBuilder};
@@ -22,40 +23,55 @@ use lance_core::utils::address::RowAddress;
 use lance_core::utils::deletion::DeletionVector;
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
-use lance_table::format::Fragment;
+use lance_table::format::{Fragment, ROW_ID_FIELD_ID};
 use lance_table::rowids::RowIdSequence;
-use lance_table::rowids::merged_group::{
-    GROUP_OVERLAP_THRESHOLD, GroupPlan, MergedSourceGroup, overlap_justifies_group,
-};
-use lance_table::rowids::prepared::{FragmentSpan, RowIdBatch, RowIdMatches};
+use lance_table::rowids::merged_group::{GroupPlan, MergedSourceGroup};
+use lance_table::rowids::prepared::{RowIdBatch, RowIdMatches};
+use lance_table::rowids::range_map::{FragmentRanges, RowIdRangeMap};
 
 use super::cache::{
     deletion_identity, load_deletions, precompute_inline_digests, sequence_identity,
+    validate_deletion_base_id,
 };
 use super::read_row_id_sequence_from_context;
-use super::resolve::{INLINE_PREPARE_BYTES, cache_span, resolve_fragments};
+use super::resolve::{
+    INLINE_PREPARE_BYTES, cache_ranges, known_ranges, resolve_fragments, single_inline_range,
+};
 use crate::TableView;
 
-/// Lightweight per-snapshot routing table cached under `(version, e_tag)`.
-///
-/// Holds only a [`Weak`] reference to the heavy [`MergedSourceGroup`] so cache
-/// eviction is never bypassed.
+/// Which fragments one snapshot has to look in for a row ID, cached under `(version, e_tag)`.
 #[derive(Debug)]
 pub(super) struct SnapshotRowIdRoute {
-    group_key: InternalCacheKey,
-    #[allow(dead_code)]
-    group: Weak<MergedSourceGroup>,
-    /// Covered fragments that have a deletion file in this snapshot, keyed by
-    /// `fragment.id as u32` -> `(manifest_fragment_index, deletion_identity)`.
-    group_deletions: HashMap<u32, (usize, InternalCacheKey)>,
-    /// Indices into the snapshot's loaded fragment list not covered by `group`.
-    uncovered_indices: Vec<usize>,
+    group: Option<Arc<RoutedGroup>>,
+    /// Positions in the manifest of the fragments outside the group.
+    ungrouped: RowIdRangeMap,
+}
+
+/// A route with what one request needs besides it.
+struct ActiveRoute {
+    route: Arc<SnapshotRowIdRoute>,
+    /// The route's group, kept alive for this request.
+    group: Option<(Arc<RoutedGroup>, Arc<MergedSourceGroup>)>,
+    /// Positions of fragments whose ranges are not known, so any of them could hold an ID. The
+    /// route is cached only when there are none.
+    unread: Vec<usize>,
+}
+
+/// Names a [`MergedSourceGroup`] without keeping it alive, so that the cache can evict it.
+#[derive(Debug)]
+struct RoutedGroup {
+    key: InternalCacheKey,
+    /// Fragments of the group that have a deletion file in this snapshot, by fragment ID, with
+    /// their position in the manifest.
+    deletions: HashMap<u32, (usize, InternalCacheKey)>,
 }
 
 impl DeepSizeOf for SnapshotRowIdRoute {
-    fn deep_size_of_children(&self, _context: &mut Context) -> usize {
-        self.group_deletions.capacity() * std::mem::size_of::<(u32, (usize, InternalCacheKey))>()
-            + self.uncovered_indices.capacity() * std::mem::size_of::<usize>()
+    fn deep_size_of_children(&self, context: &mut Context) -> usize {
+        self.ungrouped.deep_size_of_children(context)
+            + self.group.as_ref().map_or(0, |group| {
+                group.deletions.capacity() * std::mem::size_of::<(u32, (usize, InternalCacheKey))>()
+            })
     }
 }
 
@@ -86,9 +102,6 @@ impl CacheKey for MergedRowIdGroupKey {
     }
 }
 
-/// Lightweight per-snapshot route pointing weakly to a cached
-/// [`MergedSourceGroup`] plus snapshot deletion
-/// metadata and uncovered delta fragments.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SnapshotRowIdRouteKey<'a> {
     pub version: u64,
@@ -110,7 +123,7 @@ impl CacheKey for SnapshotRowIdRouteKey<'_> {
     }
 
     fn schema() -> CacheKeySchema {
-        CacheKeySchema::new("lance.dataset.snapshot-row-id-route", 1)
+        CacheKeySchema::new("lance.dataset.snapshot-row-id-route", 2)
     }
 
     fn write_key(&self, builder: &mut KeyBuilder) {
@@ -119,143 +132,204 @@ impl CacheKey for SnapshotRowIdRouteKey<'_> {
     }
 }
 
-/// Attempt to resolve `row_ids` via a cached or newly built [`MergedSourceGroup`].
+/// Resolve `row_ids` in the fragments that could hold them.
+pub(super) async fn resolve_with_route(
+    view: TableView<'_>,
+    row_ids: &[u64],
+) -> Result<Vec<Option<RowAddress>>> {
+    let active = match cached_route(view).await {
+        Some(cached) => cached,
+        None => build_route(view).await?,
+    };
+    resolve_on_route(view, &active, row_ids).await
+}
+
+/// Like [`resolve_with_route`], but only if the route and its group are already cached.
 ///
-/// Returns `Ok(Some(addresses))` when a group handled the request, or `Ok(None)`
-/// when this snapshot should use the per-fragment cache path.
-pub(super) async fn try_resolve_with_group(
+/// Always applies deletions.
+pub(super) async fn try_resolve_with_cached_route(
     view: TableView<'_>,
     row_ids: &[u64],
 ) -> Result<Option<Vec<Option<RowAddress>>>> {
-    let (route_cache, e_tag) = view
+    match cached_route(view).await {
+        Some(active) => resolve_on_route(view, &active, row_ids).await.map(Some),
+        None => Ok(None),
+    }
+}
+
+type GroupEntry = (InternalCacheKey, Arc<MergedSourceGroup>);
+/// Identifies each fragment's row IDs, or `None` for a [`single_inline_range`]. Such a fragment is
+/// never merged or cached, so it is not worth hashing.
+type SourceKeys = [Option<InternalCacheKey>];
+
+/// `None` if there is no route yet, or its group was evicted.
+async fn cached_route(view: TableView<'_>) -> Option<ActiveRoute> {
+    let (cache, e_tag) = view
         .state
         .row_visibility_cache(view.manifest, &view.state.index_cache);
-    let route_key = SnapshotRowIdRouteKey {
-        version: view.manifest.version,
-        e_tag: e_tag.unwrap_or_default(),
+    let route = cache
+        .get_with_key(&SnapshotRowIdRouteKey {
+            version: view.manifest.version,
+            e_tag: e_tag.unwrap_or_default(),
+        })
+        .await?;
+    let group = match &route.group {
+        Some(routed) => {
+            let key = MergedRowIdGroupKey { group: routed.key };
+            let group = view.state.index_cache.get_with_key(&key).await?;
+            Some((routed.clone(), group))
+        }
+        None => None,
     };
-    if let Some(route) = route_cache.get_with_key(&route_key).await
-        && let Some(group) = view
-            .state
-            .index_cache
-            .get_with_key(&MergedRowIdGroupKey {
-                group: route.group_key,
-            })
-            .await
-    {
-        return resolve_with_route(view, None, &route, &group, row_ids)
-            .await
-            .map(Some);
-    }
+    Some(ActiveRoute {
+        route,
+        group,
+        unread: Vec::new(),
+    })
+}
 
+/// Decide which fragments to merge, and map the rest by the row IDs they hold.
+///
+/// Reads row IDs only to decide on a merge and to build it. The lookup that follows reads the
+/// `unread` fragments anyway, and that caches their ranges for the next route.
+async fn build_route(view: TableView<'_>) -> Result<ActiveRoute> {
     let fragments = view.load_all_fragments().await?;
-    if fragments.len() <= GROUP_OVERLAP_THRESHOLD {
-        return Ok(None);
+    for fragment in fragments.iter() {
+        // A request visits few fragments, so check here that all of them are valid.
+        let _ = fragment.row_lineage_file(ROW_ID_FIELD_ID)?;
+        validate_deletion_base_id(view, fragment)?;
     }
+    let keys = compute_source_keys(view, &fragments).await?;
+    let mut ranges = all_known_ranges(view, &fragments, &keys).await?;
+    let all_ranges_known = ranges.iter().all(Option::is_some);
 
-    // Step 1: Reuse an already-resident group whose sources are a subset of this
-    // snapshot (e.g. after deletions or small incremental appends). Avoid hashing
-    // large inline sequences when no live group exists and the budget rejects build.
     let live = view
         .state
         .session
         .row_id_fragment_registry()
         .live_groups(view.state.index_cache.namespace())?;
-    let mut source_keys: Option<Vec<InternalCacheKey>> = None;
-    if !live.is_empty() {
-        let keys = compute_source_keys(view, &fragments).await?;
-        if let Some((group_key, group)) = find_reusable_group_from_live(view, live, &keys).await? {
-            let route = Arc::new(build_snapshot_route(
-                view, &fragments, &keys, group_key, &group,
-            )?);
-            route_cache.insert_with_key(&route_key, route.clone()).await;
-            return resolve_with_route(view, Some(&fragments), &route, &group, row_ids)
-                .await
-                .map(Some);
+    let mut group = find_reusable_group_from_live(view, live, &keys, |group| {
+        all_ranges_known && !ungrouped_ranges(&ranges, &keys, group).crowded().is_empty()
+    })
+    .await?;
+    let mut ungrouped = ungrouped_ranges(&ranges, &keys, &group);
+    if all_ranges_known {
+        // Commits add fragments outside a reused group. Once those overlap too much, or if
+        // there is no group, merge everything that overlaps.
+        if !ungrouped.crowded().is_empty()
+            && let Some(built) = merge_crowded(view, &fragments, &keys, &ranges).await?
+        {
+            group = Some(built);
+            ungrouped = ungrouped_ranges(&ranges, &keys, &group);
         }
-        source_keys = Some(keys);
+    } else if group.is_none() {
+        // Learning every range means reading every fragment, so decide from a sample.
+        group = merge_if_sample_is_crowded(view, &fragments, &keys).await?;
+        // Looking for a group read some fragments, even if it did not find enough overlap.
+        ranges = all_known_ranges(view, &fragments, &keys).await?;
+        ungrouped = ungrouped_ranges(&ranges, &keys, &group);
     }
 
-    // Step 2: Check whether this snapshot qualifies for building a new shared group.
-    let Some((group_key, group)) = maybe_build_group(view, &fragments, &mut source_keys).await?
-    else {
-        return Ok(None);
+    let unread: Vec<usize> = (0..fragments.len())
+        .filter(|&idx| ranges[idx].is_none() && !is_grouped(&group, &keys[idx]))
+        .collect();
+    let group = match group {
+        Some((key, group)) => {
+            let deletions = group_deletions(view, &fragments, &keys, &group)?;
+            Some((Arc::new(RoutedGroup { key, deletions }), group))
+        }
+        None => None,
     };
-    let keys = source_keys
-        .as_deref()
-        .ok_or_else(|| Error::internal("group build completed without source keys"))?;
-    let route = Arc::new(build_snapshot_route(
-        view, &fragments, keys, group_key, &group,
-    )?);
-    route_cache.insert_with_key(&route_key, route.clone()).await;
-    resolve_with_route(view, Some(&fragments), &route, &group, row_ids)
-        .await
-        .map(Some)
+    let route = Arc::new(SnapshotRowIdRoute {
+        group: group.as_ref().map(|(routed, _)| routed.clone()),
+        ungrouped,
+    });
+    if unread.is_empty() {
+        let (cache, e_tag) = view
+            .state
+            .row_visibility_cache(view.manifest, &view.state.index_cache);
+        let key = SnapshotRowIdRouteKey {
+            version: view.manifest.version,
+            e_tag: e_tag.unwrap_or_default(),
+        };
+        cache.insert_with_key(&key, route.clone()).await;
+    }
+    Ok(ActiveRoute {
+        route,
+        group,
+        unread,
+    })
 }
 
-/// Resolve `row_ids` via an already-cached [`MergedSourceGroup`] route for this
-/// snapshot without admitting a new group.
-///
-/// Only valid for `with_deletions == true` callers because [`MergedSourceGroup`]
-/// always filters tombstones.
-pub(super) async fn try_resolve_cached_group(
-    view: TableView<'_>,
-    row_ids: &[u64],
-) -> Result<Option<Vec<Option<RowAddress>>>> {
-    let (route_cache, e_tag) = view
-        .state
-        .row_visibility_cache(view.manifest, &view.state.index_cache);
-    let route_key = SnapshotRowIdRouteKey {
-        version: view.manifest.version,
-        e_tag: e_tag.unwrap_or_default(),
+fn is_grouped(group: &Option<GroupEntry>, source: &Option<InternalCacheKey>) -> bool {
+    let (Some((_, group)), Some(source)) = (group, source) else {
+        return false;
     };
-    if let Some(route) = route_cache.get_with_key(&route_key).await
-        && let Some(group) = view
-            .state
-            .index_cache
-            .get_with_key(&MergedRowIdGroupKey {
-                group: route.group_key,
-            })
-            .await
-    {
-        return resolve_with_route(view, None, &route, &group, row_ids)
-            .await
-            .map(Some);
+    group
+        .sources()
+        .binary_search_by_key(source.as_bytes(), |source| *source.as_bytes())
+        .is_ok()
+}
+
+/// The known ranges of fragments outside `group`.
+fn ungrouped_ranges(
+    ranges: &[Option<Arc<FragmentRanges>>],
+    keys: &SourceKeys,
+    group: &Option<GroupEntry>,
+) -> RowIdRangeMap {
+    RowIdRangeMap::new(
+        (0..)
+            .zip(ranges.iter().zip(keys))
+            .filter(|(_, (_, source))| !is_grouped(group, source))
+            .filter_map(|(idx, (ranges, _))| Some((idx, ranges.as_deref()?))),
+    )
+}
+
+/// The ranges of each fragment, or `None` for one whose row IDs have to be read.
+async fn all_known_ranges(
+    view: TableView<'_>,
+    fragments: &[Fragment],
+    keys: &SourceKeys,
+) -> Result<Vec<Option<Arc<FragmentRanges>>>> {
+    let mut ranges = Vec::with_capacity(fragments.len());
+    for (fragment, &source) in fragments.iter().zip(keys) {
+        ranges.push(known_ranges(view, fragment, source).await?);
     }
-    Ok(None)
+    Ok(ranges)
 }
 
 async fn compute_source_keys(
     view: TableView<'_>,
     fragments: &[Fragment],
-) -> Result<Vec<InternalCacheKey>> {
-    precompute_inline_digests(fragments.iter(), INLINE_PREPARE_BYTES).await?;
-    let mut source_keys = Vec::with_capacity(fragments.len());
-    for fragment in fragments {
-        source_keys.push(sequence_identity(view, fragment)?);
-    }
-    Ok(source_keys)
+) -> Result<Vec<Option<InternalCacheKey>>> {
+    let needs_key = |fragment: &Fragment| single_inline_range(fragment).is_none();
+    let keyed = fragments.iter().filter(|fragment| needs_key(fragment));
+    precompute_inline_digests(keyed, INLINE_PREPARE_BYTES).await?;
+    fragments
+        .iter()
+        .map(|fragment| {
+            needs_key(fragment)
+                .then(|| sequence_identity(view, fragment))
+                .transpose()
+        })
+        .collect()
 }
 
+/// The largest cached group whose fragments are all in this snapshot, preferring one that
+/// leaves no crowded fragments outside it. That can be a smaller one, if it was merged later.
 async fn find_reusable_group_from_live(
     view: TableView<'_>,
-    live: Vec<(InternalCacheKey, Arc<MergedSourceGroup>)>,
-    source_keys: &[InternalCacheKey],
-) -> Result<Option<(InternalCacheKey, Arc<MergedSourceGroup>)>> {
-    let snapshot_set: HashSet<InternalCacheKey> = source_keys.iter().copied().collect();
-    let mut best: Option<(InternalCacheKey, Arc<MergedSourceGroup>)> = None;
-    for (group_key, candidate) in live {
-        if candidate.sources().len() <= GROUP_OVERLAP_THRESHOLD
-            || candidate.sources().len() > snapshot_set.len()
-        {
-            continue;
-        }
-        if best
-            .as_ref()
-            .is_some_and(|(_, current)| current.sources().len() >= candidate.sources().len())
-        {
-            continue;
-        }
+    mut live: Vec<GroupEntry>,
+    source_keys: &SourceKeys,
+    leaves_crowded: impl Fn(&Option<GroupEntry>) -> bool,
+) -> Result<Option<GroupEntry>> {
+    if live.is_empty() {
+        return Ok(None);
+    }
+    let snapshot_set: HashSet<InternalCacheKey> = source_keys.iter().copied().flatten().collect();
+    live.sort_unstable_by_key(|(_, group)| Reverse(group.sources().len()));
+    let mut largest = None;
+    for (key, candidate) in live {
         if !candidate
             .sources()
             .iter()
@@ -265,91 +339,105 @@ async fn find_reusable_group_from_live(
         }
         // Only reuse groups still resident in index_cache so evicted allocations
         // are never kept alive by the registry.
-        if let Some(resident) = view
+        let resident = view
             .state
             .index_cache
-            .get_with_key(&MergedRowIdGroupKey { group: group_key })
+            .get_with_key(&MergedRowIdGroupKey { group: key })
             .await
-        {
-            best = Some((group_key, resident));
+            .map(|resident| (key, resident));
+        if resident.is_some() && !leaves_crowded(&resident) {
+            return Ok(resident);
         }
+        largest = largest.or(resident);
     }
-    Ok(best)
+    Ok(largest)
 }
 
-fn build_snapshot_route(
+fn group_deletions(
     view: TableView<'_>,
     fragments: &[Fragment],
-    source_keys: &[InternalCacheKey],
-    group_key: InternalCacheKey,
-    group: &Arc<MergedSourceGroup>,
-) -> Result<SnapshotRowIdRoute> {
-    let covered: HashSet<InternalCacheKey> = group.sources().iter().copied().collect();
-    let mut group_deletions = HashMap::new();
-    let mut uncovered_indices = Vec::new();
+    source_keys: &SourceKeys,
+    group: &MergedSourceGroup,
+) -> Result<HashMap<u32, (usize, InternalCacheKey)>> {
+    let covered: HashSet<&InternalCacheKey> = group.sources().iter().collect();
+    let mut deletions = HashMap::new();
     for (idx, (fragment, source)) in fragments.iter().zip(source_keys).enumerate() {
-        if covered.contains(source) {
-            if let Some(del_key) = deletion_identity(view, fragment, true)? {
-                let frag_id = u32::try_from(fragment.id).map_err(|_| {
-                    Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
-                })?;
-                group_deletions.insert(frag_id, (idx, del_key));
-            }
-        } else {
-            uncovered_indices.push(idx);
+        if source
+            .as_ref()
+            .is_some_and(|source| covered.contains(source))
+            && let Some(deletion) = deletion_identity(view, fragment, true)?
+        {
+            let fragment_id = u32::try_from(fragment.id).map_err(|_| {
+                Error::invalid_input(format!("fragment id {} exceeds u32", fragment.id))
+            })?;
+            deletions.insert(fragment_id, (idx, deletion));
         }
     }
-    Ok(SnapshotRowIdRoute {
-        group_key,
-        group: Arc::downgrade(group),
-        group_deletions,
-        uncovered_indices,
-    })
+    Ok(deletions)
 }
 
-async fn maybe_build_group(
+/// `None` if there is no cache to keep a group in.
+fn max_group_bytes(view: TableView<'_>) -> Option<usize> {
+    let capacity = view.state.index_cache.capacity_bytes()?;
+    Some(capacity.saturating_mul(3) / 4).filter(|&bytes| bytes > 0)
+}
+
+/// Merge every fragment that overlaps too many others, given the ranges of all fragments.
+async fn merge_crowded(
     view: TableView<'_>,
     fragments: &[Fragment],
-    source_keys: &mut Option<Vec<InternalCacheKey>>,
-) -> Result<Option<(InternalCacheKey, Arc<MergedSourceGroup>)>> {
-    let Some(cache_capacity) = view.state.index_cache.capacity_bytes() else {
+    keys: &SourceKeys,
+    ranges: &[Option<Arc<FragmentRanges>>],
+) -> Result<Option<GroupEntry>> {
+    let Some(max_bytes) = max_group_bytes(view) else {
         return Ok(None);
     };
-    if cache_capacity == 0 {
-        return Ok(None);
+    let crowded = ungrouped_ranges(ranges, keys, &None).crowded();
+    let crowded = crowded.into_iter().map(|idx| idx as usize).collect();
+    match GroupPlan::for_fragments(fragments, crowded, view.manifest.next_row_id, max_bytes) {
+        Some(plan) => get_or_build_group(view, fragments, keys, plan, HashMap::new()).await,
+        None => Ok(None),
     }
-    let max_group_bytes = cache_capacity.saturating_mul(3) / 4;
-    if max_group_bytes == 0 {
-        return Ok(None);
-    }
+}
 
-    let Some(plan) = GroupPlan::new(fragments, view.manifest.next_row_id, max_group_bytes) else {
+/// Merge every fragment that qualifies, if a sample of them overlaps too much. For when not all
+/// ranges are known.
+async fn merge_if_sample_is_crowded(
+    view: TableView<'_>,
+    fragments: &[Fragment],
+    keys: &SourceKeys,
+) -> Result<Option<GroupEntry>> {
+    let Some(plan) = max_group_bytes(view)
+        .and_then(|max_bytes| GroupPlan::new(fragments, view.manifest.next_row_id, max_bytes))
+    else {
         return Ok(None);
     };
-
-    let keys = match source_keys {
-        Some(keys) => keys.as_slice(),
-        None => {
-            let computed = compute_source_keys(view, fragments).await?;
-            source_keys.insert(computed).as_slice()
-        }
-    };
-
-    // Verify high span overlap on a sample before allocating the merged table.
-    // Keep the sampled sequences to avoid reading them twice.
     let sample = load_sequences(view, fragments, keys, plan.sample())
         .try_collect::<HashMap<usize, Arc<RowIdSequence>>>()
         .await?;
-    let sample_spans: Vec<_> = sample
+    let ranges: Vec<_> = sample
         .values()
-        .map(|sequence| FragmentSpan(sequence.row_id_range()))
+        .map(|sequence| FragmentRanges::new(sequence))
         .collect();
-    if !overlap_justifies_group(&sample_spans) {
+    if !plan.is_sample_crowded(&ranges) {
         return Ok(None);
     }
+    get_or_build_group(view, fragments, keys, plan, sample).await
+}
 
-    let mut sorted_sources: Vec<InternalCacheKey> =
-        plan.candidates().iter().map(|&idx| keys[idx]).collect();
+/// `sample` holds sequences that were already read, by position in the manifest.
+async fn get_or_build_group(
+    view: TableView<'_>,
+    fragments: &[Fragment],
+    keys: &SourceKeys,
+    plan: GroupPlan,
+    sample: HashMap<usize, Arc<RowIdSequence>>,
+) -> Result<Option<GroupEntry>> {
+    let mut sorted_sources: Vec<InternalCacheKey> = plan
+        .candidates()
+        .iter()
+        .filter_map(|&idx| keys[idx])
+        .collect();
     sorted_sources.sort_unstable_by_key(|k| *k.as_bytes());
     sorted_sources.dedup();
     if sorted_sources.len() != plan.candidates().len() {
@@ -390,12 +478,12 @@ async fn maybe_build_group(
     Ok(Some((group_key, group)))
 }
 
-/// Read each fragment's row IDs, keeping their bounds in the metadata cache.
+/// Read each fragment's row IDs, keeping their ranges in the metadata cache.
 /// Yields manifest positions in completion order.
 fn load_sequences<'a>(
     view: TableView<'a>,
     fragments: &'a [Fragment],
-    source_keys: &'a [InternalCacheKey],
+    source_keys: &'a SourceKeys,
     indices: Vec<usize>,
 ) -> impl Stream<Item = Result<(usize, Arc<RowIdSequence>)>> + 'a {
     futures::stream::iter(indices)
@@ -403,8 +491,10 @@ fn load_sequences<'a>(
             let fragment = &fragments[idx];
             let sequence =
                 Arc::new(read_row_id_sequence_from_context(&view.read_context(), fragment).await?);
-            let span = FragmentSpan(sequence.row_id_range());
-            cache_span(view, source_keys[idx], &span).await;
+            let ranges = Arc::new(FragmentRanges::new(&sequence));
+            if let Some(source) = source_keys[idx] {
+                cache_ranges(view, source, ranges).await;
+            }
             Ok((idx, sequence))
         })
         .buffer_unordered(view.state.storage.io_parallelism())
@@ -413,7 +503,7 @@ fn load_sequences<'a>(
 async fn build_group(
     view: TableView<'_>,
     fragments: &[Fragment],
-    source_keys: &[InternalCacheKey],
+    source_keys: &SourceKeys,
     plan: GroupPlan,
     sample: HashMap<usize, Arc<RowIdSequence>>,
     sources: Vec<InternalCacheKey>,
@@ -455,23 +545,26 @@ async fn build_group(
     spawn_cpu(move || builder.finish(sources)).await
 }
 
-async fn resolve_with_route(
+async fn resolve_on_route(
     view: TableView<'_>,
-    fragments: Option<&[Fragment]>,
-    route: &SnapshotRowIdRoute,
-    group: &MergedSourceGroup,
+    active: &ActiveRoute,
     row_ids: &[u64],
 ) -> Result<Vec<Option<RowAddress>>> {
     let next_row_id = view.manifest.next_row_id;
+    let ungrouped = &active.route.ungrouped;
+    let is_only_group = ungrouped.is_empty() && active.unread.is_empty();
 
-    // Fast path: every fragment is covered by the group and none have deletions.
-    // Avoids sorting `row_ids` or allocating deletion maps.
-    if route.group_deletions.is_empty() && route.uncovered_indices.is_empty() {
-        let result = group.get_many_undeleted(row_ids, next_row_id)?;
+    // Nothing but a group without deletions: no need to sort `row_ids`.
+    if let Some((routed, group)) = &active.group
+        && is_only_group
+        && routed.deletions.is_empty()
+    {
+        let addresses = group.get_many_undeleted(row_ids, next_row_id)?;
         tracing::debug!(
             event = "row_id_fragment_resolution",
-            total_fragments = fragments.map_or_else(|| view.count_fragments(), <[Fragment]>::len),
+            total_fragments = view.count_fragments(),
             grouped_fragments = group.sources().len(),
+            candidate_fragments = 0usize,
             cached_fragments = 0usize,
             loaded_fragments = 0usize,
             prepared_fragments = 0usize,
@@ -479,77 +572,57 @@ async fn resolve_with_route(
             preparation_parallelism = 1usize,
             requested_ids = row_ids.len(),
             unique_requested_ids = row_ids.len(),
-            fragment_batch_calls = 1usize,
             "resolved row ids with shared source group"
         );
-        return Ok(result);
+        return Ok(addresses);
     }
 
-    // General path: group hits + snapshot deletion filtering + uncovered delta fragments.
     let batch = RowIdBatch::new(row_ids, next_row_id);
-    let probe = group.probe(&batch);
-
-    let needed_del_frags: HashSet<u32> = probe
-        .fragment_ids()
-        .filter(|id| route.group_deletions.contains_key(id))
-        .collect();
-
-    let loaded_all_fragments = if fragments.is_none()
-        && (!needed_del_frags.is_empty() || !route.uncovered_indices.is_empty())
-    {
-        Some(view.load_all_fragments().await?)
-    } else {
-        None
-    };
-    let resolved_fragments =
-        fragments.or_else(|| loaded_all_fragments.as_deref().map(Vec::as_slice));
-
-    // Load deletion vectors only for hit fragments that actually have deletions.
-    let loaded_deletions: HashMap<u32, Arc<DeletionVector>> = if needed_del_frags.is_empty() {
-        HashMap::new()
-    } else {
-        let fragments = resolved_fragments.expect("loaded when deletion fragments are needed");
-        futures::stream::iter(needed_del_frags)
-            .map(|frag_id| {
-                let (frag_idx, del_key) = route.group_deletions[&frag_id];
+    let mut matches = RowIdMatches::new(&batch);
+    let fragments = view.load_all_fragments().await?;
+    if let Some((routed, group)) = &active.group {
+        let probe = group.probe(&batch);
+        let hit: HashSet<u32> = probe
+            .fragment_ids()
+            .filter(|id| routed.deletions.contains_key(id))
+            .collect();
+        let deletions: HashMap<u32, Arc<DeletionVector>> = futures::stream::iter(hit)
+            .map(|fragment_id| {
+                let (idx, deletion) = routed.deletions[&fragment_id];
+                let fragments = &fragments;
                 async move {
-                    let dv = load_deletions(view, &fragments[frag_idx], del_key).await?;
-                    Ok::<_, Error>((frag_id, dv))
+                    let deleted = load_deletions(view, &fragments[idx], deletion).await?;
+                    Ok::<_, Error>((fragment_id, deleted))
                 }
             })
             .buffer_unordered(view.state.storage.io_parallelism())
             .try_collect()
-            .await?
-    };
+            .await?;
+        probe.record_live(&mut matches, |address| {
+            deletions
+                .get(&address.fragment_id())
+                .is_none_or(|deleted| !deleted.contains(address.row_offset()))
+        })?;
+    }
 
-    let is_visible = |addr: RowAddress| -> bool {
-        loaded_deletions
-            .get(&addr.fragment_id())
-            .is_none_or(|dv| !dv.contains(addr.row_offset()))
-    };
-
-    let mut matches = RowIdMatches::new(&batch);
-    probe.record_live(&mut matches, is_visible)?;
-
+    let found = ungrouped.find(batch.ids());
+    let candidates: Vec<&Fragment> = found
+        .into_iter()
+        .map(|idx| idx as usize)
+        .chain(active.unread.iter().copied())
+        .map(|idx| &fragments[idx])
+        .collect();
+    let candidate_fragments = candidates.len();
     let (cached_fragments, loaded_fragments, prepared_fragments, excluded_fragments, parallelism) =
-        if route.uncovered_indices.is_empty() {
-            (0, 0, 0, 0, 1)
-        } else {
-            let fragments =
-                resolved_fragments.expect("loaded when uncovered fragments are present");
-            let uncovered: Vec<&Fragment> = route
-                .uncovered_indices
-                .iter()
-                .map(|&idx| &fragments[idx])
-                .collect();
-            resolve_fragments(view, &uncovered, batch.ids(), &mut matches).await?
-        };
-
+        resolve_fragments(view, candidates, batch.ids(), &mut matches).await?;
     tracing::debug!(
         event = "row_id_fragment_resolution",
-        total_fragments =
-            resolved_fragments.map_or_else(|| view.count_fragments(), <[Fragment]>::len),
-        grouped_fragments = group.sources().len(),
+        total_fragments = fragments.len(),
+        grouped_fragments = active
+            .group
+            .as_ref()
+            .map_or(0, |(_, group)| group.sources().len()),
+        candidate_fragments,
         cached_fragments,
         loaded_fragments,
         prepared_fragments,
@@ -557,10 +630,8 @@ async fn resolve_with_route(
         preparation_parallelism = parallelism,
         requested_ids = row_ids.len(),
         unique_requested_ids = batch.ids().len(),
-        fragment_batch_calls = 1 + cached_fragments + prepared_fragments,
-        "resolved row ids with shared source group"
+        "resolved row ids by fragment"
     );
-
     Ok(matches.finish())
 }
 

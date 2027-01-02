@@ -83,9 +83,9 @@ impl UnsizedCacheKey for RowIdFragmentDeletionKey {
 
 /// Share source preparation and active lookups within each dataset index cache
 /// namespace, including lookups too large for cache admission. A source can
-/// yield just a span or a lookup pruned for a particular snapshot. Only callers
-/// and caches own those allocations. The registry holds weak references and
-/// prunes expired entries.
+/// yield just its ranges or a lookup pruned for a particular snapshot. Only
+/// callers and caches own those allocations. The registry holds weak references
+/// and prunes expired entries.
 #[derive(Default)]
 pub struct RowIdFragmentRegistry {
     fragments: Mutex<FragmentBuilds>,

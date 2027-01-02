@@ -9,12 +9,12 @@ use lance_table::format::RowIdMeta;
 use lance_table::rowids::merged_group::GroupBuilder;
 
 use super::*;
-use crate::TableSession;
 use crate::rowids::get_row_id_index;
 use crate::rowids::resolve::resolve_row_ids;
 use crate::rowids::test_tables::{
     cold_table, delete, grouped_table, move_row, scattered_id, take_column,
 };
+use crate::{Table, TableSession};
 
 #[test]
 fn group_registry_respects_cache_identity() {
@@ -262,4 +262,169 @@ async fn wide_disjoint_multi_range_inline_fragments_are_excluded_from_group() {
         groups.is_empty(),
         "wide disjoint Range-only fragments must not trigger MergedSourceGroup admission"
     );
+}
+
+/// Rows that are far enough apart to be separate ranges.
+const FAR: u64 = 1 << 20;
+
+/// Four rows with gaps, so that they are not looked up by arithmetic.
+fn sparse(start: u64) -> [u64; 4] {
+    [start, start + 1_000, start + 2_000, start + 3_000]
+}
+
+/// `table` with exactly these fragments, given as the row IDs of each. Keeps the session, so
+/// that it acts as another version of the same table.
+fn with_layout(mut table: Table, layout: &[Vec<u64>]) -> Table {
+    let template = table.manifest.fragments[0].clone();
+    let fragments = (0..)
+        .zip(layout)
+        .map(|(id, row_ids)| {
+            let sequence = RowIdSequence::try_from_iter(row_ids.iter().copied()).unwrap();
+            let encoded = lance_table::rowids::write_row_ids(&sequence);
+            let mut fragment = template.clone();
+            fragment.id = id;
+            fragment.row_id_meta = Some(RowIdMeta::Inline(encoded.into()));
+            fragment.physical_rows = Some(row_ids.len());
+            fragment
+        })
+        .collect();
+    let manifest = Arc::make_mut(&mut table.manifest);
+    manifest.fragments = Arc::new(fragments);
+    manifest.next_row_id = layout.iter().flatten().max().unwrap() + 1;
+    table
+}
+
+/// Resolve every row ID in `layout`, and one that is missing, checking the addresses.
+async fn check_all(table: &Table, layout: &[Vec<u64>]) {
+    let mut row_ids = vec![FAR - 1];
+    let mut expected = vec![None];
+    for (fragment, ids) in (0..).zip(layout) {
+        for (offset, &id) in (0..).zip(ids) {
+            row_ids.push(id);
+            expected.push(Some(RowAddress::new_from_parts(fragment, offset)));
+        }
+    }
+    let actual = resolve_row_ids(table.view(), &row_ids, true).await;
+    assert_eq!(actual.unwrap().unwrap(), expected);
+}
+
+async fn grouped_fragments(table: &Table) -> usize {
+    let active = cached_route(table.view()).await.unwrap();
+    active.group.map_or(0, |(_, group)| group.sources().len())
+}
+
+#[tokio::test]
+async fn compacted_fragments_are_not_merged() {
+    // Every fragment holds rows from both ends of the table, so the bounds of all 80 overlap.
+    let layout: Vec<Vec<u64>> = (0..80)
+        .map(|fragment| [sparse(fragment * FAR), sparse((200 + fragment) * FAR)].concat())
+        .collect();
+    let table = cold_table(grouped_table(1, 4, false).await, 32 << 20, 16 << 20);
+    let table = with_layout(table, &layout);
+    // The first request reads the row IDs, and the second knows their ranges.
+    check_all(&table, &layout).await;
+    check_all(&table, &layout).await;
+
+    let active = cached_route(table.view()).await.unwrap();
+    assert!(active.group.is_none());
+    let batch = RowIdBatch::new(&[203 * FAR], u64::MAX);
+    assert_eq!(active.route.ungrouped.find(batch.ids()), vec![3]);
+}
+
+#[tokio::test]
+async fn merges_only_fragments_that_overlap() {
+    // Too large for the first request's sample to notice the busy region.
+    let quiet = (0..1000).map(|fragment| sparse(fragment * FAR).to_vec());
+    let busy = |rows: std::ops::Range<u64>| rows.map(|row| sparse(5 * FAR + 1 + row).to_vec());
+    let mut layout: Vec<Vec<u64>> = quiet.chain(busy(0..69)).collect();
+    let table = cold_table(grouped_table(1, 4, false).await, 32 << 20, 16 << 20);
+    let first = with_layout(table, &layout);
+    check_all(&first, &layout).await;
+    check_all(&first, &layout).await;
+    // The 69 and the quiet fragment that they overlap.
+    assert_eq!(grouped_fragments(&first).await, 70);
+
+    // A few new fragments are looked up next to the group.
+    layout.extend(busy(69..72));
+    let second = with_layout(first.clone(), &layout);
+    check_all(&second, &layout).await;
+    check_all(&second, &layout).await;
+    assert_eq!(grouped_fragments(&second).await, 70);
+
+    // Once those overlap too much themselves, they are merged too.
+    layout.extend(busy(72..140));
+    let third = with_layout(second, &layout);
+    check_all(&third, &layout).await;
+    check_all(&third, &layout).await;
+    assert_eq!(grouped_fragments(&third).await, 141);
+
+    check_all(&first, &layout[..1069]).await;
+}
+
+#[tokio::test]
+async fn a_live_row_in_two_far_apart_ranges_is_an_error() {
+    let layout = [
+        [sparse(0), sparse(5 * FAR)].concat(),
+        [sparse(5 * FAR), sparse(9 * FAR)].concat(),
+    ];
+    let table = cold_table(grouped_table(1, 4, false).await, 32 << 20, 16 << 20);
+    let table = with_layout(table, &layout);
+    for _ in 0..2 {
+        let error = resolve_row_ids(table.view(), &[5 * FAR], true)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("multiple fragments"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn commits_after_a_smaller_merge_reuse_it() {
+    let quiet = (0..800).map(|fragment| sparse((10 + fragment) * FAR).to_vec());
+    let busy = |rows: std::ops::Range<u64>| rows.map(|row| sparse(FAR + row).to_vec());
+    let mut layout: Vec<Vec<u64>> = quiet.chain(busy(0..200)).collect();
+    // Mix them, so that the first request's sample sees the overlap and it merges everything.
+    layout.sort_unstable_by_key(|row_ids| row_ids[0] % 7919);
+    let table = cold_table(grouped_table(1, 4, false).await, 32 << 20, 16 << 20);
+    let table = with_layout(table, &layout);
+    check_all(&table, &layout).await;
+    assert_eq!(grouped_fragments(&table).await, 1_000);
+
+    layout.extend(busy(200..265));
+    let table = with_layout(table, &layout);
+    check_all(&table, &layout).await;
+    check_all(&table, &layout).await;
+    assert_eq!(grouped_fragments(&table).await, 265);
+
+    layout.extend(busy(265..266));
+    let table = with_layout(table, &layout);
+    check_all(&table, &layout).await;
+    check_all(&table, &layout).await;
+    assert_eq!(grouped_fragments(&table).await, 265);
+}
+
+#[tokio::test]
+async fn evicted_ranges_do_not_block_the_route() {
+    let mut layout: Vec<Vec<u64>> = (0..3)
+        .map(|fragment| sparse(fragment * FAR).to_vec())
+        .collect();
+    let table = cold_table(grouped_table(1, 4, false).await, 32 << 20, 16 << 20);
+    let table = with_layout(table, &layout);
+    check_all(&table, &layout).await;
+
+    // The lookups stay in the index cache, so nothing reads these fragments again.
+    table.state.metadata_cache.clear().await;
+    layout.push(sparse(3 * FAR).to_vec());
+    let table = with_layout(table, &layout);
+    check_all(&table, &layout).await;
+    check_all(&table, &layout).await;
+    assert!(cached_route(table.view()).await.is_some());
+}
+
+#[tokio::test]
+async fn the_first_request_reads_each_fragment_once() {
+    let table = cold_table(grouped_table(80, 32, false).await, 32 << 20, 16 << 20);
+    let before = table.state.storage.io_stats_snapshot().read_iops;
+    resolve_row_ids(table.view(), &[2559], true).await.unwrap();
+    let reads = table.state.storage.io_stats_snapshot().read_iops - before;
+    assert_eq!(reads, 80);
 }

@@ -7,8 +7,9 @@
 //! [`MergedSourceGroup`] answers in O(1) instead. It leaves out deletions, so that every snapshot
 //! containing its fragments can share it and apply its own.
 //!
-//! Nothing here reads storage or a cache. [`GroupPlan`] decides from the manifest whether merging
-//! is worthwhile, and the caller loads the sequences and passes them to a [`GroupBuilder`].
+//! Nothing here reads storage or a cache. [`GroupPlan`] decides from the manifest and row-ID
+//! ranges whether merging is worthwhile, and the caller loads the sequences and passes them to a
+//! [`GroupBuilder`].
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -21,7 +22,8 @@ use lance_core::{Error, Result};
 use rayon::prelude::*;
 
 use super::RowIdSequence;
-use super::prepared::{FragmentSpan, RowIdBatch, RowIdMatches, duplicate_live_row_id};
+use super::prepared::{RowIdBatch, RowIdMatches, duplicate_live_row_id};
+use super::range_map::{FragmentRanges, RowIdRangeMap};
 use crate::format::{Fragment, RowIdMeta};
 
 /// Overlap depth above which a shared source-merged lookup beats probing
@@ -31,8 +33,9 @@ pub const GROUP_OVERLAP_THRESHOLD: usize = 64;
 /// Number of evenly spaced candidate fragments sampled to confirm high overlap
 /// before allocating a merged group.
 const SAMPLE_STRIDE_COUNT: usize = 64;
-/// Minimum overlap depth within the stride sample to trigger group merging.
-const SAMPLE_OVERLAP_TRIGGER: usize = 8;
+/// Fewest sampled fragments that must overlap before a sample counts as crowded. Fewer could be
+/// chance, in a sample much smaller than the table.
+const MIN_SAMPLE_DEPTH: usize = 8;
 /// Encoded value in [`GroupLookup::Dense`] indicating an unpopulated row ID.
 const EMPTY_SLOT: u64 = 0;
 /// Encoded value in [`GroupLookup::Dense`] indicating multiple candidate
@@ -215,7 +218,7 @@ impl GroupProbe<'_> {
     }
 }
 
-/// Fragments worth merging, chosen from manifest metadata alone.
+/// Fragments to merge, and the size of the merged lookup.
 #[doc(hidden)]
 #[derive(Debug)]
 pub struct GroupPlan {
@@ -230,8 +233,6 @@ impl GroupPlan {
     /// lookup would exceed `max_bytes`.
     pub fn new(fragments: &[Fragment], next_row_id: u64, max_bytes: usize) -> Option<Self> {
         let mut candidates: Vec<usize> = Vec::new();
-        let mut total_physical_rows: u64 = 0;
-        let mut total_deleted_rows: u64 = 0;
         for (idx, fragment) in fragments.iter().enumerate() {
             let Some(rows) = fragment.physical_rows else {
                 continue;
@@ -248,14 +249,37 @@ impl GroupPlan {
                 continue;
             }
             candidates.push(idx);
-            total_physical_rows = total_physical_rows.saturating_add(rows as u64);
+        }
+        if candidates.len() <= GROUP_OVERLAP_THRESHOLD {
+            return None;
+        }
+        Self::for_fragments(fragments, candidates, next_row_id, max_bytes)
+    }
+
+    /// Plan to merge exactly the fragments at `candidates`, which are positions in the manifest.
+    ///
+    /// Returns `None` if most of their rows are deleted, or the merged lookup would exceed
+    /// `max_bytes`.
+    pub fn for_fragments(
+        fragments: &[Fragment],
+        candidates: Vec<usize>,
+        next_row_id: u64,
+        max_bytes: usize,
+    ) -> Option<Self> {
+        let mut total_physical_rows: u64 = 0;
+        let mut total_deleted_rows: u64 = 0;
+        for &idx in &candidates {
+            let fragment = &fragments[idx];
+            // Without a row count there is no way to bound the size.
+            total_physical_rows =
+                total_physical_rows.saturating_add(fragment.physical_rows? as u64);
             if let Some(del) = &fragment.deletion_file
                 && let Some(deleted) = del.num_deleted_rows
             {
                 total_deleted_rows = total_deleted_rows.saturating_add(deleted as u64);
             }
         }
-        if candidates.len() <= GROUP_OVERLAP_THRESHOLD || total_physical_rows == 0 {
+        if total_physical_rows == 0 {
             return None;
         }
 
@@ -288,12 +312,22 @@ impl GroupPlan {
         &self.candidates
     }
 
-    /// Evenly spaced candidates whose spans show whether the fragments overlap enough.
+    /// Evenly spaced candidates whose ranges show whether the fragments overlap enough.
     pub fn sample(&self) -> Vec<usize> {
         let sample_count = SAMPLE_STRIDE_COUNT.min(self.candidates.len());
         (0..sample_count)
             .map(|sample| self.candidates[sample * self.candidates.len() / sample_count])
             .collect()
+    }
+
+    /// Whether the candidates are likely to be crowded, given the ranges of [`Self::sample`].
+    pub fn is_sample_crowded(&self, sample: &[FragmentRanges]) -> bool {
+        // An ID that is covered by this many of the sample is likely covered by more than the
+        // threshold among all candidates.
+        let depth = GROUP_OVERLAP_THRESHOLD * sample.len() / self.candidates.len() + 1;
+        !RowIdRangeMap::new((0..).zip(sample))
+            .covered_by_at_least(depth.max(MIN_SAMPLE_DEPTH))
+            .is_empty()
     }
 
     /// Start building. Allocates the whole table, so call this on a CPU thread.
@@ -303,35 +337,6 @@ impl GroupPlan {
             None => GroupBuilder::sparse(self.total_rows),
         }
     }
-}
-
-/// Whether sampled fragments overlap enough for a merged lookup to pay for itself.
-#[doc(hidden)]
-pub fn overlap_justifies_group<'a>(sample: impl IntoIterator<Item = &'a FragmentSpan>) -> bool {
-    let spans: Vec<(u64, u64)> = sample
-        .into_iter()
-        .filter_map(|span| span.0.as_ref().map(|range| (*range.start(), *range.end())))
-        .collect();
-    max_span_overlap(&spans) >= SAMPLE_OVERLAP_TRIGGER
-}
-
-fn max_span_overlap(spans: &[(u64, u64)]) -> usize {
-    if spans.is_empty() {
-        return 0;
-    }
-    let mut starts: Vec<u64> = spans.iter().map(|&(s, _)| s).collect();
-    let mut ends: Vec<u64> = spans.iter().map(|&(_, e)| e).collect();
-    starts.sort_unstable();
-    ends.sort_unstable();
-    let mut closed = 0;
-    let mut depth = 0;
-    for (opened, &start) in starts.iter().enumerate() {
-        while closed < ends.len() && ends[closed] < start {
-            closed += 1;
-        }
-        depth = depth.max(opened + 1 - closed);
-    }
-    depth
 }
 
 /// Builds a [`MergedSourceGroup`] from batches of sequences, so that a caller never has to hold
@@ -725,17 +730,30 @@ mod tests {
         assert_eq!(plan.map(|plan| is_dense(&plan.builder())), dense);
     }
 
-    #[test]
-    fn overlap_counts_spans_that_share_a_row_id() {
-        let spans = |stride: u64| -> Vec<_> {
-            (0..64)
-                .map(|i| FragmentSpan(Some(i * stride..=i * stride + 70)))
-                .chain([FragmentSpan(None)])
-                .collect()
-        };
-        // Bounds are inclusive: 0..=70, 10..=80, ... 70..=140 all hold ID 70.
-        assert!(overlap_justifies_group(&spans(10)));
-        assert!(!overlap_justifies_group(&spans(11)));
-        assert!(!overlap_justifies_group(&[]));
+    /// `depth` of 64 sampled fragments overlap, in a table of `total`.
+    #[rstest]
+    #[case::small_table_all_overlap(64, 65, true)]
+    #[case::small_table_some_overlap(32, 65, false)]
+    #[case::same_depth_in_a_larger_table(32, 200, true)]
+    #[case::too_few_to_tell(7, 100_000, false)]
+    fn sampled_depth_is_scaled_to_the_table(
+        #[case] depth: u64,
+        #[case] total: usize,
+        #[case] expected: bool,
+    ) {
+        let far_apart = 1 << 20;
+        let sample: Vec<_> = (0..64)
+            .map(|fragment| {
+                let start = if fragment < depth {
+                    fragment
+                } else {
+                    fragment * far_apart
+                };
+                let row_ids = (0..100).map(|row| start + 3 * row);
+                FragmentRanges::new(&RowIdSequence::try_from_iter(row_ids).unwrap())
+            })
+            .collect();
+        let plan = GroupPlan::new(&fragments(total), 1, usize::MAX).unwrap();
+        assert_eq!(plan.is_sample_crowded(&sample), expected);
     }
 }
