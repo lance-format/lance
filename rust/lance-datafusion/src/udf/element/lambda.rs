@@ -49,11 +49,17 @@ const SUPPORTED_FORM: &str = "array_any_match(<list<struct> column>, x -> <predi
      or array_all_match(<list<struct> column>, x -> <predicate on the fields of x>) \
      or array_filter(<list<struct> column>, x -> <predicate on the fields of x>)";
 
+/// Balance logical operator chains and Boolean `>=` chains in a filter, so that
+/// visitors and planners can recurse over its AST. A generated filter can chain
+/// hundreds of operands, which the SQL parser nests one level each.
+pub fn balance_filter_chains(filter: &mut SQLExpr) {
+    let _ = VisitMut::visit(filter, &mut BalanceFilterChains::default());
+}
+
 /// Rewrite supported list predicate lambdas in an expression to scalar UDFs,
 /// and reject any other lambda.
 ///
-/// Before visiting, balance logical operator chains and Boolean `>=` chains
-/// so that the visitors and planner can recurse over their ASTs.
+/// Before visiting, balance the chains in it with [`balance_filter_chains`].
 ///
 /// `type_of` returns the data type of an argument, to check that it is a
 /// `list<struct>`.
@@ -61,7 +67,7 @@ pub fn rewrite_element_lambdas(
     filter: &mut SQLExpr,
     type_of: impl Fn(&SQLExpr) -> Result<DataType>,
 ) -> Result<()> {
-    let _ = VisitMut::visit(filter, &mut BalanceFilterChains::default());
+    balance_filter_chains(filter);
     if let ControlFlow::Break(err) =
         VisitMut::visit(filter, &mut LambdaRewriter { type_of: &type_of })
     {

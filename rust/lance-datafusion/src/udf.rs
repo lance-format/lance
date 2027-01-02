@@ -30,6 +30,7 @@ mod element;
 mod geo;
 mod nvl;
 
+pub use element::balance_filter_chains;
 pub(crate) use element::{read_columns_in_expr, rewrite_element_lambdas};
 
 #[derive(Default)]
