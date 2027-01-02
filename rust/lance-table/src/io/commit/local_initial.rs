@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -281,6 +282,72 @@ impl InitialHistoryLock {
                 }
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Snapshot destinations that already exist before the copy attempt.
+    ///
+    /// A source can register the clone target as one of its data bases while
+    /// keeping its manifest elsewhere. Those names belong to the source even
+    /// when a copy overwrites one of them, so they must never be reclaimed.
+    /// Call this while holding the publication lock, before any copy starts.
+    pub fn existing_destinations(files: &[ObjectPath]) -> Result<HashSet<PathBuf>> {
+        let mut existing = HashSet::new();
+        for file in files {
+            let path = path_to_filesystem(file)?;
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    existing.insert(path);
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                // Ownership must be settled before any copy starts: recovering
+                // access later would make a source-owned file look like a copy
+                // this attempt created, and cleanup would delete it.
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(existing)
+    }
+
+    /// Remove the copies this clone made when no manifest has been attached.
+    ///
+    /// The initial history lock is the ownership check for those names: only a
+    /// native local target holds it, so no other clone can publish while the
+    /// files are removed. `existing` names files that predate this attempt and
+    /// are source-owned. Resume clones keep their copies for the retry.
+    pub async fn discard_unpublished_copies(
+        &self,
+        files: &[ObjectPath],
+        existing: &HashSet<PathBuf>,
+    ) -> Result<()> {
+        if self.clone_snapshot.is_some() {
+            return Ok(());
+        }
+        let mut paths = Vec::with_capacity(files.len());
+        for file in files {
+            let path = path_to_filesystem(file)?;
+            if !existing.contains(&path) {
+                paths.push(path);
+            }
+        }
+        self.with_blocking(move |lock| {
+            if has_attached_manifest(&lock.directory)? {
+                return Ok(());
+            }
+            let mut first_error = None;
+            for path in &paths {
+                if let Err(error) = fs::remove_file(path)
+                    && error.kind() != io::ErrorKind::NotFound
+                    && first_error.is_none()
+                {
+                    first_error = Some(error);
+                }
+            }
+            match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         })
         .await
     }
@@ -713,6 +780,111 @@ mod tests {
                 .join(CLONE_RESUME_DIR)
                 .exists()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn existing_destinations_propagates_metadata_errors() {
+        let root = TempStrDir::default();
+        let data = Path::new(root.as_str()).join("target/data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("regular-file"), b"source-owned").unwrap();
+        let as_object_path = |path: &std::path::Path| ObjectPath::from_absolute_path(path).unwrap();
+
+        let missing = as_object_path(&data.join("missing"));
+        let present = as_object_path(&data.join("regular-file"));
+        let existing =
+            InitialHistoryLock::existing_destinations(&[missing.clone(), present.clone()]).unwrap();
+        assert_eq!(
+            existing.len(),
+            1,
+            "NotFound is absence, existing is ownership"
+        );
+
+        // A file where a directory component is expected is not NotFound. If
+        // access recovered before cleanup, treating it as absence would let
+        // cleanup delete a source-owned destination.
+        let blocked = as_object_path(&data.join("regular-file/child"));
+        assert!(
+            InitialHistoryLock::existing_destinations(&[missing, present, blocked]).is_err(),
+            "ownership must be settled before copying starts"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn discard_unpublished_copies_keeps_published_and_resume_files() {
+        use super::super::RenameCommitHandler;
+
+        let root = TempStrDir::default();
+        let target_uri = format!("{}/target", root.as_str());
+        let (store, base) = Storage::from_uri(&target_uri).await.unwrap();
+        let (source, source_base) = Storage::from_uri(&format!("{}/source", root.as_str()))
+            .await
+            .unwrap();
+        let from = source_base.join("file");
+        let to = base.clone().join("data").join("file");
+        let local_file = Path::new(&target_uri).join("data/file");
+        source.put(&from, b"original").await.unwrap();
+
+        let lock = InitialHistoryLock::for_deep_clone_with_resume(
+            &RenameCommitHandler,
+            &store,
+            &base,
+            &target_uri,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let files = std::slice::from_ref(&to);
+        let existing = InitialHistoryLock::existing_destinations(files).unwrap();
+        assert!(existing.is_empty(), "this attempt creates the destination");
+        InitialHistoryLock::copy_file(Some(&lock), &source, &from, &store, &to)
+            .await
+            .unwrap();
+        assert!(local_file.exists());
+
+        let manifest = lock.directory.join("1.manifest");
+        fs::write(&manifest, b"manifest").unwrap();
+        lock.discard_unpublished_copies(files, &existing)
+            .await
+            .unwrap();
+        assert!(local_file.exists(), "a visible manifest owns the copies");
+
+        fs::remove_file(&manifest).unwrap();
+        lock.discard_unpublished_copies(files, &existing)
+            .await
+            .unwrap();
+        assert!(
+            !local_file.exists(),
+            "an unpublished clone reclaims its copies"
+        );
+        lock.discard_unpublished_copies(files, &existing)
+            .await
+            .unwrap();
+        // The publication lock is exclusive: release it before a resume clone
+        // acquires the same lock file.
+        drop(lock);
+
+        let resumed = InitialHistoryLock::for_deep_clone_with_resume(
+            &RenameCommitHandler,
+            &store,
+            &base,
+            &target_uri,
+            Some("snapshot-1".into()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        InitialHistoryLock::copy_file(Some(&resumed), &source, &from, &store, &to)
+            .await
+            .unwrap();
+        resumed
+            .discard_unpublished_copies(files, &existing)
+            .await
+            .unwrap();
+        assert!(local_file.exists(), "resume receipts vouch for the copies");
     }
 
     #[test]

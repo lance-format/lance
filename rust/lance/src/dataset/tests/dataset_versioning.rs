@@ -47,7 +47,7 @@ use lance_io::utils::testing::{
     ProxyBackend, ProxyBackendPolicy, TestBackendWrapper, TestStorageProvider,
 };
 use lance_table::feature_flags::FLAG_STABLE_ROW_IDS;
-use lance_table::format::{DETACHED_VERSION_MASK, is_detached_version};
+use lance_table::format::{BasePath, DETACHED_VERSION_MASK, is_detached_version};
 use lance_table::io::commit::write_manifest_file_to_path;
 use mock_instant::thread_local::MockClock;
 use tokio::sync::{Barrier, Notify};
@@ -1702,6 +1702,23 @@ async fn clone_rechecks_source_before_publication() {
     assert!(Dataset::open(target.to_str().unwrap()).await.is_err());
 }
 
+fn regular_files_under(root: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .flat_map(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                regular_files_under(&path)
+            } else {
+                vec![path]
+            }
+        })
+        .collect()
+}
+
 #[tokio::test]
 async fn deep_clone_rejects_changed_index_section() {
     use crate::index::{DatasetIndexExt, DatasetIndexInternalExt};
@@ -1774,6 +1791,152 @@ async fn deep_clone_rejects_changed_index_section() {
         "{result:?}"
     );
     assert!(Dataset::open(&target).await.is_err());
+    assert!(
+        std::path::Path::new(&target)
+            .join("_versions/.lancedb_v1.lock")
+            .exists(),
+        "this failure only reclaims copies on a native local publication lock"
+    );
+    assert!(regular_files_under(&std::path::Path::new(&target).join("data")).is_empty());
+    assert!(regular_files_under(&std::path::Path::new(&target).join("_indices")).is_empty());
+}
+
+#[tokio::test]
+async fn deep_clone_copy_failure_removes_copied_files() {
+    let dir = TempDir::default();
+    let source_path = dir.std_path().join("source");
+    let source = Dataset::write(
+        id_rows(0, 4),
+        source_path.to_str().unwrap(),
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(std::fs::read_dir(source_path.join("data")).unwrap().count() >= 3);
+
+    // Fail every read of one data file so no retry can hide the error, while
+    // the other copies finish and leave files that no manifest can reference.
+    let doomed = std::fs::read_dir(source_path.join("data"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with(".lance"))
+        .unwrap();
+    let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
+    policy.lock().unwrap().set_before_policy(
+        "fail_one_copy",
+        Arc::new(move |method, key| {
+            if matches!(method, "get_opts" | "get_ranges")
+                && key.filename() == Some(doomed.as_str())
+            {
+                return Err(Error::io("injected deep clone copy failure"));
+            }
+            Ok(())
+        }),
+    );
+    let mut source = source
+        .with_backend_wrappers([Arc::new(BranchTagReadPolicy(policy.clone()))
+            as Arc<dyn lance_io::storage::BackendWrapper>]);
+    let target = dir.std_path().join("target");
+    let version = source.version().version;
+    let error = source
+        .deep_clone(target.to_str().unwrap(), version, None)
+        .await
+        .unwrap_err();
+    let rendered = format!("{error:?}");
+    assert!(
+        rendered.contains("injected deep clone copy failure"),
+        "{rendered}"
+    );
+    assert!(target.join("_versions/.lancedb_v1.lock").exists());
+    assert!(regular_files_under(&target.join("data")).is_empty());
+
+    policy.lock().unwrap().clear_before_policy("fail_one_copy");
+    let cloned = source
+        .deep_clone(target.to_str().unwrap(), version, None)
+        .await
+        .unwrap();
+    assert_eq!(cloned.count_rows(None).await.unwrap(), 4);
+    assert_eq!(regular_files_under(&target.join("data")).len(), 4);
+}
+
+/// A source may register the clone target as one of its data bases. Those files
+/// are source-owned, so a failed copy must never reclaim them (see #14368).
+#[tokio::test]
+async fn deep_clone_copy_failure_preserves_source_registered_base() {
+    let dir = TempDir::default();
+    let source_path = dir.std_path().join("source");
+    let target = dir.std_path().join("target");
+    let source = Dataset::write(
+        id_rows(0, 4),
+        source_path.to_str().unwrap(),
+        Some(WriteParams {
+            max_rows_per_file: 1,
+            initial_bases: Some(vec![BasePath::new(
+                1,
+                target.to_str().unwrap().to_owned(),
+                None,
+                true,
+            )]),
+            target_bases: Some(vec![1]),
+            ..Default::default()
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(source.count_rows(None).await.unwrap(), 4);
+    let target_data = target.join("data");
+    assert_eq!(regular_files_under(&target_data).len(), 4);
+
+    let doomed = std::fs::read_dir(&target_data)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .find(|name| name.ends_with(".lance"))
+        .unwrap();
+    let policy = Arc::new(Mutex::new(ProxyBackendPolicy::new()));
+    policy.lock().unwrap().set_before_policy(
+        "fail_one_copy",
+        Arc::new(move |method, key| {
+            if matches!(method, "get_opts" | "get_ranges")
+                && key.filename() == Some(doomed.as_str())
+            {
+                return Err(Error::io("injected deep clone copy failure"));
+            }
+            Ok(())
+        }),
+    );
+    let wrapper_policy = policy.clone();
+    let wrapper = TestBackendWrapper::new(move |backend| {
+        Arc::new(ProxyBackend::new(backend, wrapper_policy.clone()))
+            as Arc<dyn lance_io::storage::StorageBackend>
+    });
+    let mut source = source
+        .with_backend_wrappers([Arc::new(wrapper) as Arc<dyn lance_io::storage::BackendWrapper>]);
+    let version = source.version().version;
+    let error = source
+        .deep_clone(target.to_str().unwrap(), version, None)
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:?}").contains("injected deep clone copy failure"),
+        "{error:?}"
+    );
+
+    policy.lock().unwrap().clear_before_policy("fail_one_copy");
+    let files = regular_files_under(&target_data);
+    assert_eq!(
+        files.len(),
+        4,
+        "a failed clone must preserve existing source files: {files:?}"
+    );
+    let reopened = Dataset::open(source_path.to_str().unwrap()).await.unwrap();
+    assert_eq!(
+        reopened.count_rows(None).await.unwrap(),
+        4,
+        "the source must remain readable"
+    );
 }
 
 /// The commit API takes the clone source as plain fields, so the check cannot
