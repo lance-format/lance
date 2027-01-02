@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Exact comparisons of timestamp columns with operands in a finer unit.
+//! Exact comparisons of timestamp and date columns with operands in a finer
+//! unit.
 //!
 //! Comparing a `timestamp(s)` column with a `timestamp(us)` operand, as in
 //! `ts >= TIMESTAMP '2024-01-01 00:00:00.5'`, coerces the column to
@@ -12,6 +13,11 @@
 //! before the simplifier and compares such a column in its own unit instead,
 //! rounding the operand down and adjusting the operator where it falls between
 //! two of the column's values.
+//!
+//! A date column compared with a timestamp, as in `day > now()`, is coerced to
+//! nanoseconds, which only hold the years 1677 to 2262. One date outside them,
+//! such as the common "no end date" of 9999-12-31, failed the whole filter.
+//! Comparing the column in days avoids the cast.
 
 use arrow_schema::{DataType, TimeUnit};
 use datafusion::common::DFSchema;
@@ -38,8 +44,8 @@ const COMPARISONS: [Operator; 8] = [
     Operator::IsNotDistinctFrom,
 ];
 
-/// A timestamp expression, usually a column, read through a cast to a finer
-/// unit.
+/// A timestamp or date expression, usually a column, read through a cast to a
+/// timestamp in a finer unit.
 struct WidenedTimestamp<'a> {
     /// The expression the cast wraps. DataFusion unwraps the cast whatever it
     /// wraps, so this is not only a column or struct field.
@@ -50,16 +56,22 @@ struct WidenedTimestamp<'a> {
     widened_type: DataType,
     /// Units of the widened type per unit of the column, such as 1000 from
     /// seconds to milliseconds.
-    factor: i64,
+    factor: i128,
 }
 
 impl WidenedTimestamp<'_> {
     /// A value of the column's type, `units` in the column's unit.
-    fn scalar(&self, units: Option<i64>) -> Option<ScalarValue> {
-        let DataType::Timestamp(unit, tz) = &self.inner_type else {
-            return None;
+    fn scalar(&self, units: Option<i128>) -> Option<ScalarValue> {
+        let units = units.map(i64::try_from).transpose().ok()?;
+        let (unit, tz) = match &self.inner_type {
+            DataType::Timestamp(unit, tz) => (unit, tz.clone()),
+            DataType::Date32 => {
+                let days = units.map(i32::try_from).transpose().ok()?;
+                return Some(ScalarValue::Date32(days));
+            }
+            DataType::Date64 => return Some(ScalarValue::Date64(units)),
+            _ => return None,
         };
-        let tz = tz.clone();
         Some(match unit {
             TimeUnit::Second => ScalarValue::TimestampSecond(units, tz),
             TimeUnit::Millisecond => ScalarValue::TimestampMillisecond(units, tz),
@@ -68,15 +80,26 @@ impl WidenedTimestamp<'_> {
         })
     }
 
+    /// `value` for every row, or NULL where the column is NULL.
+    fn constant(&self, value: bool) -> Option<Expr> {
+        let min = match &self.inner_type {
+            // DataFusion panics when it prints `i64::MIN` as a date.
+            DataType::Date64 => ScalarValue::Date64(Some(-i64::MAX)),
+            data_type => ScalarValue::min(data_type)?,
+        };
+        let op = if value { Operator::GtEq } else { Operator::Lt };
+        comparison_expr(self.inner, &self.inner_type, Comparison::Literal(op, min))
+    }
+
     /// The column's value equal to `value`, an operand in the widened unit, if
     /// there is one.
-    fn exact(&self, value: i64) -> Option<i64> {
+    fn exact(&self, value: i128) -> Option<i128> {
         (value.rem_euclid(self.factor) == 0).then(|| value.div_euclid(self.factor))
     }
 
     /// The largest value of the column below `value`, an operand in the
     /// widened unit that is not one of the column's values.
-    fn floor(&self, value: i64) -> Option<ScalarValue> {
+    fn floor(&self, value: i128) -> Option<ScalarValue> {
         self.scalar(Some(value.div_euclid(self.factor)))
     }
 }
@@ -87,6 +110,18 @@ pub fn units_per_second(unit: &TimeUnit) -> i64 {
         TimeUnit::Millisecond => 1_000,
         TimeUnit::Microsecond => 1_000_000,
         TimeUnit::Nanosecond => 1_000_000_000,
+    }
+}
+
+/// How many values of a timestamp or date type make up a day.
+fn units_per_day(data_type: &DataType) -> Option<i64> {
+    const SECONDS_PER_DAY: i64 = 86_400;
+    match data_type {
+        DataType::Timestamp(unit, _) => Some(SECONDS_PER_DAY * units_per_second(unit)),
+        DataType::Date32 => Some(1),
+        // Milliseconds, which need not be a whole number of days.
+        DataType::Date64 => Some(SECONDS_PER_DAY * units_per_second(&TimeUnit::Millisecond)),
+        _ => None,
     }
 }
 
@@ -134,12 +169,13 @@ fn widened_timestamp<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<WidenedTim
     };
     let (inner, widened_type) = (cast.expr.as_ref(), cast.field.data_type());
     let inner_type = inner.get_type(schema).ok()?;
-    let (
-        DataType::Timestamp(column_unit, column_tz),
-        DataType::Timestamp(widened_unit, widened_tz),
-    ) = (&inner_type, widened_type)
-    else {
+    let DataType::Timestamp(_, widened_tz) = widened_type else {
         return None;
+    };
+    // Dates have no time zone.
+    let column_tz = match &inner_type {
+        DataType::Timestamp(_, tz) => tz.as_ref(),
+        _ => None,
     };
     // A cast that gives a zoneless column a time zone also shifts its values by
     // that zone's offset, so it is more than a change of unit unless the offset
@@ -151,51 +187,80 @@ fn widened_timestamp<'a>(expr: &'a Expr, schema: &DFSchema) -> Option<WidenedTim
     {
         return None;
     }
-    let factor = units_per_second(widened_unit) / units_per_second(column_unit);
-    (factor > 1).then(|| WidenedTimestamp {
+    let factor = units_per_day(widened_type)? / units_per_day(&inner_type)?;
+    // A Date64 is a count of milliseconds, so its cast to them keeps the number.
+    let unwraps = factor > 1 || (factor == 1 && inner_type == DataType::Date64);
+    unwraps.then(|| WidenedTimestamp {
         inner,
-        inner_type: inner_type.clone(),
+        inner_type,
         widened_type: widened_type.clone(),
-        factor,
+        factor: i128::from(factor),
     })
 }
 
-/// The value of an operand of the widened type, in its unit, once folded to a
+/// The value of `expr`, in the unit of its type `data_type`, once folded to a
 /// literal.
 ///
-/// The operand is folded first because an operand such as `now()`,
-/// `arrow_cast(...)` or `to_timestamp_micros(...)` only becomes a literal in
-/// `simplify`, which unwraps the cast in the same pass.
-fn widened_value(
-    operand: &Expr,
-    widened_type: &DataType,
+/// It is folded first because an operand such as `now()`, `arrow_cast(...)` or
+/// `to_timestamp_micros(...)` only becomes a literal in `simplify`, which
+/// unwraps the cast in the same pass.
+fn literal_units(
+    expr: &Expr,
+    data_type: &DataType,
     simplify: &dyn Fn(Expr) -> DFResult<Expr>,
 ) -> DFResult<Option<Option<i64>>> {
     let folded;
-    let operand = if matches!(operand, Expr::Literal(..)) {
-        operand
+    let expr = if matches!(expr, Expr::Literal(..)) {
+        expr
     } else {
-        folded = simplify(operand.clone())?;
+        folded = simplify(expr.clone())?;
         &folded
     };
-    let Some(value) = extract_literal(operand) else {
+    let Some(value) = extract_literal(expr) else {
         return Ok(None);
     };
-    if value.data_type() != *widened_type {
+    if value.data_type() != *data_type {
         return Ok(None);
     }
     Ok(match value {
         ScalarValue::TimestampSecond(value, _)
         | ScalarValue::TimestampMillisecond(value, _)
         | ScalarValue::TimestampMicrosecond(value, _)
-        | ScalarValue::TimestampNanosecond(value, _) => Some(value),
+        | ScalarValue::TimestampNanosecond(value, _)
+        | ScalarValue::Date64(value) => Some(value),
+        ScalarValue::Date32(value) => Some(value.map(i64::from)),
         _ => None,
     })
 }
 
+/// The value of an operand of the widened type, in its unit, if it folds to a
+/// literal.
+fn widened_value(
+    operand: &Expr,
+    widened_type: &DataType,
+    simplify: &dyn Fn(Expr) -> DFResult<Expr>,
+    schema: &DFSchema,
+) -> DFResult<Option<Option<i128>>> {
+    // Coercion can cast the operand too, as the microseconds of
+    // `day = TIMESTAMP '9999-12-31'` to nanoseconds. Folding that cast fails
+    // when the finer unit cannot hold the value, so widen it here.
+    if let Some(widened) = widened_timestamp(operand, schema)
+        && widened.widened_type == *widened_type
+        && let Some(units) = literal_units(widened.inner, &widened.inner_type, simplify)?
+    {
+        return Ok(Some(units.map(|units| i128::from(units) * widened.factor)));
+    }
+    let units = literal_units(operand, widened_type, simplify)?;
+    Ok(units.map(|units| units.map(i128::from)))
+}
+
 /// `column op value` on the column's own unit, where `op` is one of
 /// [`COMPARISONS`] and `value` an operand in the widened unit.
-fn unwrap_comparison(widened: &WidenedTimestamp, op: Operator, value: Option<i64>) -> Option<Expr> {
+fn unwrap_comparison(
+    widened: &WidenedTimestamp,
+    op: Operator,
+    value: Option<i128>,
+) -> Option<Expr> {
     use Operator::*;
     let units = match value {
         None => None,
@@ -205,11 +270,11 @@ fn unwrap_comparison(widened: &WidenedTimestamp, op: Operator, value: Option<i64
             None => {
                 let comparison = match op {
                     // A NULL row is distinct from any value, which
-                    // `Comparison::Constant` would answer as NULL.
+                    // `WidenedTimestamp::constant` would answer as NULL.
                     IsDistinctFrom => return Some(lit(true)),
                     IsNotDistinctFrom => return Some(lit(false)),
-                    Eq => Comparison::Constant(false),
-                    NotEq => Comparison::Constant(true),
+                    Eq => return widened.constant(false),
+                    NotEq => return widened.constant(true),
                     Lt | LtEq => Comparison::Literal(LtEq, widened.floor(value)?),
                     Gt | GtEq => Comparison::Literal(Gt, widened.floor(value)?),
                     // Callers only pass the operators in `COMPARISONS`.
@@ -237,12 +302,12 @@ fn unwrap_node(
             // meets a column cast to a finer one, so each side is tried as the
             // cast expression until the other folds to a literal.
             if let Some(widened) = widened_timestamp(left, schema)
-                && let Some(value) = widened_value(right, &widened.widened_type, simplify)?
+                && let Some(value) = widened_value(right, &widened.widened_type, simplify, schema)?
             {
                 return Ok(unwrap_comparison(&widened, *op, value));
             }
             if let (Some(widened), Some(op)) = (widened_timestamp(right, schema), op.swap())
-                && let Some(value) = widened_value(left, &widened.widened_type, simplify)?
+                && let Some(value) = widened_value(left, &widened.widened_type, simplify, schema)?
             {
                 return Ok(unwrap_comparison(&widened, op, value));
             }
@@ -274,7 +339,8 @@ fn unwrap_node(
             };
             let mut values = Vec::with_capacity(list.len());
             for item in list {
-                let Some(value) = widened_value(item, &widened.widened_type, simplify)? else {
+                let Some(value) = widened_value(item, &widened.widened_type, simplify, schema)?
+                else {
                     return Ok(None);
                 };
                 let units = match value {
@@ -294,11 +360,7 @@ fn unwrap_node(
                 values.push(lit(scalar));
             }
             let matches = if values.is_empty() {
-                comparison_expr(
-                    widened.inner,
-                    &widened.inner_type,
-                    Comparison::Constant(false),
-                )
+                widened.constant(false)
             } else {
                 Some(widened.inner.clone().in_list(values, false))
             };
@@ -308,10 +370,10 @@ fn unwrap_node(
     }
 }
 
-/// Rewrites each comparison, `BETWEEN` and `IN` list of a timestamp column, or
-/// other timestamp expression, cast to a finer unit against operands that fold
-/// to literals of that unit into one on the uncast expression that gives the
-/// same result for every row.
+/// Rewrites each comparison, `BETWEEN` and `IN` list of a timestamp or date
+/// column, or other such expression, cast to a timestamp in a finer unit against
+/// operands that fold to literals of that unit into one on the uncast expression
+/// that gives the same result for every row.
 ///
 /// Runs after type coercion, which inserts the casts, and before
 /// simplification, which would otherwise truncate the operands. `simplify`
@@ -347,8 +409,8 @@ mod tests {
     use std::sync::Arc;
 
     use arrow_array::{
-        ArrayRef, RecordBatch, StructArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-        TimestampNanosecondArray, TimestampSecondArray, cast::AsArray,
+        ArrayRef, Date32Array, Date64Array, RecordBatch, StructArray, TimestampMicrosecondArray,
+        TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, cast::AsArray,
     };
     use arrow_buffer::IntervalDayTime;
     use arrow_schema::{Field, Fields, TimeUnit};
@@ -774,6 +836,93 @@ mod tests {
             evaluate(&planner, &batch, expr),
             vec![Some(false), Some(false), Some(true), None]
         );
+    }
+
+    /// Days since the epoch of 0001-01-01, 1969-12-31, 2024-06-15, 2024-06-16
+    /// and 9999-12-31. Nanoseconds hold neither the first nor the last.
+    const DAYS: [i32; 5] = [-719_162, -1, 19_889, 19_890, 2_932_896];
+
+    fn dates(date64: bool) -> ArrayRef {
+        let days = DAYS.into_iter().map(Some).chain([None]);
+        if date64 {
+            let millis = days.map(|day| day.map(|day| i64::from(day) * 86_400_000));
+            Arc::new(Date64Array::from_iter(millis))
+        } else {
+            Arc::new(Date32Array::from_iter(days))
+        }
+    }
+
+    /// A date column compares exactly with a timestamp, whatever dates it holds.
+    #[rstest]
+    #[case::now("day > now()", [false, false, false, false, true])]
+    #[case::now_lt_eq("day <= now()", [true, true, true, true, false])]
+    #[case::gt("day > TIMESTAMP '2024-06-15 12:30:00'", [false, false, false, true, true])]
+    #[case::gt_eq("day >= TIMESTAMP '2024-06-15 12:30:00'", [false, false, false, true, true])]
+    #[case::lt("day < TIMESTAMP '2024-06-15 12:30:00'", [true, true, true, false, false])]
+    #[case::before_epoch("day <= TIMESTAMP '1969-12-31 12:00:00'", [true, true, false, false, false])]
+    #[case::reversed("TIMESTAMP '2024-06-15 12:30:00' < day", [false, false, false, true, true])]
+    #[case::midnight("day = TIMESTAMP '2024-06-15 00:00:00'", [false, false, true, false, false])]
+    #[case::midnight_gt("day > TIMESTAMP '2024-06-15 00:00:00'", [false, false, false, true, true])]
+    #[case::never("day = TIMESTAMP '2024-06-15 12:30:00'", [false; 5])]
+    #[case::always("day != TIMESTAMP '2024-06-15 12:30:00'", [true; 5])]
+    #[case::utc("day > TIMESTAMP '2024-06-15 12:30:00Z'", [false, false, false, true, true])]
+    #[case::between(
+        "day BETWEEN TIMESTAMP '1969-12-30 12:00:00' AND TIMESTAMP '2024-06-15 12:30:00'",
+        [false, true, true, false, false]
+    )]
+    #[case::in_list(
+        "day IN (TIMESTAMP '2024-06-15 12:30:00', TIMESTAMP '2024-06-16 00:00:00')",
+        [false, false, false, true, false]
+    )]
+    #[case::explicit_cast(
+        "CAST(day AS TIMESTAMP(3)) > TIMESTAMP '2024-06-15 12:30:00'",
+        [false, false, false, true, true]
+    )]
+    // Operands that nanoseconds cannot hold.
+    #[case::last_day("day = TIMESTAMP '9999-12-31 00:00:00'", [false, false, false, false, true])]
+    #[case::before_last_day("day < TIMESTAMP '9999-12-31 00:00:00'", [true, true, true, true, false])]
+    #[case::late_in_list(
+        "day IN (TIMESTAMP '9999-12-31 00:00:00', TIMESTAMP '2024-06-16 00:00:00')",
+        [false, false, false, true, true]
+    )]
+    #[case::early("day >= TIMESTAMP '0001-01-01 12:00:00'", [false, true, true, true, true])]
+    fn date_columns_compare_exactly(
+        #[case] filter: &str,
+        #[case] expected: [bool; 5],
+        #[values(false, true)] date64: bool,
+    ) {
+        let batch = RecordBatch::try_from_iter(vec![("day", dates(date64))]).unwrap();
+        let planner = Planner::new(batch.schema());
+        let expr = planner.parse_filter(filter).unwrap();
+        let plan = planner.optimize_expr(expr.clone()).unwrap();
+        // Also prints the bound of a comparison that no row can meet.
+        assert!(!plan.to_string().contains("CAST"), "{plan}");
+
+        let mut expected = expected.map(Some).to_vec();
+        expected.push(None);
+        assert_eq!(evaluate(&planner, &batch, expr), expected, "{plan}");
+    }
+
+    /// Date64 values need not be midnight, and keep their time of day.
+    #[test]
+    fn date64_keeps_time_of_day() {
+        let noon: i64 = 19_889 * 86_400_000 + 43_200_000;
+        let day: ArrayRef = Arc::new(Date64Array::from(vec![noon - 1, noon, noon + 1]));
+        let batch = RecordBatch::try_from_iter(vec![("day", day)]).unwrap();
+        let planner = Planner::new(batch.schema());
+        for (op, expected) in [
+            (">", [false, false, true]),
+            ("=", [false, true, false]),
+            ("<=", [true, true, false]),
+        ] {
+            let filter = format!("day {op} TIMESTAMP '2024-06-15 12:00:00'");
+            let expr = planner.parse_filter(&filter).unwrap();
+            assert_eq!(
+                evaluate(&planner, &batch, expr),
+                expected.map(Some).to_vec(),
+                "{filter}"
+            );
+        }
     }
 
     /// Three-valued logic over `Option<bool>`.
