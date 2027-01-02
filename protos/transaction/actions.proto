@@ -40,10 +40,10 @@ package lance.transaction;
  *    instead takes `Committed` ids from a range an earlier commit reserved
  *    (`ReserveFragmentIds`, `ReserveRowIds`).
  *
- * 3. Schema changes are per field (`AddField` / `DropField` / `AlterField`),
- *    never a wholesale replacement, so disjoint edits commute. `AlterField`
- *    preserves the field id and makes each mutable facet an independent
- *    optional, so concurrent alters of different facets commute too.
+ * 3. Schema changes address individual fields, never a wholesale replacement,
+ *    so disjoint edits can commute. `AlterField` preserves the field id and
+ *    makes each mutable facet an independent optional, so concurrent alters
+ *    of different facets commute too.
  *
  * 4. Assertions carry only preconditions no post-image can reconstruct, e.g.
  *    the keys a merge-insert inserted (`AssertUniqueKeys`) or the cells an
@@ -172,6 +172,7 @@ message Action {
      */
     UpdateCompactedSsTables update_compacted_ss_tables = 11;
     // -- Schema (field-level; no wholesale SetSchema) --
+    MoveField move_field = 28;
     DropField drop_field = 12;
     AlterField alter_field = 13;
     // -- Index segments --
@@ -300,7 +301,8 @@ message AddDataFile {
 }
 
 /*
- * Mint a new schema field.
+ * Append a new field to its parent's children or to the top-level fields.
+ * A later MoveField can refer to the new field by its Local token.
  *
  * A struct/list column that introduces several fields is expressed as several
  * ordered AddField actions (parent before children, children referencing the
@@ -318,6 +320,26 @@ message AddField {
   optional FieldRef parent = 2;
   // Field definition; its `id` and `parent_id` are ignored (see `local`, `parent`).
   lance.file.Field def = 3;
+}
+
+/*
+ * Move a live field within the top-level fields or the children of a struct.
+ * For `after`, the anchor must be a different live field with the same parent.
+ * Either reference can name a committed field or one minted earlier in this
+ * operation. Reject moves within fixed-order child lists or inside packed
+ * structs. For the parent and its ancestors, rule out packing in live base
+ * and overlay columns even if the schema lacks a packing key. Remove the
+ * field before locating its destination. A missing position is invalid.
+ */
+message MoveField {
+  // Required field to move, together with its entire subtree.
+  FieldRef field = 1;
+  oneof position {
+    // Insert first among the field's siblings, including at the top level.
+    google.protobuf.Empty first = 2;
+    // Insert immediately after this sibling.
+    FieldRef after = 3;
+  }
 }
 
 /*
@@ -442,7 +464,9 @@ message ConfigUpdate {
   optional UpdateMap schema_metadata = 3;
   /*
    * Per-field metadata updates, keyed by Ref so a field minted in the same
-   * operation (Local) can receive metadata.
+   * operation (Local) can receive metadata. For each field id present in both
+   * the target snapshot and the resulting schema, preserve the metadata keys
+   * that decide how stored data decodes. The transaction spec lists them.
    */
   repeated FieldMetadata field_metadata = 4;
 
