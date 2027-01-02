@@ -138,41 +138,44 @@ impl PreFilter for EmptyOnFirstWaitFilter {
     }
 }
 
-/// `Storage` wrapper that gates reads on index files when `armed` is set.
+/// `Storage` wrapper that gates reads on the files `is_gated` picks when `armed` is set.
 #[derive(Debug)]
-struct GatedIndexReads {
+pub(super) struct GatedReads {
+    is_gated: fn(&ObjPath) -> bool,
     armed: Arc<AtomicBool>,
     hit_gate: Arc<Notify>,
     release: Arc<Semaphore>,
 }
 
-impl GatedIndexReads {
-    fn new() -> Self {
+impl GatedReads {
+    pub(super) fn new(is_gated: fn(&ObjPath) -> bool) -> Self {
         Self {
+            is_gated,
             armed: Arc::new(AtomicBool::new(false)),
             hit_gate: Arc::new(Notify::new()),
             release: Arc::new(Semaphore::new(0)),
         }
     }
 
-    fn arm(&self) {
+    pub(super) fn arm(&self) {
         self.armed.store(true, Ordering::Release);
     }
 
-    fn release_all(&self) {
+    pub(super) fn release_all(&self) {
         self.armed.store(false, Ordering::Release);
         self.release.close();
     }
 }
 
-impl BackendWrapper for GatedIndexReads {
+impl BackendWrapper for GatedReads {
     fn wrap(
         &self,
         _store_prefix: &str,
         original: Arc<dyn StorageBackend>,
     ) -> Arc<dyn StorageBackend> {
-        Arc::new(GatedIndexStore {
+        Arc::new(GatedStore {
             target: original,
+            is_gated: self.is_gated,
             armed: self.armed.clone(),
             hit_gate: self.hit_gate.clone(),
             release: self.release.clone(),
@@ -181,33 +184,31 @@ impl BackendWrapper for GatedIndexReads {
 }
 
 #[derive(Debug)]
-struct GatedIndexStore {
+struct GatedStore {
     target: Arc<dyn StorageBackend>,
+    is_gated: fn(&ObjPath) -> bool,
     armed: Arc<AtomicBool>,
     hit_gate: Arc<Notify>,
     release: Arc<Semaphore>,
 }
 
-impl GatedIndexStore {
+impl GatedStore {
     async fn maybe_wait(&self, location: &ObjPath) {
-        if self.armed.load(Ordering::Acquire)
-            && (location.as_ref().ends_with("index.idx")
-                || location.as_ref().ends_with("auxiliary.idx"))
-        {
+        if self.armed.load(Ordering::Acquire) && (self.is_gated)(location) {
             self.hit_gate.notify_waiters();
             let _ = self.release.acquire().await;
         }
     }
 }
 
-impl std::fmt::Display for GatedIndexStore {
+impl std::fmt::Display for GatedStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "GatedIndexStore")
+        write!(f, "GatedStore")
     }
 }
 
 #[async_trait]
-impl StorageBackend for GatedIndexStore {
+impl StorageBackend for GatedStore {
     async fn put_opts(
         &self,
         location: &ObjPath,
@@ -468,7 +469,9 @@ async fn hnsw_streaming_pending_empty_filter_counts_all_completed_probes() {
         .unwrap();
     let uuid = dataset.load_indices().await.unwrap()[0].uuid;
 
-    let gate = Arc::new(GatedIndexReads::new());
+    let gate = Arc::new(GatedReads::new(|location| {
+        location.as_ref().ends_with("index.idx") || location.as_ref().ends_with("auxiliary.idx")
+    }));
     let ds = DatasetBuilder::from_uri(dir.as_str())
         .with_read_params(ReadParams {
             store_params: Some(StorageParams {

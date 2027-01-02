@@ -30,7 +30,7 @@ use crate::index::DatasetIndexExt;
 use crate::index::vector::VectorIndexParams;
 use crate::session::{RequestPlannerConfig, Session};
 
-fn sum_metric_by_name(plan: &Arc<dyn ExecutionPlan>, metric_name: &str) -> usize {
+pub(super) fn sum_metric_by_name(plan: &Arc<dyn ExecutionPlan>, metric_name: &str) -> usize {
     let mut total = 0usize;
     if let Some(metrics) = plan.metrics() {
         for m in metrics.iter() {
