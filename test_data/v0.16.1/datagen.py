@@ -8,6 +8,7 @@ import struct
 import lance
 import numpy as np
 import pyarrow as pa
+from lance.file import LanceFileReader
 
 # To generate the test file, we should be running this version of lance.
 # 0.16.x was the last release whose IVF_HNSW_PQ builder wrote the legacy
@@ -59,3 +60,43 @@ for path in glob.glob(f"{name}/_indices/*/*.idx"):
         # `transposed` key.
         assert b'"num_bits":' in contents, path
         assert b"transposed" not in contents, path
+
+# 0.15.x and 0.16.x also wrote the legacy (unpartitioned) full-text index with
+# its token dictionary in hash map order instead of sorted by token.
+name = "legacy_fts_unsorted_tokens"
+num_rows = 60
+words = [
+    "zulu",
+    "mango",
+    "kiwi",
+    "delta",
+    "fox",
+    "golf",
+    "hotel",
+    "yak",
+    "lima",
+    "echo",
+]
+
+shutil.rmtree(name, ignore_errors=True)
+
+text = [
+    " ".join(words[(i * (k + 3)) % len(words)] for k in range(1 + i % 4))
+    for i in range(num_rows)
+]
+data = pa.table(
+    {
+        "id": pa.array(range(num_rows), pa.int32()),
+        "text": pa.array(text),
+    }
+)
+dataset = lance.write_dataset(data, name, max_rows_per_file=num_rows // 2)
+dataset.create_scalar_index("text", index_type="INVERTED")
+
+dataset = lance.dataset(name)
+assert len(dataset.get_fragments()) == 2
+(tokens_path,) = glob.glob(f"{name}/_indices/*/tokens.lance")
+tokens = LanceFileReader(tokens_path).read_all().to_table()["_token"].to_pylist()
+assert sorted(tokens) == sorted(words), tokens
+# The dictionary must be out of order: that is what this dataset covers.
+assert tokens != sorted(tokens), tokens
