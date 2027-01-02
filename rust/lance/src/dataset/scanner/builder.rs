@@ -468,6 +468,29 @@ impl Scanner {
         self
     }
 
+    /// Like [`Self::with_row_id_prefilter`], reusing a caller-owned
+    /// `Arc<RowAddrMask>` without copying or re-wrapping it.
+    ///
+    /// # Examples
+    ///
+    /// ```rust
+    /// # use std::sync::Arc;
+    /// # use lance::dataset::Dataset;
+    /// # use lance::dataset::scanner::{RowAddrMask, RowAddrTreeMap};
+    /// # async fn example(dataset: &Dataset) -> lance::Result<()> {
+    /// let shared = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter([0u64, 2, 4])));
+    /// let mut scanner = dataset.scan();
+    /// scanner.with_shared_row_id_prefilter(Arc::clone(&shared));
+    /// let batch = scanner.try_into_batch().await?;
+    /// # let _ = batch;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn with_shared_row_id_prefilter(&mut self, mask: Arc<RowAddrMask>) -> &mut Self {
+        self.external_row_mask = Some(mask);
+        self
+    }
+
     /// Deprecated name for [`Self::with_row_id_prefilter`].
     ///
     /// The mask remains in the dataset's `_rowid` domain, including stable logical IDs.

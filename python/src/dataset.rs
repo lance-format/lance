@@ -49,7 +49,7 @@ use lance::dataset::refs::{
 use lance::dataset::rowids::row_ids_to_row_addrs;
 use lance::dataset::scanner::{
     AggregateExpr, ColumnOrdering, DatasetRecordBatchStream, ExecutionStatsCallback, ExprFilter,
-    MaterializationStyle, OrderedIndexMode, RowAddrMask, RowAddrTreeMap, ScalarIndexPolicy,
+    MaterializationStyle, OrderedIndexMode, RowAddrTreeMap, ScalarIndexPolicy,
 };
 use lance::dataset::statistics::{DataStatistics, DatasetStatisticsExt};
 use lance::dataset::{
@@ -110,7 +110,8 @@ use crate::namespace::extract_namespace_arc;
 use crate::rowids::{extract_take_positions, extract_take_row_ids};
 use crate::rt;
 use crate::scanner::{
-    PyFullTextQuery, PySearchFilter, ScanStatistics, vector_query_params_from_dict,
+    PyFullTextQuery, PySearchFilter, ScanStatistics, resolve_row_addr_prefilter,
+    vector_query_params_from_dict,
 };
 use crate::schema::{LanceSchema, logical_schema_from_lance};
 use crate::session::Session;
@@ -1553,8 +1554,8 @@ impl Dataset {
         order_by: Option<Vec<PyLance<ColumnOrdering>>>,
         disable_scoring_autoprojection: Option<bool>,
         substrait_aggregate: Option<Vec<u8>>,
-        row_addr_allowlist: Option<Vec<u8>>,
-        row_addr_blocklist: Option<Vec<u8>>,
+        row_addr_allowlist: Option<&Bound<'_, PyAny>>,
+        row_addr_blocklist: Option<&Bound<'_, PyAny>>,
         minhash_query: Option<&Bound<PyDict>>,
         ordered_results: Option<bool>,
         ordered_index: Option<String>,
@@ -1723,17 +1724,13 @@ impl Dataset {
         if let Some(prefilter) = prefilter {
             scanner.prefilter(prefilter);
         }
-        // Serialized RowAddrTreeMap payloads rather than an object: a mask built by
-        // another extension module cannot hand over a Rust value, but both sides
-        // agree on this encoding. RowAddrMask::from_serialized_parts is the shared
-        // entry point, so no binding has to reimplement the allow/block combination.
-        if let Some(mask) = RowAddrMask::from_serialized_parts(
-            row_addr_allowlist.as_deref(),
-            row_addr_blocklist.as_deref(),
-        )
-        .infer_error()?
+        // Accept either serialized RowAddrTreeMap bytes (cross-extension wire
+        // format) or a pre-parsed zero-copy `RowAddrMask` (shares `Arc` via
+        // `with_shared_row_id_prefilter` with zero per-query deserialization).
+        if let Some(mask) =
+            resolve_row_addr_prefilter(self_.py(), row_addr_allowlist, row_addr_blocklist)?
         {
-            scanner.with_row_id_prefilter(mask);
+            scanner.with_shared_row_id_prefilter(mask);
         }
 
         scanner

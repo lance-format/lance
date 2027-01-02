@@ -803,6 +803,34 @@ async fn row_addr_mask_fts_search_only_allowed() {
     assert!(blocked.is_empty(), "block-mask must drop all FTS matches");
 }
 
+#[tokio::test]
+async fn test_shared_row_id_prefilter_reuses_arc() {
+    let test_ds = TestVectorDataset::new(LanceFileVersion::Stable, false)
+        .await
+        .unwrap();
+    let ds = &test_ds.dataset;
+    let all_ids = batch_row_ids(&ds.scan().with_row_id().try_into_batch().await.unwrap());
+    let expected: Vec<u64> = all_ids.iter().step_by(7).copied().collect();
+    let shared = Arc::new(RowAddrMask::from_allowed(RowAddrTreeMap::from_iter(
+        expected.iter().copied(),
+    )));
+
+    let mut scan1 = ds.scan();
+    scan1
+        .with_shared_row_id_prefilter(Arc::clone(&shared))
+        .with_row_id();
+    assert!(Arc::strong_count(&shared) >= 2);
+    let got1 = batch_row_ids(&scan1.try_into_batch().await.unwrap());
+    assert_eq!(got1, expected);
+
+    let mut scan2 = ds.scan();
+    scan2
+        .with_shared_row_id_prefilter(Arc::clone(&shared))
+        .with_row_id();
+    let got2 = batch_row_ids(&scan2.try_into_batch().await.unwrap());
+    assert_eq!(got2, expected);
+}
+
 #[rstest]
 #[tokio::test]
 async fn test_only_row_id(

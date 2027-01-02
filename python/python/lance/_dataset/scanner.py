@@ -35,6 +35,7 @@ from ..dependencies import pandas as pd
 from ..fragment import FragmentSlice, LanceFragment
 from ..lance import (
     PySearchFilter,
+    RowAddrMask,
     ScanStatistics,
     _AggregateSplitPlan,
     _format_field_path,
@@ -183,6 +184,9 @@ def _snapshot_scanner_builder(builder: "ScannerBuilder") -> Dict[str, Any]:
     def snapshot_value(key: str, value: Any) -> Any:
         if value is None or key == "_scan_stats_callback":
             # A bound callback must still notify the caller's original object.
+            return value
+        if isinstance(value, (bytes, RowAddrMask)):
+            # Immutable masks/bytes need no deepcopy on the per-query hot path.
             return value
         if key == "_fragments":
             return tuple(value)
@@ -1497,8 +1501,8 @@ class ScannerBuilder:
         self._search_filter = None
         self._substrait_filter = None
         self._prefilter = False
-        self._row_addr_allowlist: Optional[bytes] = None
-        self._row_addr_blocklist: Optional[bytes] = None
+        self._row_addr_allowlist: Optional[Union[bytes, RowAddrMask]] = None
+        self._row_addr_blocklist: Optional[Union[bytes, RowAddrMask]] = None
         self._late_materialization = None
         self._blob_handling = None
         self._offset = None
@@ -1726,18 +1730,16 @@ class ScannerBuilder:
 
     def row_addr_prefilter(
         self,
-        allowlist: Optional[bytes] = None,
-        blocklist: Optional[bytes] = None,
+        allowlist: Optional[Union[bytes, RowAddrMask]] = None,
+        blocklist: Optional[Union[bytes, RowAddrMask]] = None,
     ) -> ScannerBuilder:
         """Restrict the scan to an externally supplied set of row addresses.
 
-        allowlist / blocklist are serialized roaring treemaps over ``_rowid``
-        (``RowAddrTreeMap::serialize_into`` output); passing neither clears the
-        mask. Applied before KNN / BM25 ranking, so top-k is computed over the
-        surviving rows rather than filtered afterwards.
-
-        Bytes rather than an object so the mask can be produced by a different
-        extension module -- nothing Rust-typed crosses the boundary.
+        allowlist / blocklist accept either a pre-parsed zero-copy
+        :class:`~lance.RowAddrMask` or serialized roaring treemap bytes over
+        ``_rowid`` (``RowAddrTreeMap::serialize_into`` output); passing neither
+        clears the mask. Applied before KNN / BM25 ranking, so top-k is computed
+        over the surviving rows rather than filtered afterwards.
         """
         self._row_addr_allowlist = allowlist
         self._row_addr_blocklist = blocklist

@@ -103,6 +103,7 @@ from .lance import (
     LanceSchema,
     ManifestInfo,
     ReadSnapshot,
+    RowAddrMask,
     ScanStatistics,
     _Dataset,
     _write_dataset,
@@ -307,7 +308,9 @@ def _snapshot_scan_scope_defaults(
     return options
 
 
-def _explicit_scan_options(**options: Optional[bytes]) -> dict[str, bytes]:
+def _explicit_scan_options(
+    **options: Optional[Union[bytes, RowAddrMask]],
+) -> dict[str, Union[bytes, RowAddrMask]]:
     # Existing scanner overrides may supply their own masks or aggregate when
     # these keywords are absent. An empty byte string still needs validation.
     return {key: value for key, value in options.items() if value is not None}
@@ -995,8 +998,8 @@ class LanceDataset(pa.dataset.Dataset):
         builder: ScannerBuilder,
         *,
         override_nearest: bool = False,
-        row_addr_allowlist: Optional[bytes] = None,
-        row_addr_blocklist: Optional[bytes] = None,
+        row_addr_allowlist: Optional[Union[bytes, RowAddrMask]] = None,
+        row_addr_blocklist: Optional[Union[bytes, RowAddrMask]] = None,
     ):
         default_options = self._default_scan_options
         if default_options:
@@ -1063,8 +1066,8 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[Union[ColumnOrdering, str]]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
-        row_addr_allowlist: Optional[bytes] = None,
-        row_addr_blocklist: Optional[bytes] = None,
+        row_addr_allowlist: Optional[Union[bytes, RowAddrMask]] = None,
+        row_addr_blocklist: Optional[Union[bytes, RowAddrMask]] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
         substrait_aggregate: Optional[bytes] = None,
     ) -> LanceScanner:
@@ -1357,14 +1360,17 @@ class LanceDataset(pa.dataset.Dataset):
 
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
-        row_addr_allowlist: bytes, default None
-            Restrict the scan to logical ``_rowid`` values encoded with
-            :func:`lance.serialize_row_addrs` (``RowAddrTreeMap`` format). Applied
-            before KNN / BM25 ranking, so top-k is computed over the surviving rows
-            rather than filtered afterwards.
-        row_addr_blocklist: bytes, default None
+        row_addr_allowlist: bytes or RowAddrMask, default None
+            Restrict the scan to logical ``_rowid`` values. Accepts either a
+            pre-parsed zero-copy :class:`~lance.RowAddrMask` (recommended when
+            reusing the same mask across queries) or bytes encoded with
+            :func:`lance.serialize_row_addrs` (``RowAddrTreeMap`` format).
+            Applied before KNN / BM25 ranking, so top-k is computed over the
+            surviving rows rather than filtered afterwards.
+        row_addr_blocklist: bytes or RowAddrMask, default None
             Exclude these logical row IDs, even if they also appear in
-            ``row_addr_allowlist``. Both lists use the same encoding.
+            ``row_addr_allowlist``. Accepts either a blocklist
+            :class:`~lance.RowAddrMask` or serialized roaring treemap bytes.
         substrait_aggregate: bytes, default None
             Serialized Substrait plan rooted at an aggregate. Omit its input
             or use a table read that preserves the dataset's field positions.
@@ -1943,8 +1949,8 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
-        row_addr_allowlist: Optional[bytes] = None,
-        row_addr_blocklist: Optional[bytes] = None,
+        row_addr_allowlist: Optional[Union[bytes, RowAddrMask]] = None,
+        row_addr_blocklist: Optional[Union[bytes, RowAddrMask]] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
         substrait_aggregate: Optional[bytes] = None,
     ) -> pa.Table:
@@ -2078,11 +2084,13 @@ class LanceDataset(pa.dataset.Dataset):
 
             This parameter allows you to opt-in to the new behavior early, to avoid
             being subject to breaking changes in the future.
-        row_addr_allowlist: bytes, default None
-            Keep only the logical ``_rowid`` values encoded by
+        row_addr_allowlist: bytes or RowAddrMask, default None
+            Keep only the logical ``_rowid`` values given as a pre-parsed
+            :class:`~lance.RowAddrMask` or encoded by
             :func:`lance.serialize_row_addrs`. An empty set selects no rows.
-        row_addr_blocklist: bytes, default None
-            Exclude these encoded row IDs, including IDs in the allowlist.
+        row_addr_blocklist: bytes or RowAddrMask, default None
+            Exclude these logical row IDs, including IDs in the allowlist.
+            Accepts a blocklist :class:`~lance.RowAddrMask` or encoded bytes.
             An empty set excludes no rows.
         fragment_slices: iterable of FragmentSlice, default None
             Restrict the scan to physical row ranges. For split reads, pass
@@ -2165,8 +2173,8 @@ class LanceDataset(pa.dataset.Dataset):
         order_by: Optional[List[ColumnOrdering]] = None,
         disable_scoring_autoprojection: Optional[bool] = None,
         ordered_results: Optional[bool] = None,
-        row_addr_allowlist: Optional[bytes] = None,
-        row_addr_blocklist: Optional[bytes] = None,
+        row_addr_allowlist: Optional[Union[bytes, RowAddrMask]] = None,
+        row_addr_blocklist: Optional[Union[bytes, RowAddrMask]] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
         substrait_aggregate: Optional[bytes] = None,
         **kwargs,
@@ -2180,8 +2188,9 @@ class LanceDataset(pa.dataset.Dataset):
         ----------
         batch_size_bytes: int, optional
             Approximate byte target per scan batch.
-        row_addr_allowlist, row_addr_blocklist: bytes, optional
-            Include or exclude logical row IDs encoded with
+        row_addr_allowlist, row_addr_blocklist: bytes or RowAddrMask, optional
+            Include or exclude logical row IDs as a pre-parsed
+            :class:`~lance.RowAddrMask` or bytes encoded with
             :func:`lance.serialize_row_addrs`. See :meth:`to_table` for details.
         fragment_slices: iterable of FragmentSlice, default None
             Restrict the scan to physical row ranges. See :meth:`scanner` for
@@ -2842,8 +2851,8 @@ class LanceDataset(pa.dataset.Dataset):
         fast_search: Optional[bool] = None,
         include_deleted_rows: Optional[bool] = None,
         scan_stats_callback: Optional[Callable[[ScanStatistics], None]] = None,
-        row_addr_allowlist: Optional[bytes] = None,
-        row_addr_blocklist: Optional[bytes] = None,
+        row_addr_allowlist: Optional[Union[bytes, RowAddrMask]] = None,
+        row_addr_blocklist: Optional[Union[bytes, RowAddrMask]] = None,
         fragment_slices: Optional[Iterable[FragmentSlice]] = None,
         substrait_aggregate: Optional[bytes] = None,
         **kwargs,
