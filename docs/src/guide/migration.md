@@ -66,6 +66,20 @@ To recover, upgrade the writers, then rebuild the index with its original option
   behavior. This new optional field identifies IVF segments that can share
   partition selection. You don't need to rebuild existing vector indices.
 
+* `lance-tokenizer` tightened its `frostem` dependency to `~1.20260821.8`. Compared
+  to earlier `frostem` `1.20260804.x` releases (including Lance 11+ downstream
+  lockfiles), `1.20260821.8` updated French elision handling (`z'` is now stripped
+  during stemming, so `z'animaux` stems to `animal` instead of retaining `z'`) and
+  the Tamil stemmer. The remaining 16 supported languages, including English, are
+  unchanged.
+  Modern Lance 11+ full-text indices already record `posting_format_version` and are
+  intentionally outside the pre-11.0.0 automatic rebuild boundary, so
+  `optimize_indices()` keeps their existing postings. If you have a Lance 11+
+  stemmed French full-text index using a tokenizer that preserves apostrophes (such
+  as `raw` or `whitespace`) or a Lance 11+ stemmed Tamil full-text index built with
+  `frostem` `1.20260804.x`, rebuild it manually with
+  `create_scalar_index(..., replace=True)` using the original index options.
+
 * The `simple`, `code`, and `icu/split` full-text tokenizers now keep Unicode combining
   marks inside words. If your indexed text contains such marks, rebuild each affected
   partitioned index after upgrading. Index optimization retains the old word
@@ -406,6 +420,16 @@ C ABI v1 protocol retains `__lance_object_store_provider__()` and
   `claim_epoch`, or `commit_update` as appropriate for the operation.
 
 ## 11.0.0
+
+* Full-text search stemming switched from `rust-stemmers` (Snowball 2) to
+  `frostem` (Snowball 3), changing stems for some words in 14 of 18 languages
+  (for example, English `university`, `international`, `organic`, and `added`).
+  Existing stemmed full-text indexes created before Lance 11.0.0 log a runtime
+  warning on query and are automatically rebuilt from table rows during
+  ordinary `optimize_indices()`. You can also rebuild explicitly with
+  `create_scalar_index(..., replace=True)`. Pre-11.0.0 stemmed indexes that
+  were already remapped or optimized on Lance 11.0.0 through 16.x can no longer
+  be detected automatically and must be rebuilt manually with `replace=True`.
 
 * `document_granularity="list_element"` requires v3 reader capability,
   independently of the posting format. See

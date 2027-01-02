@@ -11,9 +11,10 @@ pub(crate) use selection::{
 
 use std::{
     any::Any,
-    collections::{BTreeMap, HashMap, VecDeque, hash_map::Entry},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::Entry},
     ops::Range,
-    sync::Arc,
+    str::FromStr,
+    sync::{Arc, LazyLock, Mutex},
 };
 
 use arrow_array::cast::AsArray;
@@ -44,14 +45,16 @@ use lance_index::scalar::inverted::builder::doc_file_path;
 use lance_index::scalar::inverted::is_inverted_details_type;
 use lance_index::scalar::inverted::{
     DELETED_FRAGMENTS_COL, DOCS_FILE, DocumentGranularity, FtsSearchMemory, FtsSearchResults,
-    INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexParams, InvertedIndexPlugin,
-    METADATA_FILE, NUM_TOKEN_COL, TOKENS_FILE, doc_index_storage_column, reserve_bytes,
+    INVERTED_ROW_ADDR_DOMAIN_VERSION, InvertedIndex, InvertedIndexBuilder, InvertedIndexParams,
+    InvertedIndexPlugin, InvertedListFormatVersion, METADATA_FILE, NUM_TOKEN_COL,
+    TOKEN_SET_FORMAT_KEY, TOKENS_FILE, TokenSetFormat, doc_index_storage_column, reserve_bytes,
 };
 use lance_index::scalar::lance_format::LanceIndexStore;
 use lance_index::scalar::registry::{ScalarIndexPlugin, VALUE_COLUMN_NAME};
 use lance_index::scalar::{
-    BatchRowIdRemapper, IndexFile, IndexReader, IndexStore, IndexWriter, OldIndexDataFilter,
-    RowIdRemapper, ScalarIndex, TrainingCriteria, TrainingOrdering, index_files_to_table,
+    BatchRowIdRemapper, CreatedIndex, IndexFile, IndexReader, IndexStore, IndexWriter,
+    OldIndexDataFilter, RowIdRemapper, ScalarIndex, TrainingCriteria, TrainingOrdering,
+    index_files_to_table,
 };
 use lance_table::format::IndexMetadata;
 use lance_table_runtime::TakeSelection;
@@ -1237,6 +1240,23 @@ pub(crate) fn has_blank_inverted_details(details: &prost_types::Any) -> bool {
                 .is_ok_and(|decoded| is_blank_inverted_details(&decoded)))
 }
 
+/// Legacy `posting_format_version` inferred by [`normalize_inverted_details`]
+/// when a pre-Lance-11 segment (`index_version < INVERTED_ROW_ADDR_DOMAIN_VERSION`)
+/// omits `posting_format_version`.
+///
+/// Single source of truth shared by normalization, partitioned remap, and
+/// single-segment promotion so provenance preservation cannot drift (notably
+/// `index_version == 0` -> posting format `1` for released Lance v0.36.0
+/// partitioned Arrow-token-set segments).
+pub(crate) fn inferred_legacy_posting_format_version(index_version: i32) -> Option<u32> {
+    match index_version {
+        0 | 1 => Some(1),
+        2 => Some(2),
+        3 => Some(3),
+        _ => None,
+    }
+}
+
 /// Fill legacy posting-format metadata while leaving protobuf-default row
 /// document granularity untouched.
 ///
@@ -1262,22 +1282,315 @@ pub(crate) fn normalize_inverted_details(
         )));
     }
     if details.posting_format_version.is_none() {
-        let posting_format_version = match index.index_version {
-            0 | 1 => 1,
-            2 => 2,
-            3 => 3,
-            _ => {
-                return Err(Error::invalid_input(format!(
-                    "FTS index '{}' is at index_version {} but records no \
-                     posting_format_version; from version {} the two are independent and \
-                     every writer records it",
-                    index.name, index.index_version, INVERTED_ROW_ADDR_DOMAIN_VERSION
-                )));
-            }
+        let Some(posting_format_version) =
+            inferred_legacy_posting_format_version(index.index_version)
+        else {
+            return Err(Error::invalid_input(format!(
+                "FTS index '{}' is at index_version {} but records no \
+                 posting_format_version; from version {} the two are independent and \
+                 every writer records it",
+                index.name, index.index_version, INVERTED_ROW_ADDR_DOMAIN_VERSION
+            )));
         };
         details.posting_format_version = Some(posting_format_version);
     }
     Ok(details)
+}
+
+/// Whether `meta`'s raw persisted `index_details` identifies a pre-Lance-11
+/// (`rust-stemmers`) FTS segment lacking `posting_format_version`:
+/// - Missing `index_details` (`None`) or blank `InvertedIndexDetails` only
+///   occurred in `<= v0.34.0` (`index_version == 0`); callers committing modern
+///   (`index_version > 0`) segments with omitted/default `InvertedIndexDetails`
+///   are not pre-11 legacy segments.
+/// - Populated `InvertedIndexDetails` with `posting_format_version == None`
+///   identifies every pre-11.0.0 (`v0.35.0`..`v10.0.0`) writer; every released
+///   Lance >=11.0.0 (`frostem`) writer populates `posting_format_version`.
+pub(crate) fn raw_inverted_details_missing_posting_format_version(
+    meta: &IndexMetadata,
+) -> Result<bool> {
+    let Some(details) = meta.index_details.as_ref() else {
+        return Ok(meta.index_version == 0);
+    };
+    if !is_inverted_details_type(&details.type_url) {
+        return Ok(false);
+    }
+    let raw = InvertedIndexDetails::decode(details.value.as_slice()).map_err(|err| {
+        Error::io(format!(
+            "failed to decode InvertedIndexDetails payload for index '{}': {err}",
+            meta.name
+        ))
+    })?;
+    if raw.posting_format_version.is_some() {
+        return Ok(false);
+    }
+    if is_blank_inverted_details(&raw) {
+        return Ok(meta.index_version == 0);
+    }
+    Ok(true)
+}
+
+/// Whether `meta` is an untouched pre-Lance-11 (`rust-stemmers`) stemmed FTS
+/// segment whose postings may disagree with the current (`frostem`) stemmer.
+///
+/// Zero-I/O fast path on all Lance >=11.0.0 segments (which record
+/// `posting_format_version = Some(...)`) and on non-inverted segments.
+pub(crate) async fn is_legacy_pre_frostem_stemmed_segment(
+    dataset: &Dataset,
+    column: &str,
+    meta: &IndexMetadata,
+) -> Result<bool> {
+    if let Some(details) = meta.index_details.as_ref() {
+        if !is_inverted_details_type(&details.type_url) {
+            return Ok(false);
+        }
+        let raw = InvertedIndexDetails::decode(details.value.as_slice()).map_err(|err| {
+            Error::io(format!(
+                "failed to decode InvertedIndexDetails payload for index '{}': {err}",
+                meta.name
+            ))
+        })?;
+        if raw.posting_format_version.is_some() {
+            return Ok(false);
+        }
+        if !is_blank_inverted_details(&raw) {
+            return Ok(raw.stem);
+        }
+        if meta.index_version != 0 {
+            return Ok(false);
+        }
+    } else if meta.index_version != 0 {
+        return Ok(false);
+    } else if let Some(field_id) = meta.keyed_field() {
+        // Avoid probing non-text/vector pre-details segments with scalar inference.
+        if resolve_fts_field_by_id(dataset.schema(), field_id, DocumentGranularity::Row).is_err()
+            && resolve_fts_field_by_id(dataset.schema(), field_id, DocumentGranularity::ListElement)
+                .is_err()
+        {
+            return Ok(false);
+        }
+    } else {
+        return Ok(false);
+    }
+
+    let fetched = fetch_index_details(dataset, column, meta).await?;
+    if !is_inverted_details_type(&fetched.type_url) {
+        return Ok(false);
+    }
+    let decoded = InvertedIndexDetails::decode(fetched.value.as_slice()).map_err(|err| {
+        Error::io(format!(
+            "failed to decode InvertedIndexDetails payload for index '{}': {err}",
+            meta.name
+        ))
+    })?;
+    Ok(decoded.stem)
+}
+
+/// Whether any segment in `segments` is an untouched pre-Lance-11
+/// (`rust-stemmers`) stemmed FTS segment.
+pub(crate) async fn index_has_legacy_pre_frostem_stemmed_segments(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+) -> Result<bool> {
+    for segment in segments {
+        if !raw_inverted_details_missing_posting_format_version(segment)? {
+            continue;
+        }
+        let Some(field_id) = segment.keyed_field() else {
+            continue;
+        };
+        let Ok(field_path) = dataset.schema().field_path(field_id) else {
+            continue;
+        };
+        if is_legacy_pre_frostem_stemmed_segment(dataset, &field_path, segment).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Reject committing a set of coexisting FTS segments that mix untouched
+/// pre-Lance-11 (`rust-stemmers`) stemmed segments with modern Lance >=11.0.0
+/// (`frostem`) stemmed segments.
+pub(crate) async fn reject_mixed_stemmer_epoch_segments(
+    dataset: &Dataset,
+    segments: &[&IndexMetadata],
+) -> Result<()> {
+    if segments.len() <= 1 {
+        return Ok(());
+    }
+    let mut legacy_candidates = Vec::new();
+    let mut modern_candidates = Vec::new();
+    for &segment in segments {
+        if let Some(details) = segment.index_details.as_ref() {
+            if !is_inverted_details_type(&details.type_url) {
+                continue;
+            }
+            let raw = InvertedIndexDetails::decode(details.value.as_slice()).map_err(|err| {
+                Error::io(format!(
+                    "failed to decode InvertedIndexDetails payload for index '{}': {err}",
+                    segment.name
+                ))
+            })?;
+            if raw.posting_format_version.is_some()
+                || (is_blank_inverted_details(&raw) && segment.index_version != 0)
+            {
+                modern_candidates.push((segment, raw));
+            } else {
+                legacy_candidates.push(segment);
+            }
+        } else if segment.index_version == 0 {
+            legacy_candidates.push(segment);
+        } else {
+            modern_candidates.push((segment, InvertedIndexDetails::default()));
+        }
+    }
+    if legacy_candidates.is_empty() || modern_candidates.is_empty() {
+        return Ok(());
+    }
+
+    let mut has_legacy_stemmed = false;
+    for segment in legacy_candidates {
+        let Some(field_id) = segment.keyed_field() else {
+            continue;
+        };
+        let Ok(field_path) = dataset.schema().field_path(field_id) else {
+            continue;
+        };
+        if is_legacy_pre_frostem_stemmed_segment(dataset, &field_path, segment).await? {
+            has_legacy_stemmed = true;
+            break;
+        }
+    }
+    if !has_legacy_stemmed {
+        return Ok(());
+    }
+
+    let mut has_modern_stemmed = false;
+    for (segment, raw) in modern_candidates {
+        if !is_blank_inverted_details(&raw) {
+            if raw.stem {
+                has_modern_stemmed = true;
+                break;
+            }
+            continue;
+        }
+        let Some(field_id) = segment.keyed_field() else {
+            continue;
+        };
+        let Ok(field_path) = dataset.schema().field_path(field_id) else {
+            continue;
+        };
+        let fetched = fetch_index_details(dataset, &field_path, segment).await?;
+        if is_inverted_details_type(&fetched.type_url) {
+            let decoded = InvertedIndexDetails::decode(fetched.value.as_slice())?;
+            if decoded.stem {
+                has_modern_stemmed = true;
+                break;
+            }
+        }
+    }
+
+    if has_modern_stemmed {
+        return Err(Error::invalid_input(format!(
+            "Cannot commit FTS index '{}' mixing pre-Lance-11 (rust-stemmers) stemmed segments \
+             with Lance >=11.0.0 (frostem) stemmed segments. Rebuild the index via \
+             optimize_indices() or create_index(..., replace=True).",
+            segments[0].name
+        )));
+    }
+    Ok(())
+}
+
+/// Bounded per-process set of legacy pre-frostem segment UUIDs that have
+/// already logged a query-path warning. Kept strictly separate from
+/// maintenance and MemWAL writer logging so non-query operations never
+/// suppress the query warning.
+const MAX_WARNED_LEGACY_STEMMER_SEGMENTS: usize = 1024;
+static WARNED_LEGACY_STEMMER_QUERY_SEGMENTS: LazyLock<Mutex<HashSet<Uuid>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Emit a once-per-segment query-path warning for a pre-Lance-11
+/// (`rust-stemmers`) stemmed FTS segment.
+pub(crate) fn warn_legacy_pre_frostem_segment_for_query(segment: &IndexMetadata, column: &str) {
+    let should_warn = {
+        let mut warned = WARNED_LEGACY_STEMMER_QUERY_SEGMENTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if warned.contains(&segment.uuid) {
+            false
+        } else {
+            if warned.len() >= MAX_WARNED_LEGACY_STEMMER_SEGMENTS {
+                warned.clear();
+            }
+            warned.insert(segment.uuid);
+            true
+        }
+    };
+    if should_warn {
+        log::warn!(
+            "Full-text index '{}' (segment {}, column '{}') was built before Lance 11.0.0 \
+             using rust-stemmers (Snowball 2), while Lance >=11.0.0 uses frostem (Snowball 3). \
+             Stemmed queries may miss older documents for affected words (e.g. 'university', \
+             'international', 'organic', 'added'). Run optimize_indices() (automatic full \
+             rebuild) or create_index(..., replace=True) to restore full recall.",
+            segment.name,
+            segment.uuid,
+            column,
+        );
+    }
+}
+
+/// Zero-I/O query-path helper when `resolved_details` has already been fetched
+/// for `segment`.
+pub(crate) fn warn_if_legacy_pre_frostem_segment_for_query(
+    segment: &IndexMetadata,
+    column: &str,
+    resolved_details: &prost_types::Any,
+) -> Result<()> {
+    if !is_inverted_details_type(&resolved_details.type_url) {
+        return Ok(());
+    }
+    if !raw_inverted_details_missing_posting_format_version(segment)? {
+        return Ok(());
+    }
+    let decoded =
+        InvertedIndexDetails::decode(resolved_details.value.as_slice()).map_err(|err| {
+            Error::io(format!(
+                "failed to decode InvertedIndexDetails payload for index '{}': {err}",
+                segment.name
+            ))
+        })?;
+    if decoded.stem {
+        warn_legacy_pre_frostem_segment_for_query(segment, column);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_pre_frostem_query_warned_for_test(uuid: &Uuid) -> bool {
+    WARNED_LEGACY_STEMMER_QUERY_SEGMENTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(uuid)
+}
+
+/// Preserve `posting_format_version = None` on a remapped or promoted legacy
+/// stemmed segment ONLY when its output `index_version` infers the exact same
+/// `posting_format_version` via [`inferred_legacy_posting_format_version`].
+/// Unstemmed segments have no stemmer provenance to preserve.
+pub(crate) fn maybe_preserve_legacy_posting_format_provenance(
+    source_missing_posting_format_version: bool,
+    output_index_version: i32,
+    details: &mut InvertedIndexDetails,
+) {
+    if source_missing_posting_format_version
+        && details.stem
+        && let Some(expected_pfv) = inferred_legacy_posting_format_version(output_index_version)
+        && details.posting_format_version == Some(expected_pfv)
+    {
+        details.posting_format_version = None;
+    }
 }
 
 /// Build an empty update stream for the inverted merge API.
@@ -1353,7 +1666,7 @@ pub(crate) fn validate_segment_root(
 async fn promote_segment(
     dataset: &Dataset,
     segment: &IndexMetadata,
-    details: InvertedIndexDetails,
+    mut details: InvertedIndexDetails,
 ) -> Result<IndexMetadata> {
     let store = LanceIndexStore::from_dataset_for_existing(dataset, segment).await?;
     let mut files = index_files_to_table(store.list_files_with_sizes().await?);
@@ -1376,6 +1689,11 @@ async fn promote_segment(
         }
     }
     files.retain(|file| file.path != crate::index::provenance::STAGED_COVERAGE_FILE);
+    maybe_preserve_legacy_posting_format_provenance(
+        raw_inverted_details_missing_posting_format_version(segment)?,
+        segment.index_version,
+        &mut details,
+    );
     let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
         Error::io(format!(
             "failed to encode InvertedIndexDetails payload: {error}"
@@ -2135,6 +2453,56 @@ pub(crate) async fn load_segment_training_params(
         .map_err(open_error)
 }
 
+/// Read the `TokenSetFormat` recorded in `metadata.lance` for a partitioned
+/// FTS segment.
+///
+/// Returns `Ok(None)` only when `metadata.lance` cannot be opened and a legacy
+/// root `tokens.lance` file is readable (unpartitioned `<= v0.34.0` layout);
+/// all other I/O or decode errors propagate so transient metadata failures
+/// never silently downgrade a partitioned `v0` Arrow segment to FST.
+pub(crate) async fn read_partitioned_token_set_format(
+    store: &dyn IndexStore,
+) -> Result<Option<TokenSetFormat>> {
+    let Some(meta) = read_fts_segment_metadata(store).await? else {
+        return Ok(None);
+    };
+    let token_set_format = meta
+        .base_schema
+        .metadata
+        .get(TOKEN_SET_FORMAT_KEY)
+        .map(|name| TokenSetFormat::from_str(name))
+        .transpose()?
+        .unwrap_or(TokenSetFormat::Arrow);
+    Ok(Some(token_set_format))
+}
+
+/// Whether `build_from_rows` should preserve a partitioned version-0
+/// `TokenSetFormat::Arrow` layout (e.g. Lance v0.36.0) so older readers that
+/// only understand Arrow token tables remain able to query the rebuilt segment.
+async fn should_preserve_partitioned_v0_arrow_layout(
+    dataset: &Dataset,
+    resolved: &ResolvedFtsField,
+    reference: &IndexMetadata,
+    params: &InvertedIndexParams,
+) -> Result<bool> {
+    if reference.index_version != 0
+        || dataset.manifest.uses_stable_row_ids()
+        || !reference.covering_fields.is_empty()
+        || resolved.document_granularity != DocumentGranularity::Row
+        || params.resolved_format_version() != InvertedListFormatVersion::V1
+    {
+        return Ok(false);
+    }
+    let open_error = |err| segment_open_error(reference, &resolved.canonical_path, err);
+    let store = LanceIndexStore::from_dataset_for_existing(dataset, reference)
+        .await
+        .map_err(open_error)?;
+    Ok(read_partitioned_token_set_format(&store)
+        .await
+        .map_err(open_error)?
+        == Some(TokenSetFormat::Arrow))
+}
+
 /// Train an FTS delta or rebuild directly from rows without loading any postings.
 pub(in crate::index) async fn build_from_rows(
     dataset: &Dataset,
@@ -2151,15 +2519,38 @@ pub(in crate::index) async fn build_from_rows(
         resolved.document_granularity,
     )
     .await?;
+    let preserve_v0_arrow =
+        should_preserve_partitioned_v0_arrow_layout(dataset, resolved, reference, &params).await?;
+    let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
+    let data =
+        super::load_fts_training_data(dataset, resolved, &criteria, rows, true, None, &params)
+            .await?;
+    if preserve_v0_arrow {
+        params.validate_format_version()?;
+        let details = InvertedIndexDetails::try_from(&params)?;
+        let store = LanceIndexStore::from_dataset_for_new(dataset, &uuid)?;
+        let mut builder = InvertedIndexBuilder::new(params)
+            .with_progress(progress)
+            .with_token_set_format(TokenSetFormat::Arrow)
+            .at_index_version(0);
+        let files = builder.update(data, &store, None).await?;
+        let details_any = prost_types::Any::from_msg(&details).map_err(|error| {
+            Error::io(format!(
+                "failed to encode InvertedIndexDetails payload: {error}"
+            ))
+        })?;
+        let created = CreatedIndex {
+            index_details: details_any,
+            index_version: 0,
+            files,
+        };
+        return Ok(super::BuiltScalarIndex::from_created(created, &store));
+    }
     let training_params = covering_training_params(
         dataset,
         crate::index::create::scalar_params_from_inverted(&params)?,
         &reference.covering_fields,
     )?;
-    let criteria = TrainingCriteria::new(TrainingOrdering::None).with_row_addr();
-    let data =
-        super::load_fts_training_data(dataset, resolved, &criteria, rows, true, None, &params)
-            .await?;
     super::build_scalar_index(
         dataset,
         &resolved.canonical_path,
@@ -2246,6 +2637,17 @@ pub(in crate::index) async fn merge_postings(
     progress: Arc<dyn IndexBuildProgress>,
 ) -> Result<lance_index::scalar::CreatedIndex> {
     let segments = merge.segments();
+    for segment in segments {
+        if is_legacy_pre_frostem_stemmed_segment(dataset, merge.field_path(), segment).await? {
+            return Err(Error::invalid_input(format!(
+                "Cannot merge FTS segment {} of index '{}' because it was built before Lance \
+                 11.0.0 with rust-stemmers (Snowball 2); merging would either mix Snowball 2 and \
+                 Snowball 3 (frostem) postings or erase legacy stemmer provenance. Rebuild the \
+                 index via optimize_indices() or create_index(..., replace=True).",
+                segment.uuid, segment.name
+            )));
+        }
+    }
     let details =
         common_segment_details(dataset, merge.field_path(), segments.iter().copied()).await?;
     let document_granularity = details.document_granularity.try_into()?;

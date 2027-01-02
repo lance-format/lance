@@ -243,6 +243,24 @@ async fn plan_upgrades(
     let Some(first) = units.first().map(|unit| unit.segments[0]) else {
         return Ok(());
     };
+    if super::super::scalar::inverted::index_has_legacy_pre_frostem_stemmed_segments(
+        dataset, segments,
+    )
+    .await?
+        && (units.len() > 1 || units[0].segments.len() != segments.len())
+    {
+        let message = format!(
+            "FTS index '{}' contains pre-Lance-11 (rust-stemmers) stemmed segments and cannot \
+             be partially upgraded without mixing Snowball 2 and Snowball 3 (frostem) postings; \
+             run ordinary optimize_indices() or create_index(..., replace=True)",
+            first.name
+        );
+        if named {
+            return Err(Error::not_supported(message));
+        }
+        log::warn!("Skipping upgrade of index '{}': {message}", first.name);
+        return Ok(());
+    }
     let (field_path, _) = index_field_path(dataset, first).await?;
     for unit in &units {
         let segment = unit.segments[0];
