@@ -125,6 +125,22 @@ def test_download_lindera_fails_when_build_fails(tmp_path, fake_lindera, monkeyp
     assert not (tmp_path / "lindera" / "ko-dic" / "config.yml").exists()
 
 
+def test_download_jieba_keeps_dict_on_http_error(tmp_path, fake_lindera, capsys):
+    dict_path = tmp_path / "jieba" / "default" / "dict.txt"
+    dict_path.parent.mkdir(parents=True)
+    dict_path.write_bytes(b"good dictionary")
+    url = (
+        "https://github.com/messense/jieba-rs/raw/refs/heads/main/jieba/src/data/"
+        "dict.txt"
+    )
+    fake_lindera["responses"][url] = _Response(b"not found", status=404)
+
+    download.download_jieba()
+
+    assert dict_path.read_bytes() == b"good dictionary"
+    assert "Download jieba language model failed" in capsys.readouterr().out
+
+
 def test_download_lindera_rejects_unknown_model(fake_lindera):
     with pytest.raises(Exception, match="not supported"):
         download.download_lindera("cc-cedict")
