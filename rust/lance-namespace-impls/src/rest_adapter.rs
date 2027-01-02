@@ -3962,6 +3962,80 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn test_merge_insert_declared_missing_key() {
+            use lance_namespace::LanceNamespace;
+
+            let fixture = RestServerFixture::new().await;
+            let table_id = vec!["declared".to_string()];
+            fixture
+                .namespace
+                .declare_table(DeclareTableRequest {
+                    id: Some(table_id.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+
+            let endpoint = format!(
+                "{}/v1/table/declared/merge_insert?on=region&on=id&when_not_matched_insert_all=true",
+                url(&fixture.server_handle)
+            );
+            let batch =
+                arrow::array::record_batch!(("id", Int32, [1, 2]), ("score", Int32, [10, 20]))
+                    .unwrap();
+            let mut ipc = Vec::new();
+            {
+                let mut writer =
+                    arrow::ipc::writer::StreamWriter::try_new(&mut ipc, &batch.schema()).unwrap();
+                writer.write(&batch).unwrap();
+                writer.finish().unwrap();
+            }
+            let response = reqwest::Client::new()
+                .post(&endpoint)
+                .body(ipc)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            assert!(response.text().await.unwrap().contains("region"));
+
+            let description = fixture
+                .namespace
+                .describe_table(DescribeTableRequest {
+                    id: Some(table_id.clone()),
+                    check_declared: Some(true),
+                    load_detailed_metadata: Some(true),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(description.is_only_declared, Some(true));
+            assert_eq!(description.version, None);
+
+            let valid = create_composite_key_arrow_data(&[("us", 1, "a")]);
+            let response = reqwest::Client::new()
+                .post(&endpoint)
+                .body(valid)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let result: MergeInsertIntoTableResponse = response.json().await.unwrap();
+            assert_eq!(result.num_inserted_rows, Some(1));
+            assert_eq!(result.version, Some(1));
+            let count = fixture
+                .namespace
+                .count_table_rows(CountTableRowsRequest {
+                    id: Some(table_id.clone()),
+                    predicate: Some("region = 'us' AND id = 1 AND value = 'a'".to_string()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn test_insert_into_table_returns_row_count_and_version() {
             use lance_namespace::LanceNamespace;
 
