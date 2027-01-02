@@ -670,12 +670,18 @@ impl FragmentScanner {
 
                     let batch_size = batch_sizes[batch_id];
                     let has_some_nulls = null_count > 0 && null_count < batch_size as i64;
-                    if has_some_nulls && min_value == max_value {
+                    let values = if field.data_type().is_floating() {
+                        // The writer leaves NaN out of the bounds and does not record that
+                        // it did, so a page can hold NaN outside of them. Only the null
+                        // count can be relied on.
+                        Interval::make_unbounded(&field.data_type()).unwrap()
+                    } else if has_some_nulls && min_value == max_value {
                         // DataFusion replaces a column whose bounds are equal with that
                         // value, although the interval says that some rows are null.
                         continue;
-                    }
-                    let values = Interval::try_new(min_value, max_value).unwrap();
+                    } else {
+                        Interval::try_new(min_value, max_value).unwrap()
+                    };
                     let interval = match (null_count, batch_size) {
                         (0, _) => NullableInterval::NotNull { values },
                         (null_count, batch_size) if null_count == batch_size as i64 => NullableInterval::Null { datatype: field.data_type() },
@@ -1191,6 +1197,52 @@ mod test {
         dataset.delete("s IS NOT NULL").await.unwrap();
         let kept = dataset.scan().try_into_batch().await.unwrap();
         assert_eq!(kept["id"].as_primitive::<Int32Type>().values(), &[1, 4]);
+    }
+
+    #[tokio::test]
+    async fn test_filter_page_with_nan() {
+        // NaN is not part of the page statistics. In the first page every other value
+        // is the same.
+        let batch = arrow_array::record_batch!(
+            ("id", Int32, [0, 1, 2, 3, 4, 5]),
+            ("x", Float64, [1.0, f64::NAN, 1.0, 2.0, 3.0, f64::NAN])
+        )
+        .unwrap();
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new(vec![Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_group: 3,
+                data_storage_version: Some(LanceFileVersion::Legacy),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let mut failures = Vec::new();
+        for (filter, expected) in [
+            ("x = 1.0", vec![0, 2]),
+            ("x != 1.0", vec![1, 3, 4, 5]),
+            ("x < 10.0", vec![0, 2, 3, 4]),
+            ("x > 5.0", vec![1, 5]),
+            ("isnan(x)", vec![1, 5]),
+            ("NOT isnan(x)", vec![0, 2, 3, 4]),
+            ("x IS NOT NULL", vec![0, 1, 2, 3, 4, 5]),
+        ] {
+            let mut scan = dataset.scan();
+            scan.filter(filter).unwrap();
+            let result = scan.try_into_batch().await.unwrap();
+            let ids = result["id"].as_primitive::<Int32Type>().values().to_vec();
+            if ids != expected {
+                failures.push((filter, ids, expected));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+
+        dataset.delete("x < 10.0").await.unwrap();
+        let kept = dataset.scan().try_into_batch().await.unwrap();
+        assert_eq!(kept["id"].as_primitive::<Int32Type>().values(), &[1, 5]);
     }
 
     #[tokio::test]
