@@ -1074,7 +1074,7 @@ async fn carry_under_workload(seed: u64) -> u64 {
     };
     let sources = segments.clone();
     let remap = remap_and_verify_coverage(
-        &latest,
+        &mut History::new(&latest).await.unwrap(),
         "val_idx",
         &frag_reuse_index,
         &mut segments,
@@ -2246,6 +2246,26 @@ async fn test_fresh_fragments_bounds_peak_snapshots_across_independent_rewrites_
         );
         assert_eq!(history.snapshots.len(), 1);
     }
+
+    // With a missing build and no registered sources, looking up each
+    // pre-rewrite listing must not keep a full manifest per attempt.
+    let mut history = History::new(&table).await.unwrap();
+    history.retained.retain(|&version| version != 1);
+    let sources = (0..initial_count as u32)
+        .map(|id| IndexMetadata {
+            uuid: Uuid::new_v4(),
+            fragment_bitmap: Some(RoaringBitmap::from_iter([id])),
+            ..segment.clone()
+        })
+        .collect::<Vec<_>>();
+    let (retained, rescan) =
+        merge_fragment_claims(&mut history, &reuse, &sources, &sources, &outputs)
+            .await
+            .unwrap();
+    assert!(retained.iter().all(RoaringBitmap::is_empty));
+    assert!(rescan.is_empty());
+    assert!(history.peak_snapshots <= 3, "{}", history.peak_snapshots);
+    assert_eq!(history.snapshots.len(), 1);
 }
 
 #[rstest::rstest]
@@ -3614,6 +3634,7 @@ async fn test_coverage_record_file_checks_are_bounded() {
         &record,
         snapshot.clone(),
         None,
+        None,
     )
     .await
     .unwrap();
@@ -3636,7 +3657,8 @@ async fn test_coverage_record_file_checks_are_bounded() {
         .await
         .unwrap();
     let after_change =
-        receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None).await;
+        receipt::validate_staged_coverage_record(&dataset, &segment, &record, snapshot, None, None)
+            .await;
     assert!(!matches!(after_change, Ok(Some(_))));
 }
 
@@ -4385,6 +4407,31 @@ async fn test_a_coverage_walk_starts_again_for_other_indexed_fields() {
         .await
         .unwrap();
     assert_eq!(unverified, RoaringBitmap::from_iter([0]));
+}
+
+#[tokio::test]
+async fn test_a_coverage_walk_rechecks_a_new_build_receipt() {
+    let test_dir = TempStrDir::default();
+    let (mut writer, segment) = segment_without_record(&test_dir, "vector").await;
+    let built = writer.clone();
+    writer.append(id_vector_rows(), None).await.unwrap();
+    let wider = IndexMetadata {
+        fragment_bitmap: Some(RoaringBitmap::from_iter([0, 1])),
+        ..segment.clone()
+    };
+    let walks = CoverageWalks::default();
+    // Without a receipt this could be a merge stamped with the oldest input version.
+    let unverified = unverified_staged_coverage(&writer, &wider, Some(&walks))
+        .await
+        .unwrap();
+    assert!(unverified.is_empty());
+
+    // A direct build receipt rules out the later append, even on a retry.
+    record_built_coverage(&built, &segment).await.unwrap();
+    let unverified = unverified_staged_coverage(&writer, &wider, Some(&walks))
+        .await
+        .unwrap();
+    assert_eq!(unverified, RoaringBitmap::from_iter([1]));
 }
 
 /// A walk that went past a version cannot answer for it.

@@ -506,6 +506,112 @@ async fn test_compaction_selected_remapper_boundaries(
         assert_vector_index_coverage(&dataset).await;
     }
 }
+
+#[rstest]
+#[tokio::test]
+async fn test_unrecoverable_compaction_boundary_after_build_cleanup(
+    #[values(false, true)] stable_ids: bool,
+) {
+    let dir = TempStrDir::default();
+    let mut dataset = lance_datagen::gen_batch()
+        .col(
+            "vec",
+            lance_datagen::array::rand_vec::<Float32Type>(Dimension::from(4)),
+        )
+        .into_dataset_with_params(
+            dir.as_str(),
+            FragmentCount::from(2),
+            FragmentRowCount::from(8),
+            Some(WriteParams {
+                enable_stable_row_ids: stable_ids,
+                max_rows_per_file: 8,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+    if stable_ids {
+        crate::index::vector::ivf::v2::tests::create_row_id_domain_vector_index(
+            &mut dataset,
+            "vec",
+            "vec_idx",
+        )
+        .await;
+    } else {
+        let params = VectorIndexParams::ivf_flat(1, DistanceType::L2);
+        dataset
+            .create_index(
+                &["vec"],
+                IndexType::Vector,
+                Some("vec_idx".into()),
+                &params,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+    let mut index = load_all_indices(&dataset).await.unwrap()[0].clone();
+    let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
+        .versions(vec![index.dataset_version])
+        .unwrap()
+        .build();
+    dataset.cleanup_with_policy(policy).await.unwrap();
+    index.fragment_bitmap = None;
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, vec![index]).await;
+    let dataset = Dataset::open(dir.as_str()).await.unwrap();
+    let error = plan_compaction(&dataset, &CompactionOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::NotSupported { .. }), "{error}");
+    let reason = if stable_ids {
+        "stable row IDs"
+    } else {
+        "without its bitmap"
+    };
+    assert!(error.to_string().contains(reason), "{error}");
+}
+
+#[tokio::test]
+async fn test_legacy_compaction_boundary_after_build_cleanup() {
+    let dir =
+        crate::utils::test::copy_test_data_to_tmp("v0.21.0/bad_index_fragment_bitmap").unwrap();
+    let mut dataset = Dataset::open(&dir.path_str()).await.unwrap();
+    // Keep the original segment alone. Its files cover the first fragment,
+    // while the second was appended after the (now removed) build version.
+    let mut index = load_all_indices(&dataset).await.unwrap()[0].clone();
+    assert!(matches!(
+        dataset.checkout_version(index.dataset_version).await,
+        Err(crate::Error::DatasetNotFound { .. }
+            | crate::Error::NotFound { .. }
+            | crate::Error::VersionNotFound { .. })
+    ));
+    index.fragment_bitmap = None;
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, vec![index]).await;
+    assert!(
+        load_all_indices(&dataset).await.unwrap()[0]
+            .fragment_bitmap
+            .is_none()
+    );
+    let options = CompactionOptions {
+        target_rows_per_fragment: 10_000,
+        ..Default::default()
+    };
+    let plan = plan_compaction(&dataset, &options).await.unwrap();
+    assert_eq!(
+        plan.num_tasks(),
+        0,
+        "the group would cross the segment boundary"
+    );
+    crate::index::frag_reuse_reader::tests::persist_fixture(&mut dataset, vec![]).await;
+    assert_eq!(
+        plan_compaction(&dataset, &options)
+            .await
+            .unwrap()
+            .num_tasks(),
+        1
+    );
+}
+
 #[rstest]
 #[case::noop(1)]
 #[case::rewrite(10_000)]

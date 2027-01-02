@@ -154,10 +154,14 @@ async fn test_fts_rejects_missing_posting_at_build_version() {
 }
 
 #[rstest]
-#[case::build_version(false)]
-#[case::newer_version(true)]
+#[case::build_version(false, false)]
+#[case::newer_version(true, false)]
+#[case::after_build_cleanup(true, true)]
 #[tokio::test]
-async fn test_proven_fts_rejects_same_size_file_replacement(#[case] advance_version: bool) {
+async fn test_proven_fts_rejects_same_size_file_replacement(
+    #[case] advance_version: bool,
+    #[case] clean_build: bool,
+) {
     let dir = TempStrDir::default();
     let mut build = write_staged_publication_fixture(dir.as_str()).await;
     let segment = stage_fts_fragment(&mut build, 0).await;
@@ -168,12 +172,19 @@ async fn test_proven_fts_rejects_same_size_file_replacement(#[case] advance_vers
     bytes[0] ^= 1;
     store.put(&path, &bytes).await.unwrap();
 
-    // Keep every version, so contiguous history cannot mask a known file change.
     if advance_version {
         build
             .update_config([("test_proven_fts", "retained")])
             .await
             .unwrap();
+    }
+    if clean_build {
+        let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
+            .versions(vec![segment.dataset_version])
+            .unwrap()
+            .build();
+        build.cleanup_with_policy(policy).await.unwrap();
+        build = Dataset::open(dir.as_str()).await.unwrap();
     }
     let error = build
         .commit_existing_index_segments("text_idx", "text", vec![segment])
@@ -280,19 +291,51 @@ async fn test_fts_without_file_identity_cannot_restore_v0_staged_coverage() {
     assert!(indices[0].fragment_bitmap.as_ref().unwrap().is_empty());
 }
 
+#[rstest]
+#[case::intervening_version(false, false)]
+#[case::build_version(true, false)]
+#[case::old_receipt(true, true)]
 #[tokio::test]
-async fn test_publish_staged_btree_from_latest_after_config_cleanup() {
+async fn test_publish_staged_btree_from_latest_after_config_cleanup(
+    #[case] clean_build: bool,
+    #[case] old_receipt: bool,
+) {
     let dir = TempStrDir::default();
     let mut build = write_staged_publication_fixture(dir.as_str()).await;
     let params = ScalarIndexParams::for_builtin(BuiltinIndexType::BTree);
-    let segment = CreateIndexBuilder::new(&mut build, &["id"], IndexType::BTree, &params)
+    let mut segment = CreateIndexBuilder::new(&mut build, &["id"], IndexType::BTree, &params)
         .name("id_idx".to_owned())
         .execute_uncommitted()
         .await
         .unwrap();
     let segment_uuid = segment.uuid;
-    let expected = build.fragment_bitmap().as_ref().clone();
+    let mut expected = build.fragment_bitmap().as_ref().clone();
+    if old_receipt {
+        let path = build
+            .indices_dir()
+            .join(segment_uuid.to_string())
+            .join(STAGED_COVERAGE_FILE);
+        let store = &build.table_state.storage;
+        let mut record: serde_json::Value =
+            serde_json::from_slice(&store.read_one_all(&path).await.unwrap()).unwrap();
+        record.as_object_mut().unwrap().remove("inputs").unwrap();
+        store
+            .put(&path, &serde_json::to_vec(&record).unwrap())
+            .await
+            .unwrap();
+        expected.clear();
+    }
     let mut latest = clean_intervening_config_version(dir.as_str(), build.version_id()).await;
+    if clean_build {
+        let policy = crate::dataset::cleanup::CleanupPolicyBuilder::default()
+            .versions(vec![build.version_id()])
+            .unwrap()
+            .build();
+        latest.cleanup_with_policy(policy).await.unwrap();
+        latest = Dataset::open(dir.as_str()).await.unwrap();
+        // Workers need not send a file listing to the coordinator.
+        segment.files = None;
+    }
 
     latest
         .commit_existing_index_segments("id_idx", "id", vec![segment])
