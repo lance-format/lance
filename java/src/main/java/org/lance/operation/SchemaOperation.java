@@ -42,7 +42,7 @@ public abstract class SchemaOperation implements Operation {
   private ArrowSchema cSchema;
 
   protected SchemaOperation(Schema schema) {
-    this.schema = schema;
+    this.schema = Objects.requireNonNull(schema, "schema must not be null");
   }
 
   public Schema schema() {
@@ -55,7 +55,12 @@ public abstract class SchemaOperation implements Operation {
    * @param allocator the buffer allocator
    * @return the schema address
    */
-  public long exportSchema(BufferAllocator allocator) {
+  public synchronized long exportSchema(BufferAllocator allocator) {
+    Objects.requireNonNull(allocator, "allocator must not be null");
+    if (cSchema != null && cSchema.snapshot().release == 0) {
+      cSchema.close();
+      cSchema = null;
+    }
     if (cSchema == null) {
       this.cSchema = Utils.toFfi(schema, allocator);
     }
@@ -63,7 +68,7 @@ public abstract class SchemaOperation implements Operation {
   }
 
   /** Free the exported schema. The next {@link #exportSchema} call exports it again. */
-  public void release() {
+  public synchronized void release() {
     if (cSchema != null) {
       ArrowSchema exported = cSchema;
       cSchema = null;
