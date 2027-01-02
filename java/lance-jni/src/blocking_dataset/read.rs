@@ -344,7 +344,8 @@ fn inner_get_fragment<'local>(
     fragment_id: jint,
 ) -> Result<JObject<'local>> {
     let dataset = clone_dataset(env, &jdataset)?;
-    let obj = match block_on(dataset.inner.load_fragment(fragment_id as u64))? {
+    // Java ints carry u32 fragment IDs by bit pattern; IDs >= 2^31 arrive as negative values.
+    let obj = match block_on(dataset.inner.load_fragment(u64::from(fragment_id as u32)))? {
         Some(f) => f.as_ref().into_java(env)?,
         None => JObject::default(),
     };

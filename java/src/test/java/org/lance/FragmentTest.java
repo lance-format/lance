@@ -17,12 +17,14 @@ import org.lance.file.FileWriteOptions;
 import org.lance.fragment.DeletionFile;
 import org.lance.fragment.DeletionFileType;
 import org.lance.fragment.FragmentMergeResult;
+import org.lance.fragment.FragmentUpdateResult;
 import org.lance.fragment.OverlayWriter;
 import org.lance.ipc.LanceScanner;
 import org.lance.ipc.ScanOptions;
 import org.lance.operation.DataOverlay;
 import org.lance.operation.Merge;
 import org.lance.operation.Project;
+import org.lance.operation.ReserveFragments;
 import org.lance.operation.Update;
 import org.lance.schema.LanceField;
 
@@ -1279,5 +1281,109 @@ public class FragmentTest {
       writer.end();
     }
     return new ArrowStreamReader(new ByteArrayInputStream(out.toByteArray()), allocator);
+  }
+
+  @Test
+  void testHighBitUnsignedFragmentId(@TempDir Path tempDir) throws Exception {
+    String datasetPath = tempDir.resolve("high_bit_fragment_id").toString();
+    int highBitId = Integer.MIN_VALUE;
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE)) {
+      TestUtils.SimpleTestDataset testDataset =
+          new TestUtils.SimpleTestDataset(allocator, datasetPath);
+      try (Dataset empty = testDataset.createEmptyDataset();
+          Dataset first = testDataset.write(empty.version(), 3);
+          Transaction reserve =
+              new Transaction.Builder()
+                  .readVersion(first.version())
+                  .operation(ReserveFragments.builder().numFragments(Integer.MAX_VALUE).build())
+                  .build();
+          Dataset reserved = new CommitBuilder(first).execute(reserve);
+          Dataset ds = testDataset.write(reserved.version(), 3)) {
+        assertEquals(0, ds.getFragment(0).getId());
+        Fragment highFragment = ds.getFragment(highBitId);
+        assertEquals(highBitId, highFragment.getId());
+        assertEquals(highBitId, new Fragment(ds, highBitId).getId());
+        int missingHighId = 0x8000_0099;
+        assertEquals(
+            "Fragment " + Integer.toUnsignedString(missingHighId) + " does not exist",
+            assertThrows(NullPointerException.class, () -> ds.getFragment(missingHighId))
+                .getMessage());
+
+        // 1. countRows() and newScan()
+        assertEquals(3, highFragment.countRows());
+        try (LanceScanner scanner = highFragment.newScan();
+            ArrowReader batches = scanner.scanBatches()) {
+          assertTrue(batches.loadNextBatch());
+          assertEquals(3, batches.getVectorSchemaRoot().getRowCount());
+        }
+
+        // 2. addColumns()
+        try (ArrowStreamReader reader = newColumnStream(allocator, 3, 3);
+            ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+          Data.exportArrayStream(allocator, reader, stream);
+          FragmentMergeResult added = highFragment.addColumns(stream, Optional.empty());
+          assertEquals(highBitId, added.getFragmentMetadata().getId());
+        }
+
+        // 3. mergeColumns()
+        Schema mergeSchema =
+            new Schema(
+                Arrays.asList(
+                    Field.nullable("id", new ArrowType.Int(32, true)),
+                    Field.nullable("extra", new ArrowType.Int(32, true))));
+        ByteArrayOutputStream mergeBytes = new ByteArrayOutputStream();
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(mergeSchema, allocator);
+            ArrowStreamWriter writer = new ArrowStreamWriter(root, null, mergeBytes)) {
+          writer.start();
+          root.allocateNew();
+          ((IntVector) root.getVector("id")).setSafe(0, 0);
+          ((IntVector) root.getVector("extra")).setSafe(0, 300);
+          root.setRowCount(1);
+          writer.writeBatch();
+          writer.end();
+        }
+        try (ArrowStreamReader reader =
+                new ArrowStreamReader(
+                    new ByteArrayInputStream(mergeBytes.toByteArray()), allocator);
+            ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+          Data.exportArrayStream(allocator, reader, stream);
+          FragmentMergeResult merged = highFragment.mergeColumns(stream, "id", "id");
+          assertEquals(highBitId, merged.getFragmentMetadata().getId());
+        }
+
+        // 4. updateColumns()
+        Schema updateSchema =
+            new Schema(
+                Arrays.asList(
+                    Field.nullable("id", new ArrowType.Int(32, true)),
+                    Field.nullable("name", new ArrowType.Utf8())));
+        ByteArrayOutputStream updateBytes = new ByteArrayOutputStream();
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(updateSchema, allocator);
+            ArrowStreamWriter writer = new ArrowStreamWriter(root, null, updateBytes)) {
+          writer.start();
+          root.allocateNew();
+          ((IntVector) root.getVector("id")).setSafe(0, 1);
+          ((VarCharVector) root.getVector("name"))
+              .setSafe(0, "Updated 1".getBytes(StandardCharsets.UTF_8));
+          root.setRowCount(1);
+          writer.writeBatch();
+          writer.end();
+        }
+        try (ArrowStreamReader reader =
+                new ArrowStreamReader(
+                    new ByteArrayInputStream(updateBytes.toByteArray()), allocator);
+            ArrowArrayStream stream = ArrowArrayStream.allocateNew(allocator)) {
+          Data.exportArrayStream(allocator, reader, stream);
+          FragmentUpdateResult updated = highFragment.updateColumns(stream, "id", "id");
+          assertEquals(highBitId, updated.getUpdatedFragment().getId());
+        }
+
+        // 5. deleteRows()
+        FragmentMetadata deleted = highFragment.deleteRows(Collections.singletonList(0));
+        assertNotNull(deleted);
+        assertEquals(highBitId, deleted.getId());
+        assertEquals(2, deleted.getNumRows());
+      }
+    }
   }
 }

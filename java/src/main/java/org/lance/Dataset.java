@@ -3479,7 +3479,8 @@ public class Dataset implements Closeable {
   public Fragment getFragment(int fragmentId) {
     try (LockManager.ReadLock readLock = acquireReadLock()) {
       FragmentMetadata metadata = getFragmentNative(fragmentId);
-      Preconditions.checkNotNull(metadata, "Fragment %s does not exist", fragmentId);
+      Preconditions.checkNotNull(
+          metadata, "Fragment %s does not exist", Integer.toUnsignedString(fragmentId));
       return new Fragment(this, metadata);
     }
   }
