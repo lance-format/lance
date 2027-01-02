@@ -1363,7 +1363,8 @@ attached Lance table shares the name. This differs from index DDL
 unreadable directory table earlier in the search path stops maintenance instead
 of redirecting to another table.</p>
 <p>In a read-only transaction, you can use <code>SHOW MAINTENANCE</code> and preview
-<code>OPTIMIZE</code> or <code>VACUUM LANCE</code> with <code>dry_run = true</code> on an attached table.
+<code>OPTIMIZE</code> or <code>VACUUM LANCE</code> with <code>dry_run = true</code> on a table name or dataset
+path.
 Running cleanup requires autocommit. Compacting files, optimizing indexes
 or changing the cleanup policy requires a writable transaction.</p>
 <h3 id="optimize"><code>OPTIMIZE</code><a class="headerlink" href="#optimize" title="Permanent link">&para;</a></h3>
