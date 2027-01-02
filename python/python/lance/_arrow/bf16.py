@@ -3,6 +3,7 @@
 
 """Bfloat16 support."""
 
+import array
 import sys
 from typing import Any, Optional, Union
 
@@ -140,7 +141,7 @@ if _PANDAS_AVAILABLE:
         register_extension_dtype,
     )
     from pandas.api.indexers import check_array_indexer
-    from pandas.api.types import is_integer, is_iterator
+    from pandas.api.types import is_integer, is_iterator, is_unsigned_integer_dtype
 
     # Define Pandas and register Pandas extensions
     @register_extension_dtype
@@ -192,13 +193,32 @@ if _PANDAS_AVAILABLE:
                 )
             return PandasBFloat16Array(data)
 
+        def _normalize_indices(self, indices):
+            if isinstance(indices, (pa.Array, pa.ChunkedArray)):
+                if not pa.types.is_integer(indices.type):
+                    return indices
+                # Casting through NumPy can discard Arrow's validity bitmap.
+                # Only an explicit -1 can request a fill value.
+                if indices.null_count:
+                    raise ValueError("integer indices cannot contain missing values")
+                indices = np.asarray(indices)
+            elif isinstance(indices, (array.array, memoryview)):
+                indices = np.asarray(indices)
+
+            # Both pandas and take narrow to np.intp, where an unsigned
+            # position can wrap to a valid negative index or the fill sentinel.
+            if is_unsigned_integer_dtype(getattr(indices, "dtype", None)):
+                if (indices >= len(self)).any():
+                    raise IndexError("indices are out-of-bounds")
+            return indices
+
         def __getitem__(self, item):
             if isinstance(item, int) or is_integer(item):
                 return self.data[item].as_py()
             if isinstance(item, slice):
                 return PandasBFloat16Array(self.data[item])
 
-            item = check_array_indexer(self, item)
+            item = check_array_indexer(self, self._normalize_indices(item))
             if not isinstance(item, np.ndarray):
                 raise NotImplementedError()
             if np.issubdtype(item.dtype, np.bool_):
@@ -213,7 +233,7 @@ if _PANDAS_AVAILABLE:
             return self.data.nbytes
 
         def take(self, indices, *, allow_fill=False, fill_value=None):
-            indices = np.asarray(indices, dtype=np.intp)
+            indices = np.asarray(self._normalize_indices(indices), dtype=np.intp)
             n = len(self)
             minimum = indices.min(initial=0)
             maximum = indices.max(initial=-1)
