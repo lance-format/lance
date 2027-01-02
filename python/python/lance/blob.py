@@ -7,7 +7,7 @@ import ctypes
 import io
 import operator
 from dataclasses import dataclass
-from typing import IO, Any, Iterator, List, Optional, Sequence, Tuple, Union
+from typing import IO, Any, Iterable, Iterator, List, Optional, Tuple, Union
 
 import pyarrow as pa
 
@@ -411,7 +411,7 @@ def _lance_blob_file(blob_file: Optional[BlobFile]) -> Optional[LanceBlobFile]:
 
 
 def read_blob_files(
-    blob_files: Sequence[Optional[BlobFile]],
+    blob_files: Iterable[Optional[BlobFile]],
     *,
     io_buffer_size: Optional[int] = None,
     io_parallelism: Optional[int] = None,
@@ -438,7 +438,7 @@ def read_blob_files(
 
     Parameters
     ----------
-    blob_files : Sequence[Optional[BlobFile]]
+    blob_files : Iterable[Optional[BlobFile]]
         Handles returned by ``take_blobs``, or ``None`` for null blobs.
     io_buffer_size : int, optional
         Positive byte budget for planned physical reads. Defaults to the first
@@ -464,6 +464,9 @@ def read_blob_files(
         ``request_index`` is the handle's position in ``blob_files``. Valid
         empty blobs return ``b""``.
     """
+    # An iterator can hold the only reference to a handle, and a handle closes
+    # when it is dropped. Keep them all until the read is done.
+    blob_files = list(blob_files)
     return _read_blob_files(
         [_lance_blob_file(blob_file) for blob_file in blob_files],
         io_buffer_size=io_buffer_size,
@@ -473,7 +476,7 @@ def read_blob_files(
 
 
 def read_blob_file_ranges(
-    requests: Sequence[Tuple[Optional[BlobFile], int, int]],
+    requests: Iterable[Tuple[Optional[BlobFile], int, int]],
     *,
     io_buffer_size: Optional[int] = None,
     io_parallelism: Optional[int] = None,
@@ -497,7 +500,7 @@ def read_blob_file_ranges(
 
     Parameters
     ----------
-    requests : Sequence[Tuple[Optional[BlobFile], int, int]]
+    requests : Iterable[Tuple[Optional[BlobFile], int, int]]
         Complete ``(blob_file, offset, length)`` requests.
     io_buffer_size : int, optional
         Positive byte budget for planned physical reads. Defaults to the first
@@ -529,6 +532,8 @@ def read_blob_file_ranges(
         One ``(request_index, data)`` pair per request. The Python list
         retains all returned payload bytes in memory.
     """
+    # Keep every handle open until the read is done, as in `read_blob_files`.
+    requests = list(requests)
     return _read_blob_file_ranges(
         [
             (_lance_blob_file(blob_file), offset, length)
