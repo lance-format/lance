@@ -3474,14 +3474,19 @@ class LanceDataset(pa.dataset.Dataset):
         ordinary scans ignore saved ``limit``, ``offset``, and ``order_by``. A
         count without a filter covers every live row of the dataset.
 
+        To count the saved scan selection without a filter, use
+        ``ds.scanner().count_rows()``.
+
         Parameters
         ----------
         filter : str or pyarrow.compute.Expression, optional
             Count only rows matching this predicate.
         scalar_index_policy : str, optional
-            Override the saved policy for this count. For example,
+            Override the saved policy for this filtered count. For example,
             ``ds.count_rows(filter="id = 42", scalar_index_policy="require_full")``
             requires full index coverage. See ``ScannerBuilder.scalar_index_policy``.
+            Explicit policies are validated even without a filter;
+            ``require_full`` requires a filter.
         **kwargs : dict, optional
             PyArrow scan tuning arguments are accepted for compatibility.
             To count rows in a selected fragment, use :meth:`LanceFragment.count_rows`.
@@ -3491,25 +3496,51 @@ class LanceDataset(pa.dataset.Dataset):
         count : int
             The number of matching rows.
 
+        Examples
+        --------
+        Count every live row or only the rows in a saved fragment selection:
+
+        >>> import tempfile
+        >>> import lance
+        >>> import pyarrow as pa
+        >>> with tempfile.TemporaryDirectory() as path:
+        ...     ds = lance.write_dataset(
+        ...         pa.table({"id": range(6)}), path, max_rows_per_file=3
+        ...     )
+        ...     _ = ds.delete("id = 2")
+        ...     scoped = lance.dataset(
+        ...         path, default_scan_options={"fragments": ds.get_fragments()[1:]}
+        ...     )
+        ...     assert scoped.count_rows() == 5
+        ...     assert scoped.count_rows(scalar_index_policy="auto") == 5
+        ...     assert scoped.scanner().count_rows() == 3
+
         """
         if kwargs.get("fragments") is not None:
             raise TypeError(
                 "LanceDataset.count_rows() does not support fragments. "
                 "Call LanceFragment.count_rows() on the selected fragments."
             )
+        if filter is None:
+            if scalar_index_policy is None:
+                return self._ds.count_rows(None)
+            # Preserve native policy validation without applying saved scan options.
+            return self._ds.scanner(
+                columns=[],
+                with_row_id=True,
+                scalar_index_policy=scalar_index_policy,
+            ).count_rows()
+
         # The native count path cannot carry a saved option that chooses rows.
         defaults = self._default_scan_options or {}
         if (
             isinstance(filter, pa.compute.Expression)
             or scalar_index_policy is not None
-            or (
-                filter is not None
-                and any(
-                    value is not None
-                    and value is not False
-                    and option not in _ROW_NEUTRAL_SCAN_OPTIONS
-                    for option, value in defaults.items()
-                )
+            or any(
+                value is not None
+                and value is not False
+                and option not in _ROW_NEUTRAL_SCAN_OPTIONS
+                for option, value in defaults.items()
             )
         ):
             scanner = self.scanner(

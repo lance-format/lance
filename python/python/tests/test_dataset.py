@@ -4489,7 +4489,10 @@ def test_count_rows_with_pagination_or_ordering_defaults(tmp_path, options, scan
         pytest.param("allowlist-in-fragment", [4], id="allowlist-in-fragment"),
     ],
 )
-def test_count_rows_with_saved_row_scope(tmp_path, scope, expected_ids):
+@pytest.mark.parametrize("scalar_index_policy", [None, "auto", "AUTO"])
+def test_count_rows_with_saved_row_scope(
+    tmp_path, scope, expected_ids, scalar_index_policy
+):
     dataset = lance.write_dataset(
         pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
     )
@@ -4517,11 +4520,17 @@ def test_count_rows_with_saved_row_scope(tmp_path, scope, expected_ids):
     assert scoped.count_rows(filter=pc.field("id") >= 1) == expected
     assert scoped.count_rows(filter=sql, scalar_index_policy="auto") == expected
     assert scoped.count_rows(filter=sql) == expected
+    assert scoped.count_rows(scalar_index_policy=scalar_index_policy) == 6
 
 
 @pytest.mark.parametrize("include_deleted", [None, False, True])
-def test_count_rows_with_saved_include_deleted_rows(tmp_path, include_deleted):
-    dataset = lance.write_dataset(pa.table({"id": range(6)}), tmp_path)
+@pytest.mark.parametrize("scalar_index_policy", [None, "auto", "AUTO"])
+def test_count_rows_with_saved_include_deleted_rows(
+    tmp_path, include_deleted, scalar_index_policy
+):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
+    )
     dataset.delete("id IN (0, 2, 3)")
     defaults = {"with_row_id": True, "include_deleted_rows": include_deleted}
     reopened = lance.dataset(tmp_path, default_scan_options=defaults)
@@ -4531,7 +4540,7 @@ def test_count_rows_with_saved_include_deleted_rows(tmp_path, include_deleted):
     assert reopened.to_table(filter=sql)["id"].to_pylist() == expected_ids
     assert reopened.count_rows(filter=pc.field("id") >= 1) == len(expected_ids)
     assert reopened.count_rows(filter=sql) == len(expected_ids)
-    assert reopened.count_rows() == 3
+    assert reopened.count_rows(scalar_index_policy=scalar_index_policy) == 3
 
 
 @pytest.mark.parametrize(
@@ -4546,7 +4555,8 @@ def test_count_rows_with_saved_include_deleted_rows(tmp_path, include_deleted):
     ],
     ids=["nearest", "text", "text-fast", "fast", "not-fast", "neutral"],
 )
-def test_count_rows_with_saved_search(tmp_path, options, expected):
+@pytest.mark.parametrize("scalar_index_policy", [None, "auto", "AUTO"])
+def test_count_rows_with_saved_search(tmp_path, options, expected, scalar_index_policy):
     vectors = pa.FixedSizeListArray.from_arrays(pa.array(range(16), pa.float32()), 2)
     text = ["even", "odd"] * 4
     data = pa.table({"id": range(8), "text": text, "vector": vectors})
@@ -4561,7 +4571,30 @@ def test_count_rows_with_saved_search(tmp_path, options, expected):
     assert reopened.to_table(filter=sql).num_rows == expected
     assert reopened.count_rows(filter=pc.field("id") >= 1) == expected
     assert reopened.count_rows(filter=sql) == expected
-    assert reopened.count_rows() == 8
+    assert reopened.count_rows(scalar_index_policy=scalar_index_policy) == 8
+
+
+@pytest.mark.parametrize(
+    ("scalar_index_policy", "error"),
+    [
+        pytest.param("always", "unknown scalar_index_policy 'always'", id="unknown"),
+        pytest.param("require_full", "require_full", id="missing-filter"),
+    ],
+)
+@pytest.mark.parametrize("saved_scope", [False, True], ids=["dataset", "saved-scope"])
+def test_count_rows_without_filter_validates_index_policy(
+    tmp_path, scalar_index_policy, error, saved_scope
+):
+    dataset = lance.write_dataset(
+        pa.table({"id": range(6)}), tmp_path, max_rows_per_file=3
+    )
+    if saved_scope:
+        dataset = lance.dataset(
+            tmp_path, default_scan_options={"fragments": dataset.get_fragments()[1:]}
+        )
+
+    with pytest.raises(ValueError, match=error):
+        dataset.count_rows(scalar_index_policy=scalar_index_policy)
 
 
 @pytest.mark.parametrize(
