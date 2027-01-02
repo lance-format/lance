@@ -435,10 +435,15 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
 
   /**
    * Insert Arrow IPC data into a table. When appending to an existing table, Decimal128 values for
-   * Decimal32 or Decimal64 fields of the same scale (top-level or nested) are narrowed to the
-   * target type; a value outside the target precision throws {@link
-   * org.lance.namespace.errors.InvalidInputException}. Input declaring Decimal32 or Decimal64
+   * Decimal32 or Decimal64 fields of the same scale (top-level or inside structs, lists, large
+   * lists, fixed-size lists, and maps) are narrowed to the target type; a value outside the target
+   * precision throws {@link org.lance.namespace.errors.InvalidInputException}. Overwrite mode and
+   * first writes into a declared-empty table do not narrow. Input declaring Decimal32 or Decimal64
    * throws {@link UnsupportedOperationException}.
+   *
+   * @param request the insert request
+   * @param requestData the Arrow IPC stream bytes to insert
+   * @return the insert response
    */
   @Override
   public InsertIntoTableResponse insertIntoTable(
@@ -451,10 +456,16 @@ public class DirectoryNamespace implements LanceNamespace, Closeable {
 
   /**
    * Merge-insert Arrow IPC data into a table. For an existing table, Decimal128 values for
-   * Decimal32 or Decimal64 fields of the same scale (top-level or nested, including match keys) are
-   * narrowed to the target type; a value outside the target precision throws {@link
-   * org.lance.namespace.errors.InvalidInputException}. Input declaring Decimal32 or Decimal64
-   * throws {@link UnsupportedOperationException}.
+   * Decimal32 or Decimal64 fields of the same scale (top-level or inside structs, lists, large
+   * lists, fixed-size lists, and maps, including match keys) are narrowed to the target type; a
+   * value outside the target precision throws {@link
+   * org.lance.namespace.errors.InvalidInputException}. First writes into a declared-empty table do
+   * not narrow. Input declaring Decimal32 or Decimal64 throws {@link
+   * UnsupportedOperationException}.
+   *
+   * @param request the merge-insert request
+   * @param requestData the Arrow IPC stream bytes to merge-insert
+   * @return the merge-insert response
    */
   @Override
   public MergeInsertIntoTableResponse mergeInsertIntoTable(

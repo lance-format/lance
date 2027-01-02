@@ -17,7 +17,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Decimal128Type;
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, GenericListArray, LargeListArray, ListArray, MapArray,
-    OffsetSizeTrait, PrimitiveArray, RecordBatch, StructArray,
+    OffsetSizeTrait, PrimitiveArray, RecordBatch, RecordBatchOptions, StructArray,
 };
 use arrow_buffer::{BooleanBufferBuilder, NullBuffer, OffsetBuffer};
 use arrow_cast::{CastOptions, cast_with_options};
@@ -226,7 +226,12 @@ pub fn narrow_batch(
         .zip(schema.fields())
         .map(|(column, field)| narrow_array(column, field.data_type(), field.name()))
         .collect::<std::result::Result<Vec<_>, _>>()?;
-    Ok(RecordBatch::try_new(schema.clone(), columns)?)
+    let options = RecordBatchOptions::new().with_row_count(Some(batch.num_rows()));
+    Ok(RecordBatch::try_new_with_options(
+        schema.clone(),
+        columns,
+        &options,
+    )?)
 }
 
 /// Narrows `column` into `target` for a top-level or nested field at `path`.
@@ -235,7 +240,7 @@ pub fn narrow_array(
     target: &DataType,
     path: &str,
 ) -> std::result::Result<ArrayRef, NarrowDecimalError> {
-    narrow_array_with_fallback(column, target, path, &|column, target, path| {
+    narrow_array_with_fallback(column, target, path, None, &|column, target, path, _| {
         Err(ArrowError::SchemaError(format!(
             "Column '{path}' cannot be narrowed from {} to {target}",
             column.data_type()
@@ -247,27 +252,11 @@ pub fn narrow_array(
 /// [`narrow_array`] with a caller-supplied fallback for containers outside the standard
 /// write-path types (such as SQL-only container types in aggregate states).
 ///
-/// Standard containers (`Struct`, `List`, `LargeList`, `FixedSizeList`, `Map`) still
-/// propagate ancestor null/offset visibility masks to all children before invoking
-/// `fallback` on any unrecognized child container.
+/// `visible` marks slots visible through ancestor containers (`None` means every slot is
+/// visible). Standard containers combine `visible` with their own null/offset masks before
+/// recursing or invoking `fallback`. Hidden decimal values are written as zero without
+/// precision checks.
 pub fn narrow_array_with_fallback<F>(
-    column: &ArrayRef,
-    target: &DataType,
-    path: &str,
-    fallback: &F,
-) -> std::result::Result<ArrayRef, NarrowDecimalError>
-where
-    F: Fn(&ArrayRef, &DataType, &str) -> std::result::Result<ArrayRef, NarrowDecimalError>,
-{
-    narrow_visible_column(column, target, path, None, fallback)
-}
-
-/// [`narrow_array`] for a column whose slots outside `visible` are hidden by an
-/// ancestor: a null struct or list entry, or a list value no entry refers to. Hidden
-/// values are not checked against the target precision and are written as zero, which
-/// fits every precision; Lance drops or masks them on write. `None` means every slot
-/// is visible.
-fn narrow_visible_column<F>(
     column: &ArrayRef,
     target: &DataType,
     path: &str,
@@ -275,7 +264,12 @@ fn narrow_visible_column<F>(
     fallback: &F,
 ) -> std::result::Result<ArrayRef, NarrowDecimalError>
 where
-    F: Fn(&ArrayRef, &DataType, &str) -> std::result::Result<ArrayRef, NarrowDecimalError>,
+    F: Fn(
+        &ArrayRef,
+        &DataType,
+        &str,
+        Option<&NullBuffer>,
+    ) -> std::result::Result<ArrayRef, NarrowDecimalError>,
 {
     if column.data_type() == target {
         return Ok(column.clone());
@@ -300,7 +294,7 @@ where
                 .iter()
                 .zip(fields)
                 .map(|(child, field)| {
-                    narrow_visible_column(
+                    narrow_array_with_fallback(
                         child,
                         field.data_type(),
                         &child_path(field.name()),
@@ -339,11 +333,11 @@ where
             if size == target_size =>
         {
             let array = column.as_fixed_size_list();
-            let value_visible = visible.map(|visible| {
+            let value_visible = visible.filter(|_| *size > 0).map(|visible| {
                 let size = *size as usize;
                 NullBuffer::from_iter((0..array.values().len()).map(|i| visible.is_valid(i / size)))
             });
-            let values = narrow_visible_column(
+            let values = narrow_array_with_fallback(
                 array.values(),
                 item.data_type(),
                 &child_path(item.name()),
@@ -359,26 +353,38 @@ where
                 array.len(),
             )?))
         }
-        (DataType::Map(_, _), DataType::Map(entries, sorted)) => {
+        (DataType::Map(_, source_sorted), DataType::Map(entries, sorted))
+            if source_sorted == sorted =>
+        {
             let array = column.as_map();
             let entry_visible =
                 visible_list_values(array.offsets(), array.entries().len(), visible.as_ref());
-            let narrowed = narrow_visible_column(
+            let narrowed = narrow_array_with_fallback(
                 &(Arc::new(array.entries().clone()) as ArrayRef),
                 entries.data_type(),
                 &child_path(entries.name()),
                 entry_visible.as_ref(),
                 fallback,
             )?;
+            let narrowed_entries = narrowed
+                .as_struct_opt()
+                .ok_or_else(|| {
+                    ArrowError::SchemaError(format!(
+                        "Column '{}' expected Map entries struct, got {}",
+                        child_path(entries.name()),
+                        narrowed.data_type()
+                    ))
+                })?
+                .clone();
             Ok(Arc::new(MapArray::try_new(
                 entries.clone(),
                 array.offsets().clone(),
-                narrowed.as_struct().clone(),
+                narrowed_entries,
                 array.nulls().cloned(),
                 *sorted,
             )?))
         }
-        _ => fallback(column, target, path),
+        _ => fallback(column, target, path, visible.as_ref()),
     }
 }
 
@@ -443,10 +449,15 @@ fn narrow_list_values<O: OffsetSizeTrait, F>(
     fallback: &F,
 ) -> std::result::Result<ArrayRef, NarrowDecimalError>
 where
-    F: Fn(&ArrayRef, &DataType, &str) -> std::result::Result<ArrayRef, NarrowDecimalError>,
+    F: Fn(
+        &ArrayRef,
+        &DataType,
+        &str,
+        Option<&NullBuffer>,
+    ) -> std::result::Result<ArrayRef, NarrowDecimalError>,
 {
     let values_visible = visible_list_values(array.offsets(), array.values().len(), visible);
-    narrow_visible_column(
+    narrow_array_with_fallback(
         array.values(),
         item.data_type(),
         &format!("{path}.{}", item.name()),
@@ -842,15 +853,17 @@ mod tests {
         assert_eq!(batch["c"].as_ref(), expected.as_ref());
     }
 
-    #[test]
-    fn keeps_the_length_of_a_zero_size_fixed_size_list() {
+    #[rstest]
+    #[case::non_null(None)]
+    #[case::nullable(Some(NullBuffer::from(vec![true, false, true])))]
+    fn keeps_the_length_of_a_zero_size_fixed_size_list(#[case] nulls: Option<NullBuffer>) {
         let source = FixedSizeListArray::new_null(decimal128_field("item", true), 0, 3);
         let source = Arc::new(
             FixedSizeListArray::try_new_with_length(
                 decimal128_field("item", true),
                 0,
                 source.values().clone(),
-                None,
+                nulls.clone(),
                 3,
             )
             .unwrap(),
@@ -860,6 +873,7 @@ mod tests {
         let batch = narrow_single_column(source, target.clone()).unwrap();
         assert_eq!(batch["c"].data_type(), &target);
         assert_eq!(batch["c"].len(), 3);
+        assert_eq!(batch["c"].nulls(), nulls.as_ref());
     }
 
     #[rstest]
@@ -939,5 +953,224 @@ mod tests {
 
         assert!(narrowed_schema(batch.schema_ref(), &target).is_none());
         assert_eq!(batch.schema().field(0).data_type(), &source_type);
+    }
+
+    #[rstest]
+    #[case::empty(0)]
+    #[case::five_rows(5)]
+    fn narrow_batch_preserves_zero_column_row_count(#[case] num_rows: usize) {
+        let schema = Arc::new(Schema::empty());
+        let options = RecordBatchOptions::new().with_row_count(Some(num_rows));
+        let batch = RecordBatch::try_new_with_options(schema.clone(), vec![], &options).unwrap();
+
+        let narrowed = narrow_batch(batch, &schema).unwrap();
+        assert_eq!(narrowed.num_columns(), 0);
+        assert_eq!(narrowed.num_rows(), num_rows);
+    }
+
+    #[test]
+    fn narrow_batch_rejects_column_count_mismatch() {
+        let batch =
+            RecordBatch::try_from_iter([("d", decimal128_column(18, 2, vec![Some(100)]))]).unwrap();
+        let target = Arc::new(Schema::empty());
+
+        let err = narrow_batch(batch, &target).unwrap_err();
+        assert!(
+            matches!(err, NarrowDecimalError::Arrow(ArrowError::SchemaError(_))),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn narrowed_schema_preserves_schema_and_field_metadata() {
+        let field_meta = HashMap::from([("k".to_string(), "v".to_string())]);
+        let schema_meta = HashMap::from([("sk".to_string(), "sv".to_string())]);
+        let source = Schema::new_with_metadata(
+            vec![
+                Field::new("d", DataType::Decimal128(38, 2), true)
+                    .with_metadata(field_meta.clone()),
+                Field::new(
+                    "s",
+                    DataType::Struct(
+                        vec![
+                            Field::new("a", DataType::Decimal128(38, 2), true)
+                                .with_metadata(field_meta.clone()),
+                        ]
+                        .into(),
+                    ),
+                    true,
+                )
+                .with_metadata(field_meta.clone()),
+            ],
+            schema_meta.clone(),
+        );
+        let target = Schema::new(vec![
+            Field::new("d", DataType::Decimal32(9, 2), true),
+            Field::new(
+                "s",
+                DataType::Struct(vec![Field::new("a", DataType::Decimal64(18, 2), true)].into()),
+                true,
+            ),
+        ]);
+
+        let narrowed = narrowed_schema(&source, &target).unwrap();
+        assert_eq!(narrowed.metadata(), &schema_meta);
+        assert_eq!(narrowed.field(0).metadata(), &field_meta);
+        assert_eq!(narrowed.field(1).metadata(), &field_meta);
+        let DataType::Struct(children) = narrowed.field(1).data_type() else {
+            panic!("expected struct");
+        };
+        assert_eq!(children[0].metadata(), &field_meta);
+    }
+
+    #[rstest]
+    #[case::decimal32(DataType::Decimal32(9, 2), Some((vec![], DataType::Decimal32(9, 2))))]
+    #[case::decimal64(DataType::Decimal64(18, 2), Some((vec![], DataType::Decimal64(18, 2))))]
+    #[case::decimal128(DataType::Decimal128(18, 2), None)]
+    #[case::int32(DataType::Int32, None)]
+    #[case::struct_field(
+        DataType::Struct(vec![decimal32_field("amount", true)].into()),
+        Some((vec!["amount".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    #[case::list(
+        DataType::List(decimal32_field("item", true)),
+        Some((vec!["item".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    #[case::large_list(
+        DataType::LargeList(decimal32_field("item", true)),
+        Some((vec!["item".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    #[case::list_view(
+        DataType::ListView(decimal32_field("item", true)),
+        Some((vec!["item".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    #[case::large_list_view(
+        DataType::LargeListView(decimal32_field("item", true)),
+        Some((vec!["item".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    #[case::fixed_size_list(
+        DataType::FixedSizeList(decimal32_field("item", true), 2),
+        Some((vec!["item".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    #[case::map(
+        DataType::Map(
+            Arc::new(Field::new(
+                "entries",
+                DataType::Struct(
+                    vec![
+                        Field::new("key", DataType::Int32, false),
+                        Field::new("value", DataType::Decimal64(18, 2), true),
+                    ]
+                    .into(),
+                ),
+                false,
+            )),
+            false,
+        ),
+        Some((vec!["entries".to_string(), "value".to_string()], DataType::Decimal64(18, 2)))
+    )]
+    #[case::dictionary(
+        DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Decimal32(9, 2))),
+        Some((vec![], DataType::Decimal32(9, 2)))
+    )]
+    #[case::run_end_encoded(
+        DataType::RunEndEncoded(
+            Arc::new(Field::new("run_ends", DataType::Int32, false)),
+            decimal32_field("values", true),
+        ),
+        Some((vec!["values".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    #[case::union(
+        DataType::Union(
+            arrow_schema::UnionFields::try_new(
+                vec![0, 1],
+                vec![
+                    Field::new("a", DataType::Int32, true),
+                    Field::new("b", DataType::Decimal32(9, 2), true),
+                ],
+            )
+            .unwrap(),
+            arrow_schema::UnionMode::Sparse,
+        ),
+        Some((vec!["b".to_string()], DataType::Decimal32(9, 2)))
+    )]
+    fn find_narrow_decimal_discovers_all_container_types(
+        #[case] data_type: DataType,
+        #[case] expected: Option<(Vec<String>, DataType)>,
+    ) {
+        assert_eq!(find_narrow_decimal(&data_type), expected);
+    }
+
+    #[test]
+    fn narrow_array_rejects_mismatched_types_and_map_sorted_flag() {
+        let source = in_map(decimal128_column(
+            18,
+            2,
+            vec![Some(100), Some(200), Some(300)],
+        ));
+        let DataType::Map(entries, _) = in_map(decimal32_column(vec![None, None, None]))
+            .data_type()
+            .clone()
+        else {
+            panic!("expected map");
+        };
+        // Source map has keys_sorted = false, target requires keys_sorted = true.
+        let sorted_target = DataType::Map(entries, true);
+        let err = narrow_array(&source, &sorted_target, "m").unwrap_err();
+        assert!(
+            matches!(err, NarrowDecimalError::Arrow(ArrowError::SchemaError(_))),
+            "{err}"
+        );
+        assert!(err.to_string().contains("Column 'm'"), "{err}");
+
+        // Scale mismatch also fails in narrow_array's default fallback.
+        let dec = decimal128_column(18, 3, vec![Some(100)]);
+        let err = narrow_array(&dec, &DataType::Decimal32(9, 2), "d").unwrap_err();
+        assert!(
+            matches!(err, NarrowDecimalError::Arrow(ArrowError::SchemaError(_))),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn narrow_array_with_fallback_propagates_parent_visibility_mask() {
+        let nulls = Some(NullBuffer::from(vec![true, false]));
+        let child: ArrayRef = Arc::new(Int32Array::from(vec![10, 20]));
+        let source: ArrayRef = Arc::new(StructArray::new(
+            vec![Arc::new(Field::new("x", DataType::Int32, true))].into(),
+            vec![child],
+            nulls,
+        ));
+        let target = DataType::Struct(vec![Field::new("x", DataType::Int64, true)].into());
+
+        let observed_visible: std::cell::RefCell<Option<Vec<bool>>> = std::cell::RefCell::new(None);
+        let result =
+            narrow_array_with_fallback(&source, &target, "s", None, &|col, tgt, path, visible| {
+                assert_eq!(path, "s.x");
+                assert_eq!(tgt, &DataType::Int64);
+                *observed_visible.borrow_mut() =
+                    visible.map(|v| (0..col.len()).map(|i| v.is_valid(i)).collect());
+                Ok(cast(col, tgt)?)
+            })
+            .unwrap();
+        assert_eq!(*observed_visible.borrow(), Some(vec![true, false]));
+        assert_eq!(result.data_type(), &target);
+    }
+
+    #[test]
+    fn narrow_array_with_fallback_errors_instead_of_panicking_on_non_struct_map_entries() {
+        let source = in_map(decimal128_column(18, 2, vec![Some(1), Some(2), Some(3)]));
+        let bad_entries = Arc::new(Field::new("entries", DataType::Int32, false));
+        let target = DataType::Map(bad_entries, false);
+
+        let err = narrow_array_with_fallback(&source, &target, "m", None, &|col, _, _, _| {
+            Ok(Arc::new(Int32Array::from(vec![0; col.len()])) as ArrayRef)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, NarrowDecimalError::Arrow(ArrowError::SchemaError(_))),
+            "{err}"
+        );
+        assert!(err.to_string().contains("Map entries struct"), "{err}");
     }
 }

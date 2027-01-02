@@ -1514,14 +1514,36 @@ public class DirectoryNamespaceTest {
       }
       decimal32Data = out.toByteArray();
     }
-    UnsupportedOperationException error =
+    UnsupportedOperationException insertError =
         assertThrows(
             UnsupportedOperationException.class,
             () ->
                 namespaceClient.insertIntoTable(
                     new InsertIntoTableRequest().id(Arrays.asList("decimals")), decimal32Data));
-    assertTrue(error.getMessage().contains("Column 'd'"), error.getMessage());
-    assertTrue(error.getMessage().contains("Decimal128"), error.getMessage());
+    assertTrue(insertError.getMessage().contains("Column 'd'"), insertError.getMessage());
+    assertTrue(insertError.getMessage().contains("Decimal128"), insertError.getMessage());
+
+    UnsupportedOperationException createError =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                namespaceClient.createTable(
+                    new CreateTableRequest().id(Arrays.asList("decimals_new")), decimal32Data));
+    assertTrue(createError.getMessage().contains("Column 'd'"), createError.getMessage());
+    assertTrue(createError.getMessage().contains("Decimal128"), createError.getMessage());
+
+    UnsupportedOperationException mergeError =
+        assertThrows(
+            UnsupportedOperationException.class,
+            () ->
+                namespaceClient.mergeInsertIntoTable(
+                    new MergeInsertIntoTableRequest()
+                        .id(Arrays.asList("decimals"))
+                        .addOnItem("d")
+                        .whenNotMatchedInsertAll(true),
+                    decimal32Data));
+    assertTrue(mergeError.getMessage().contains("Column 'd'"), mergeError.getMessage());
+    assertTrue(mergeError.getMessage().contains("Decimal128"), mergeError.getMessage());
   }
 
   @Test
@@ -1550,14 +1572,34 @@ public class DirectoryNamespaceTest {
             new WriteParams.Builder().withDataStorageVersion("next").build())
         .close();
 
-    byte[] firstIpc = createNestedDecimal128Ipc(1, new BigDecimal("12.34"), new BigDecimal("5.60"));
+    // Default mode (null => append) narrows both non-null and null decimal/struct rows.
+    byte[] defaultModeIpc =
+        createNestedDecimal128Ipc(
+            new int[] {1, 2},
+            new BigDecimal[] {new BigDecimal("12.34"), null},
+            new BigDecimal[] {new BigDecimal("5.60"), null});
     InsertIntoTableResponse insertResp =
-        namespaceClient.insertIntoTable(
-            new InsertIntoTableRequest().id(tableId).mode("append"), firstIpc);
-    assertEquals(1L, insertResp.getNumInsertedRows());
+        namespaceClient.insertIntoTable(new InsertIntoTableRequest().id(tableId), defaultModeIpc);
+    assertEquals(2L, insertResp.getNumInsertedRows());
     assertEquals(2L, insertResp.getVersion());
 
-    byte[] mergeIpc = createNestedDecimal128Ipc(1, new BigDecimal("-9.50"), new BigDecimal("8.25"));
+    // Explicit append inserts row 3, which remains untouched by mergeInsertIntoTable below.
+    byte[] appendIpc =
+        createNestedDecimal128Ipc(
+            new int[] {3},
+            new BigDecimal[] {new BigDecimal("3.25")},
+            new BigDecimal[] {new BigDecimal("-1.50")});
+    InsertIntoTableResponse appendResp =
+        namespaceClient.insertIntoTable(
+            new InsertIntoTableRequest().id(tableId).mode("append"), appendIpc);
+    assertEquals(1L, appendResp.getNumInsertedRows());
+    assertEquals(3L, appendResp.getVersion());
+
+    byte[] mergeIpc =
+        createNestedDecimal128Ipc(
+            new int[] {1},
+            new BigDecimal[] {new BigDecimal("-9.50")},
+            new BigDecimal[] {new BigDecimal("8.25")});
     MergeInsertIntoTableResponse mergeResp =
         namespaceClient.mergeInsertIntoTable(
             new MergeInsertIntoTableRequest()
@@ -1567,7 +1609,7 @@ public class DirectoryNamespaceTest {
                 .whenNotMatchedInsertAll(true),
             mergeIpc);
     assertEquals(1L, mergeResp.getNumUpdatedRows());
-    assertEquals(3L, mergeResp.getVersion());
+    assertEquals(4L, mergeResp.getVersion());
 
     // Confirm on-disk types remained Decimal32(9, 2) for both top-level and nested columns.
     try (Dataset dataset = Dataset.open(location, allocator)) {
@@ -1598,33 +1640,82 @@ public class DirectoryNamespaceTest {
             .queryTable(
                 new QueryTableRequest().id(tableId).k(10).vector(new QueryTableRequestVector()))
             .getData();
+    Map<Integer, List<BigDecimal>> rowsById = new HashMap<>();
     try (ArrowFileReader reader =
         new ArrowFileReader(new ByteArrayReadableSeekableByteChannel(queryResult), allocator)) {
-      assertTrue(reader.loadNextBatch());
-      VectorSchemaRoot root = reader.getVectorSchemaRoot();
-      assertEquals(1, root.getRowCount());
-      assertEquals(new BigDecimal("-9.50"), ((DecimalVector) root.getVector("d")).getObject(0));
-      StructVector s = (StructVector) root.getVector("s");
-      assertEquals(new BigDecimal("8.25"), s.getChild("amount", DecimalVector.class).getObject(0));
+      while (reader.loadNextBatch()) {
+        VectorSchemaRoot root = reader.getVectorSchemaRoot();
+        IntVector idVec = (IntVector) root.getVector("id");
+        DecimalVector dVec = (DecimalVector) root.getVector("d");
+        StructVector sVec = (StructVector) root.getVector("s");
+        DecimalVector amountVec = sVec.getChild("amount", DecimalVector.class);
+        for (int i = 0; i < root.getRowCount(); i++) {
+          BigDecimal dVal = dVec.isNull(i) ? null : dVec.getObject(i);
+          BigDecimal sVal = sVec.isNull(i) ? null : amountVec.getObject(i);
+          rowsById.put(idVec.get(i), Arrays.asList(dVal, sVal));
+        }
+      }
     }
+    assertEquals(3, rowsById.size());
+    assertEquals(Arrays.asList(new BigDecimal("-9.50"), new BigDecimal("8.25")), rowsById.get(1));
+    assertEquals(Arrays.asList((BigDecimal) null, null), rowsById.get(2));
+    assertEquals(Arrays.asList(new BigDecimal("3.25"), new BigDecimal("-1.50")), rowsById.get(3));
 
-    // Overflowing Decimal128 throws InvalidInputException and leaves the table at v3.
+    // Overflowing Decimal128 throws InvalidInputException for both insert and mergeInsert,
+    // leaving the table at v4.
     byte[] overflowIpc =
-        createNestedDecimal128Ipc(2, new BigDecimal("10000000.00"), new BigDecimal("1.00"));
+        createNestedDecimal128Ipc(
+            new int[] {4},
+            new BigDecimal[] {new BigDecimal("10000000.00")},
+            new BigDecimal[] {new BigDecimal("1.00")});
     InvalidInputException overflow =
         assertThrows(
             InvalidInputException.class,
             () ->
                 namespaceClient.insertIntoTable(
                     new InsertIntoTableRequest().id(tableId).mode("append"), overflowIpc));
-    assertTrue(overflow.getMessage().contains("d"), overflow.getMessage());
+    assertTrue(overflow.getMessage().contains("Column 'd'"), overflow.getMessage());
+    assertTrue(overflow.getMessage().contains("Decimal32(9, 2)"), overflow.getMessage());
+
+    byte[] nestedOverflowIpc =
+        createNestedDecimal128Ipc(
+            new int[] {1},
+            new BigDecimal[] {new BigDecimal("1.00")},
+            new BigDecimal[] {new BigDecimal("10000000.00")});
+    InvalidInputException mergeOverflow =
+        assertThrows(
+            InvalidInputException.class,
+            () ->
+                namespaceClient.mergeInsertIntoTable(
+                    new MergeInsertIntoTableRequest()
+                        .id(tableId)
+                        .addOnItem("id")
+                        .whenMatchedUpdateAll(true)
+                        .whenNotMatchedInsertAll(true),
+                    nestedOverflowIpc));
+    assertTrue(
+        mergeOverflow.getMessage().contains("Column 's.amount'"), mergeOverflow.getMessage());
+    assertTrue(mergeOverflow.getMessage().contains("Decimal32(9, 2)"), mergeOverflow.getMessage());
 
     try (Dataset dataset = Dataset.open(location, allocator)) {
-      assertEquals(3L, dataset.version());
+      assertEquals(4L, dataset.version());
+    }
+
+    // Overwrite mode replaces the schema with Decimal128 without narrowing.
+    namespaceClient.insertIntoTable(
+        new InsertIntoTableRequest().id(tableId).mode("overwrite"), overflowIpc);
+    try (Dataset dataset = Dataset.open(location, allocator)) {
+      assertEquals(
+          new ArrowType.Decimal(18, 2, 128),
+          dataset.getLanceSchema().fields().stream()
+              .filter(f -> f.getName().equals("d"))
+              .findFirst()
+              .orElseThrow()
+              .getType());
     }
   }
 
-  private byte[] createNestedDecimal128Ipc(int id, BigDecimal dVal, BigDecimal nestedVal)
+  private byte[] createNestedDecimal128Ipc(int[] ids, BigDecimal[] dVals, BigDecimal[] nestedVals)
       throws IOException {
     Field nestedField =
         new Field(
@@ -1640,12 +1731,25 @@ public class DirectoryNamespaceTest {
                 nestedField));
     try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
       root.allocateNew();
-      ((IntVector) root.getVector("id")).setSafe(0, id);
-      ((DecimalVector) root.getVector("d")).setSafe(0, dVal);
+      IntVector idVec = (IntVector) root.getVector("id");
+      DecimalVector dVec = (DecimalVector) root.getVector("d");
       StructVector s = (StructVector) root.getVector("s");
-      s.setIndexDefined(0);
-      s.getChild("amount", DecimalVector.class).setSafe(0, nestedVal);
-      root.setRowCount(1);
+      DecimalVector amountVec = s.getChild("amount", DecimalVector.class);
+      for (int i = 0; i < ids.length; i++) {
+        idVec.setSafe(i, ids[i]);
+        if (dVals[i] == null) {
+          dVec.setNull(i);
+        } else {
+          dVec.setSafe(i, dVals[i]);
+        }
+        if (nestedVals[i] == null) {
+          s.setNull(i);
+        } else {
+          s.setIndexDefined(i);
+          amountVec.setSafe(i, nestedVals[i]);
+        }
+      }
+      root.setRowCount(ids.length);
       ByteArrayOutputStream out = new ByteArrayOutputStream();
       try (ArrowStreamWriter writer = new ArrowStreamWriter(root, null, out)) {
         writer.start();

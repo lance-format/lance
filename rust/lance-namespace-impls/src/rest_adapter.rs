@@ -4177,6 +4177,9 @@ mod tests {
             assert_eq!(http_resp.status(), reqwest::StatusCode::BAD_REQUEST);
             let err_body: serde_json::Value = http_resp.json().await.unwrap();
             assert_eq!(err_body["code"], ErrorCode::InvalidInput.as_u32());
+            let err_msg = err_body["error"].as_str().unwrap();
+            assert!(err_msg.contains("Column 'd'"), "{err_msg}");
+            assert!(err_msg.contains("Decimal32(9, 2)"), "{err_msg}");
 
             let merge_url = format!(
                 "http://127.0.0.1:{}/v1/table/decimal_rest_table/merge_insert?on=id&when_matched_update_all=true&when_not_matched_insert_all=true",
@@ -4192,14 +4195,17 @@ mod tests {
             assert_eq!(merge_http_resp.status(), reqwest::StatusCode::BAD_REQUEST);
             let merge_err_body: serde_json::Value = merge_http_resp.json().await.unwrap();
             assert_eq!(merge_err_body["code"], ErrorCode::InvalidInput.as_u32());
+            let merge_err_msg = merge_err_body["error"].as_str().unwrap();
+            assert!(merge_err_msg.contains("Column 'd'"), "{merge_err_msg}");
+            assert!(merge_err_msg.contains("Decimal32(9, 2)"), "{merge_err_msg}");
 
             // Overflow through RestNamespace client maps to NamespaceError::InvalidInput
-            // and leaves the table at version 3.
+            // for both insert and merge_insert, and leaves the table at version 3.
             let err = fixture
                 .namespace
                 .insert_into_table(
                     InsertIntoTableRequest {
-                        id: Some(table_id),
+                        id: Some(table_id.clone()),
                         mode: Some("append".to_string()),
                         ..Default::default()
                     },
@@ -4211,6 +4217,32 @@ mod tests {
                 lance_core::Error::Namespace { source, .. } => {
                     let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
                     assert_eq!(ns_err.code(), ErrorCode::InvalidInput, "{ns_err}");
+                    assert!(ns_err.message().contains("Column 'd'"), "{ns_err}");
+                    assert!(ns_err.message().contains("Decimal32(9, 2)"), "{ns_err}");
+                }
+                other => panic!("expected NamespaceError::InvalidInput, got {other:?}"),
+            }
+
+            let merge_err = fixture
+                .namespace
+                .merge_insert_into_table(
+                    MergeInsertIntoTableRequest {
+                        id: Some(table_id),
+                        on: Some(vec!["id".to_string()]),
+                        when_matched_update_all: Some(true),
+                        when_not_matched_insert_all: Some(true),
+                        ..Default::default()
+                    },
+                    make_ipc(1, 1_000_000_000),
+                )
+                .await
+                .unwrap_err();
+            match &merge_err {
+                lance_core::Error::Namespace { source, .. } => {
+                    let ns_err = source.downcast_ref::<NamespaceError>().unwrap();
+                    assert_eq!(ns_err.code(), ErrorCode::InvalidInput, "{ns_err}");
+                    assert!(ns_err.message().contains("Column 'd'"), "{ns_err}");
+                    assert!(ns_err.message().contains("Decimal32(9, 2)"), "{ns_err}");
                 }
                 other => panic!("expected NamespaceError::InvalidInput, got {other:?}"),
             }
