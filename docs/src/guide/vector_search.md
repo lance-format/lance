@@ -317,9 +317,14 @@ matches. With deletions alone, L2 also accounts for the query's centroid
 distances. Above `k=100000`, Auto extrapolates the float-metric probe cap
 from its last two calibrated endpoints.
 
-An explicit effort overrides `nprobes`. Explicit `minimum_nprobes` and
-`maximum_nprobes` still apply. Filters can trigger further probing to fill
-the result within those bounds.
+Auto can start with more than `minimum_nprobes` partitions to improve recall,
+even without a filter. If the initial search finds too few candidates, Lance
+can search more partitions. `maximum_nprobes` caps the total per index segment
+across both stages.
+
+For a fixed budget, set `nprobes` alone. An explicit `search_effort` overrides
+`nprobes` but respects both bounds. To keep a fixed budget when supplying an
+effort, set `minimum_nprobes` and `maximum_nprobes` to the same value.
 
 Use `nprobes` and `refine_factor` to trade recall for query work:
 
@@ -436,6 +441,32 @@ recall = len(set(exact["id"].to_pylist()) & set(approx["id"].to_pylist())) / 10
 ```
 
 Use a representative set of query vectors and report average recall, not just a single query. A recall target alone is not sufficient: compare latency under the same data, filter, cache, and storage conditions.
+
+### Measure IVF probes
+
+Two searches can return the same `k` rows after probing different numbers
+of partitions. This example compares a minimum of four probes with a fixed
+budget of four for a single query on an `IVF_FLAT` or `IVF_PQ` index.
+
+```python
+nearest = {"column": "vector", "q": query_vector, "k": 10}
+metrics = ("deltas_searched", "partitions_ranked", "partitions_searched")
+for probes in ({"minimum_nprobes": 4}, {"nprobes": 4}):
+    stats = []
+    rows = dataset.scanner(
+        columns=["id", "_distance"],
+        nearest={**nearest, **probes},
+        scan_stats_callback=stats.append,
+    ).to_table()
+    counts = stats[0].all_counts
+    print(probes, rows.num_rows, {name: counts[name] for name in metrics})
+```
+
+`deltas_searched` counts index segments. `partitions_ranked` counts the
+partitions considered during routing. `partitions_searched` totals the probes
+across all segments. For example, a query that probes four partitions in each
+of two segments reports eight probes. Check recall against exact search
+before lowering the budget.
 
 ## Batch Queries
 
