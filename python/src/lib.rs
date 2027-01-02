@@ -29,10 +29,14 @@ use std::sync::Arc;
 use std::sync::atomic::{self, Ordering};
 
 use ::arrow::pyarrow::PyArrowType;
-use ::arrow_schema::Schema as ArrowSchema;
+use ::arrow_schema::{Schema as ArrowSchema, SchemaRef};
 use ::lance::arrow::json::ArrowJsonExt;
 use ::lance::datafusion::LanceTableProvider;
 use ::lance::index::DatasetIndexExt;
+use datafusion::catalog::{Session as DFSession, TableProvider};
+use datafusion::common::{Result as DFResult, Statistics};
+use datafusion::logical_expr::{Expr, TableProviderFilterPushDown, TableType};
+use datafusion::physical_plan::ExecutionPlan;
 use datafusion_ffi::proto::logical_extension_codec::FFI_LogicalExtensionCodec;
 use datafusion_ffi::table_provider::FFI_TableProvider;
 #[cfg(feature = "datagen")]
@@ -509,6 +513,57 @@ fn manifest_needs_migration(dataset: &Bound<'_, PyAny>) -> PyResult<bool> {
     ))
 }
 
+/// Polls the planning future with the Lance runtime entered.
+///
+/// `datafusion-ffi` enters its runtime when polling execution plans and record
+/// batch streams, but its `scan` future is polled on the consumer's executor.
+/// Lance planning opens local files, which requires a Tokio reactor. Entering
+/// the runtime per poll keeps the future `Send` and preserves cancellation:
+/// the guard never crosses an await and the inner future is dropped with the
+/// FFI future.
+#[derive(Debug)]
+struct RuntimeScopedProvider {
+    inner: Arc<dyn TableProvider>,
+    runtime: tokio::runtime::Handle,
+}
+
+#[async_trait::async_trait]
+impl TableProvider for RuntimeScopedProvider {
+    fn schema(&self) -> SchemaRef {
+        self.inner.schema()
+    }
+
+    fn table_type(&self) -> TableType {
+        self.inner.table_type()
+    }
+
+    fn supports_filters_pushdown(
+        &self,
+        filters: &[&Expr],
+    ) -> DFResult<Vec<TableProviderFilterPushDown>> {
+        self.inner.supports_filters_pushdown(filters)
+    }
+
+    fn statistics(&self) -> Option<Statistics> {
+        self.inner.statistics()
+    }
+
+    async fn scan(
+        &self,
+        state: &dyn DFSession,
+        projection: Option<&Vec<usize>>,
+        filters: &[Expr],
+        limit: Option<usize>,
+    ) -> DFResult<Arc<dyn ExecutionPlan>> {
+        let mut scan = self.inner.scan(state, projection, filters, limit);
+        std::future::poll_fn(|cx| {
+            let _runtime = self.runtime.enter();
+            scan.as_mut().poll(cx)
+        })
+        .await
+    }
+}
+
 #[pyclass(
     name = "FFILanceTableProvider",
     module = "lance",
@@ -550,12 +605,13 @@ impl FFILanceTableProvider {
         );
 
         let codec = ffi_logical_codec_from_pycapsule(session)?;
-        let ffi_provider = FFI_TableProvider::new_with_ffi_codec(
-            a_lance_table_provider,
-            true,
-            rt().get_runtime_handle(),
-            codec,
-        );
+        let runtime = rt().runtime.handle().clone();
+        let provider = Arc::new(RuntimeScopedProvider {
+            inner: a_lance_table_provider,
+            runtime: runtime.clone(),
+        });
+        let ffi_provider =
+            FFI_TableProvider::new_with_ffi_codec(provider, true, Some(runtime), codec);
         PyCapsule::new_with_value(py, ffi_provider, c"datafusion_table_provider")
     }
 }
@@ -579,6 +635,12 @@ fn ffi_logical_codec_from_pycapsule(obj: Bound<PyAny>) -> PyResult<FFI_LogicalEx
 
 #[cfg(test)]
 mod tests {
+    use std::task::{Context, Poll};
+    use std::time::Duration;
+
+    use arrow_schema::{DataType, Field, Schema};
+    use datafusion::prelude::SessionContext;
+
     use super::*;
 
     #[test]
@@ -586,5 +648,74 @@ mod tests {
         let first: &'static BackgroundExecutor = rt();
         let second: &'static BackgroundExecutor = rt();
         assert!(std::ptr::eq(first, second));
+    }
+
+    struct DropFlag(Arc<atomic::AtomicBool>);
+
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[derive(Debug)]
+    struct PendingScanProvider {
+        dropped: Arc<atomic::AtomicBool>,
+    }
+
+    #[async_trait::async_trait]
+    impl TableProvider for PendingScanProvider {
+        fn schema(&self) -> SchemaRef {
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int32, false)]))
+        }
+
+        fn table_type(&self) -> TableType {
+            TableType::Base
+        }
+
+        async fn scan(
+            &self,
+            _state: &dyn DFSession,
+            _projection: Option<&Vec<usize>>,
+            _filters: &[Expr],
+            _limit: Option<usize>,
+        ) -> DFResult<Arc<dyn ExecutionPlan>> {
+            let _flag = DropFlag(self.dropped.clone());
+            // Polling this timer outside a Tokio runtime panics, so the first
+            // poll proves the wrapper entered the runtime before the await.
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            unreachable!("the future is dropped before the timer fires")
+        }
+    }
+
+    #[test]
+    fn ffi_scan_enters_lance_runtime_on_every_poll() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dropped = Arc::new(atomic::AtomicBool::new(false));
+        let provider = RuntimeScopedProvider {
+            inner: Arc::new(PendingScanProvider {
+                dropped: dropped.clone(),
+            }),
+            runtime: runtime.handle().clone(),
+        };
+        let ctx = SessionContext::new();
+        let state = ctx.state();
+        // No runtime is entered on this thread; without the wrapper the first
+        // poll panics, and spawn/block_on variants would not drop the future.
+        let mut scan = provider.scan(&state, None, &[], None);
+        assert!(matches!(
+            scan.as_mut()
+                .poll(&mut Context::from_waker(std::task::Waker::noop())),
+            Poll::Pending
+        ));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(scan);
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "cancelling the FFI scan must drop the inner future"
+        );
     }
 }
