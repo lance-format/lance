@@ -848,6 +848,12 @@ impl<T: HnswElement> ArrowFixedSizeListVectorStore<T> {
         )?)
     }
 
+    /// The row id of the last appended vector.
+    pub fn last_row_id(&self) -> Option<u64> {
+        let last = self.committed_len().checked_sub(1)?;
+        Some(self.row_id_at(last as u32))
+    }
+
     fn row_id_at(&self, id: u32) -> u64 {
         debug_assert!((id as usize) < self.committed_len.load(Ordering::Acquire));
         // SAFETY: callers pass committed ids. Row ids are initialized before

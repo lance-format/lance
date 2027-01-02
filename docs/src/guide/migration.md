@@ -28,6 +28,13 @@ To recover, upgrade the writers, then rebuild the index with its original option
 
 ## Unreleased
 
+* `lance::dataset::mem_wal::index::HnswMemIndex::insert` and `insert_batches`
+  now return `InvalidInput` without indexing any rows from that call when a
+  nonempty batch starts at or before the last indexed row. Direct Rust callers
+  must submit batches in strictly increasing, non-overlapping row order. Lance's
+  shard writer, WAL replay, and `MemTable::insert` already do this and need no
+  changes.
+
 * Merge analysis can now report `MergeInsertJoinStrategy::Index` for an indexed
   merge. Rust callers that match `MergeInsertJoinStrategy` exhaustively must add
   an `Index` arm. Python callers that validate the `strategy` field in

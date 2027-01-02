@@ -264,6 +264,27 @@ impl HnswMemIndex {
         Ok(())
     }
 
+    fn last_row_position(&self) -> Option<RowPosition> {
+        match &self.state.get()?.storage {
+            HnswStorage::Float16(store) => store.last_row_id(),
+            HnswStorage::Float32(store) => store.last_row_id(),
+        }
+    }
+
+    /// A search limited to `max_row_position` reads a prefix of the inserted
+    /// vectors, so a batch out of row order would hide rows from it.
+    fn validate_row_order(&self, last: Option<RowPosition>, row_offset: RowPosition) -> Result<()> {
+        if let Some(last) = last
+            && row_offset <= last
+        {
+            return Err(Error::invalid_input(format!(
+                "HNSW index column '{}' must be inserted in row order: batch starts at row {row_offset}, not after row {last}",
+                self.column_name()
+            )));
+        }
+        Ok(())
+    }
+
     fn ensure_state(&self, shape: &(DataType, usize)) -> Result<&HnswState> {
         if self.state.get().is_none() {
             let (element, dim) = shape;
@@ -305,6 +326,9 @@ impl HnswMemIndex {
 
     /// Insert vectors from a single batch.
     ///
+    /// Batches must arrive in row order: a `row_offset` at or before the last
+    /// indexed row is an error.
+    ///
     /// The vector column is appended by reference; the Arrow values buffer is
     /// not copied for null-free or outer-null-only batches (surviving rows keep
     /// their original offsets in the retained buffer). Cosine batches with null
@@ -321,6 +345,7 @@ impl HnswMemIndex {
         }
         let shape = (vectors.value_type(), vectors.value_length() as usize);
         self.validate_shape(&shape, None)?;
+        self.validate_row_order(self.last_row_position(), row_offset)?;
         let state = self.ensure_state(&shape)?;
         match &state.storage {
             HnswStorage::Float16(store) => {
@@ -345,11 +370,13 @@ impl HnswMemIndex {
         graph.insert_batch(ids, &store.snapshot())
     }
 
-    /// Insert vectors from multiple batches.
+    /// Insert vectors from multiple batches, in the row order
+    /// [`Self::insert`] requires.
     pub fn insert_batches(&self, batches: &[StoredBatch]) -> Result<()> {
-        // Validate the entire group's shape before publishing any batch.
+        // Validate the entire group's shape and order before publishing any batch.
         let mut validated = Vec::with_capacity(batches.len());
         let mut expected_shape = self.state.get().map(|state| state.storage.shape());
+        let mut last_position = self.last_row_position();
         for stored in batches {
             let vectors = self.batch_vectors(&stored.data)?;
             if vectors.is_empty() {
@@ -358,6 +385,8 @@ impl HnswMemIndex {
             let shape = (vectors.value_type(), vectors.value_length() as usize);
             self.validate_shape(&shape, expected_shape.as_ref())?;
             expected_shape.get_or_insert(shape);
+            self.validate_row_order(last_position, stored.row_offset)?;
+            last_position = Some(stored.row_offset.saturating_add(vectors.len() as u64 - 1));
             validated.push((vectors, stored.row_offset));
         }
         if validated.is_empty() {
@@ -441,8 +470,8 @@ impl HnswMemIndex {
     /// Search for nearest neighbors of `query` with MVCC visibility.
     ///
     /// Distances are exact because the in-memory graph is backed by FLAT
-    /// vectors. Rows with positions greater than `max_row_position` are
-    /// filtered after graph search.
+    /// vectors. Rows with positions greater than `max_row_position` never take
+    /// a place in the search beam, so they cannot hide a visible neighbor.
     pub fn search(
         &self,
         query: &FixedSizeListArray,
@@ -497,7 +526,9 @@ impl HnswMemIndex {
                 if !Float16Type::row_eligible(values, self.distance_type) {
                     return Ok(Vec::new());
                 }
-                state.graph.search(values, params, &store.snapshot())?
+                state
+                    .graph
+                    .search_up_to_row(values, params, &store.snapshot(), max_row_position)?
             }
             HnswStorage::Float32(store) => {
                 let values = query_values
@@ -511,7 +542,9 @@ impl HnswMemIndex {
                 if !is_f32_slice_eligible(values, self.distance_type) {
                     return Ok(Vec::new());
                 }
-                state.graph.search(values, params, &store.snapshot())?
+                state
+                    .graph
+                    .search_up_to_row(values, params, &store.snapshot(), max_row_position)?
             }
         };
         let mut out: Vec<_> = results
@@ -1191,34 +1224,47 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_index_visibility_filter() {
+    /// Rows lie on a line with the query at its end. Whenever the limit hides
+    /// any, it hides more rows near the query than the beam holds.
+    #[rstest::rstest]
+    #[case::none_visible(0)]
+    #[case::fewer_visible_than_k(3)]
+    #[case::few_visible(10)]
+    #[case::most_visible(350)]
+    #[case::all_visible(u64::MAX)]
+    fn test_index_visibility_filter(
+        #[case] max_row_position: RowPosition,
+        #[values(DataType::Float16, DataType::Float32)] data_type: DataType,
+    ) {
         let dim = 8;
-        let n = 50;
+        let n = 400;
         let index = HnswMemIndex::with_capacity(
             1,
             "vector".to_string(),
             DistanceType::L2,
-            HnswBuildParams::default().num_edges(16).ef_construction(64),
+            HnswBuildParams::default().num_edges(8).ef_construction(32),
             n,
             64,
         );
-        let batch = make_batch(0, n, dim);
-        index.insert(&batch, 0).unwrap();
+        let values = Float32Array::from_iter_values((0..n * dim).map(|value| (value / dim) as f32));
+        let vectors = FixedSizeListArray::try_new(
+            Arc::new(Field::new("item", data_type.clone(), true)),
+            dim as i32,
+            arrow_cast::cast(&values, &data_type).unwrap(),
+            None,
+        )
+        .unwrap();
+        let query = vectors.slice(n - 1, 1);
+        let batch =
+            RecordBatch::try_from_iter([("vector", Arc::new(vectors) as arrow_array::ArrayRef)])
+                .unwrap();
+        // The first row has position 1, so that limit 0 hides them all.
+        on_one_thread(|| index.insert(&batch, 1)).unwrap();
 
-        let fsl = batch.column_by_name("vector").unwrap().as_fixed_size_list();
-        let query_inner = Float32Array::from(
-            fsl.value(40)
-                .as_primitive::<Float32Type>()
-                .values()
-                .to_vec(),
-        );
-        let query = FixedSizeListArray::try_new_from_values(query_inner, dim as i32).unwrap();
-
-        let results = index.search(&query, 5, Some(32), 10).unwrap();
-        for (_, pos) in &results {
-            assert!(*pos <= 10);
-        }
+        let results = index.search(&query, 5, Some(32), max_row_position).unwrap();
+        let positions: Vec<_> = results.iter().map(|&(_, position)| position).collect();
+        let nearest_visible: Vec<_> = (1..=max_row_position.min(n as u64)).rev().take(5).collect();
+        assert_eq!(positions, nearest_visible);
     }
 
     #[test]
@@ -1350,6 +1396,10 @@ mod tests {
                 let mut iters = 0u64;
                 while !stop.load(StdOrdering::Relaxed) {
                     let _ = index.search(&query, 5, Some(32), u64::MAX).unwrap();
+                    // Nearer rows keep arriving, but only the first is visible.
+                    let visible = index.search(&query, 5, Some(32), 0).unwrap();
+                    assert_eq!(visible.len(), 1);
+                    assert_eq!(visible[0].1, 0);
                     iters += 1;
                 }
                 iters
@@ -2373,6 +2423,26 @@ mod tests {
         assert!(index.insert_batches(&[big_batch_1, big_batch_2]).is_err());
         assert_eq!(index.state.get().unwrap().storage.committed_len(), 2);
         assert_eq!(index.state.get().unwrap().graph.indexed_len(), 2);
+
+        // Rows 0 and 1 are indexed, so the next batch starts at row 2 or later,
+        // and the batches of one group follow each other.
+        let at = |row_offset| StoredBatch::new(good_batch.data.clone(), row_offset, 1);
+        for (error, expected) in [
+            (
+                index.insert(&good_batch.data, 1),
+                "at row 1, not after row 1",
+            ),
+            (index.insert_batches(&[at(1)]), "at row 1, not after row 1"),
+            (
+                index.insert_batches(&[at(4), at(5)]),
+                "at row 5, not after row 5",
+            ),
+        ] {
+            let error = error.unwrap_err();
+            assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+            assert!(error.to_string().contains(expected), "{error}");
+            assert_eq!(index.len(), 2);
+        }
 
         // Query validation on HnswMemIndex::search:
         // 1. Outer null -> InvalidInput

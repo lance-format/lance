@@ -28,6 +28,8 @@ const DIST_COL: &str = "_distance";
 const DEFAULT_SEED: u64 = 100;
 const MIN_HNSW_M: usize = 4;
 const WORD_BITS: usize = usize::BITS as usize;
+/// What scoring a node through the graph costs, in vectors scored in id order.
+const GRAPH_VISIT_COST: usize = 8;
 
 /// Parameters for HNSW graph construction.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -246,6 +248,10 @@ pub struct SearchResult {
 #[derive(Debug, Clone, Copy)]
 struct BeamLimits {
     ef: usize,
+    /// Ids at or above this are walked but never returned.
+    readable_len: usize,
+    /// Give up after scoring more ids at or above `readable_len` than this.
+    max_hidden: usize,
     output_limit: usize,
 }
 
@@ -625,6 +631,20 @@ impl HnswGraph {
         params: SearchParams,
         vectors: &S,
     ) -> Result<Vec<SearchResult>> {
+        self.search_up_to_row(query, params, vectors, u64::MAX)
+    }
+
+    /// [`Self::search`] over the vectors whose row id is at most `max_row_id`.
+    ///
+    /// Row ids must not decrease as vector ids grow. A MemTable indexes its
+    /// rows in order, so its row positions qualify.
+    pub fn search_up_to_row<S: VectorSource>(
+        &self,
+        query: &[<S::Element as arrow_array::types::ArrowPrimitiveType>::Native],
+        params: SearchParams,
+        vectors: &S,
+        max_row_id: u64,
+    ) -> Result<Vec<SearchResult>> {
         if params.k == 0 {
             return Ok(Vec::new());
         }
@@ -647,9 +667,59 @@ impl HnswGraph {
         let neighbor_visible_len = visible_len;
         let visible_max_level = self.visible_max_level.load(Ordering::Acquire);
         let entry = self.visible_entry_point.load(Ordering::Acquire);
-        if entry as usize >= visible_len {
-            return Ok(Vec::new());
+
+        let mut readable_len = visible_len;
+        if vectors.row_id((visible_len - 1) as u32) > max_row_id {
+            let mut start = 0;
+            while start < readable_len {
+                let id = start.midpoint(readable_len);
+                if vectors.row_id(id as u32) <= max_row_id {
+                    start = id + 1;
+                } else {
+                    readable_len = id;
+                }
+            }
         }
+        // A beam wider than the graph finds nothing more; cap what it allocates.
+        let ef = params.ef.max(params.k).min(visible_len);
+        let to_result = |point: ScoredPoint| SearchResult {
+            id: point.id,
+            row_id: vectors.row_id(point.id),
+            distance: point.distance,
+        };
+        let score_readable = || {
+            let mut nearest = BinaryHeap::new();
+            for id in 0..readable_len as u32 {
+                let point = ScoredPoint::new(id, vectors.distance_to(query, id));
+                if nearest.len() < params.k {
+                    nearest.push(point);
+                } else if nearest.peek().is_some_and(|&furthest| point < furthest) {
+                    nearest.pop();
+                    nearest.push(point);
+                }
+            }
+            nearest
+                .into_sorted_vec()
+                .into_iter()
+                .map(to_result)
+                .collect()
+        };
+        // Filling the beam visits about `ef * visible_len / readable_len` nodes.
+        // Charge each visit `m` distances, and score the readable vectors in
+        // order instead when there are no more of them than that.
+        let beam_work = ef as u128 * self.params.m as u128 * visible_len as u128;
+        if readable_len < visible_len && (readable_len as u128).pow(2) <= beam_work {
+            return Ok(score_readable());
+        }
+
+        // Writes since `vectors` was captured can move the entry point past it.
+        // The first node is always there to start from, without a scan for a
+        // higher one.
+        let entry = if (entry as usize) < visible_len {
+            entry
+        } else {
+            0
+        };
 
         let mut visited = self
             .visited_pool
@@ -662,27 +732,24 @@ impl HnswGraph {
             });
         }
 
-        // A beam wider than the graph finds nothing more; cap what it allocates.
-        let ef = params.ef.max(params.k).min(visible_len);
+        // Unreadable rows can also crowd the query far more than that estimate.
+        // Once they cost as much as scoring the readable vectors, do that.
         let limits = BeamLimits {
             ef,
+            readable_len,
+            max_hidden: readable_len / GRAPH_VISIT_COST,
             output_limit: params.k,
         };
-        let candidates =
+        let nearest =
             self.beam_search_query(ep, 0, limits, neighbor_visible_len, &mut visited, |id| {
                 vectors.distance_to(query, id)
             });
         let _ = self.visited_pool.push(visited);
+        let Some(nearest) = nearest else {
+            return Ok(score_readable());
+        };
 
-        Ok(candidates
-            .into_iter()
-            .take(params.k)
-            .map(|point| SearchResult {
-                id: point.id,
-                row_id: vectors.row_id(point.id),
-                distance: point.distance,
-            })
-            .collect())
+        Ok(nearest.into_iter().take(params.k).map(to_result).collect())
     }
 
     /// Emit the Lance HNSW sub-index record batch.
@@ -751,8 +818,7 @@ impl HnswGraph {
         }
 
         // `publish_visible` stores the entry point before `visible_len`, so it
-        // can name a node outside this prefix. `search` returns no results in
-        // that case; an exported index cannot, so fall back to the deepest node
+        // can name a node outside this prefix. Fall back to the deepest node
         // the prefix does hold.
         let entry_point = {
             let published = self.visible_entry_point.load(Ordering::Acquire);
@@ -924,6 +990,8 @@ impl HnswGraph {
         current
     }
 
+    /// Returns `None` once the walk has scored more than `limits.max_hidden`
+    /// unreadable nodes.
     fn beam_search_query<F>(
         &self,
         ep: ScoredPoint,
@@ -932,7 +1000,7 @@ impl HnswGraph {
         visible_len: usize,
         visited: &mut VisitedList,
         distance: F,
-    ) -> Vec<ScoredPoint>
+    ) -> Option<Vec<ScoredPoint>>
     where
         F: Fn(u32) -> f32,
     {
@@ -946,27 +1014,37 @@ impl HnswGraph {
         visited.reset(visited_capacity);
         let _ = visited.insert(ep.id);
         candidates.push(Reverse(ep));
-        results.push(ep);
+        if (ep.id as usize) < limits.readable_len {
+            results.push(ep);
+        }
 
+        let mut hidden = 0;
         while let Some(Reverse(current)) = candidates.pop() {
             if results.len() == limits.ef
                 && results.peek().is_some_and(|&furthest| current > furthest)
             {
                 break;
             }
+            if hidden > limits.max_hidden {
+                return None;
+            }
 
             self.visit_published_neighbors(current.id, level, visible_len, |neighbor| {
                 if !visited.insert(neighbor) {
                     return;
                 }
+                let readable = (neighbor as usize) < limits.readable_len;
+                hidden += usize::from(!readable);
                 let candidate = ScoredPoint::new(neighbor, distance(neighbor));
                 if results.len() < limits.ef
                     || results.peek().is_some_and(|&furthest| candidate < furthest)
                 {
-                    if results.len() == limits.ef {
-                        results.pop();
+                    if readable {
+                        if results.len() == limits.ef {
+                            results.pop();
+                        }
+                        results.push(candidate);
                     }
-                    results.push(candidate);
                     candidates.push(Reverse(candidate));
                 }
             });
@@ -976,7 +1054,7 @@ impl HnswGraph {
         while results.len() > output_limit {
             results.pop();
         }
-        results.into_sorted_vec()
+        Some(results.into_sorted_vec())
     }
 
     fn greedy_search_build<F>(
@@ -1645,6 +1723,116 @@ mod tests {
             .search(query, SearchParams::new(5, usize::MAX), &snapshot)
             .unwrap();
         assert!(widest.iter().any(|point| point.id == 42));
+    }
+
+    /// The entry point is the highest node. It can hold a row past the limit, or
+    /// one written after the reader's snapshot. Neither may hide the rows before.
+    #[test]
+    fn test_search_with_an_entry_point_it_may_not_return() {
+        let (rows, dim) = (600, 8);
+        let store = Arc::new(
+            ArrowFixedSizeListVectorStore::try_new(rows, 2, dim, DistanceType::L2).unwrap(),
+        );
+        let vectors = fsl(rows, dim);
+        let first_half = Arc::new(vectors.slice(0, rows / 2));
+        let second_half = Arc::new(vectors.slice(rows / 2, rows / 2));
+        store.append_batch(first_half, 0).unwrap();
+        let earlier = store.snapshot();
+        store.append_batch(second_half, rows as u64 / 2).unwrap();
+        let snapshot = store.snapshot();
+        // With this many rows before the entry point, the search walks the graph.
+        let (graph, entry) = (0..)
+            .find_map(|seed| {
+                let params = BuildParams::mem_wal_default()
+                    .num_edges(8)
+                    .ef_construction(32)
+                    .seed(seed);
+                let graph = HnswGraph::try_new(rows, params).unwrap();
+                graph
+                    .insert_batch_serial(0..rows as u32, &snapshot)
+                    .unwrap();
+                let entry = graph.visible_entry_point.load(Ordering::Acquire);
+                (entry as usize >= rows / 2).then_some((graph, entry))
+            })
+            .unwrap();
+
+        let query = snapshot.vector(entry);
+        let params = SearchParams::new(5, 16);
+        let nearest_before = |end: u32| (end - 5..end).rev().collect::<Vec<_>>();
+        let ids = |found: Vec<SearchResult>| found.iter().map(|r| r.id).collect::<Vec<_>>();
+
+        let limited = graph.search_up_to_row(query, params, &snapshot, u64::from(entry) - 1);
+        assert_eq!(ids(limited.unwrap()), nearest_before(entry));
+        let from_earlier = graph.search(query, params, &earlier);
+        assert_eq!(ids(from_earlier.unwrap()), nearest_before(rows as u32 / 2));
+    }
+
+    /// Counts the distances a search computes.
+    struct CountingSource {
+        vectors: VectorStoreSnapshot,
+        scored: AtomicUsize,
+    }
+
+    impl VectorSource for CountingSource {
+        type Element = Float32Type;
+
+        fn len(&self) -> usize {
+            self.vectors.len()
+        }
+
+        fn dim(&self) -> usize {
+            self.vectors.dim()
+        }
+
+        fn distance_type(&self) -> DistanceType {
+            self.vectors.distance_type()
+        }
+
+        fn row_id(&self, id: u32) -> u64 {
+            self.vectors.row_id(id)
+        }
+
+        fn vector(&self, id: u32) -> &[f32] {
+            self.vectors.vector(id)
+        }
+
+        fn distance_to(&self, query: &[f32], id: u32) -> f32 {
+            self.scored.fetch_add(1, Ordering::Relaxed);
+            self.vectors.distance_to(query, id)
+        }
+    }
+
+    /// The query sits among 800 rows it may not read, next to 400 it may. The
+    /// search must not walk through all 800 to reach them.
+    #[test]
+    fn test_search_leaves_a_crowd_of_unreadable_rows() {
+        let (readable, hidden, dim) = (400, 800, 8);
+        let rows = readable + hidden;
+        let store = Arc::new(
+            ArrowFixedSizeListVectorStore::try_new(rows, 1, dim, DistanceType::L2).unwrap(),
+        );
+        let ids = store.append_batch(fsl(rows, dim), 0).unwrap();
+        let params = BuildParams::mem_wal_default()
+            .num_edges(4)
+            .ef_construction(32);
+        let graph = HnswGraph::try_new(rows, params).unwrap();
+        graph.insert_batch_serial(ids, &store.snapshot()).unwrap();
+
+        let source = CountingSource {
+            vectors: store.snapshot(),
+            scored: AtomicUsize::new(0),
+        };
+        let query = source.vector(rows as u32 - 1);
+        let found = graph
+            .search_up_to_row(query, SearchParams::new(5, 5), &source, readable as u64 - 1)
+            .unwrap();
+        let found: Vec<_> = found.iter().map(|result| result.id).collect();
+        assert_eq!(found, [399, 398, 397, 396, 395]);
+        let scored = source.scored.load(Ordering::Relaxed);
+        assert!(
+            (readable + 1..hidden).contains(&scored),
+            "scored {scored} vectors"
+        );
     }
 
     /// Each node's neighbor lists are charged as it is inserted and hold
