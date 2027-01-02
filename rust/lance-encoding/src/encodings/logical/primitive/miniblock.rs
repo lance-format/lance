@@ -26,12 +26,22 @@ pub(crate) const MAX_LARGE_MINIBLOCK_BYTES: u64 = 1 << 31;
 const DEFAULT_MAX_MINIBLOCK_VALUES: u64 = 4096;
 /// Largest count expressible by the four bits of `log_num_values`.
 pub(crate) const MAX_CONFIGURABLE_MINIBLOCK_VALUES: u64 = 32768;
+const ENV_LANCE_MINIBLOCK_MAX_VALUES: &str = "LANCE_MINIBLOCK_MAX_VALUES";
+
+fn parse_max_miniblock_values(raw: &str) -> Option<u64> {
+    match lance_core::utils::parse::parse_env_int::<u64>(ENV_LANCE_MINIBLOCK_MAX_VALUES, raw, 0) {
+        Ok(values) => Some(values.clamp(1, MAX_CONFIGURABLE_MINIBLOCK_VALUES)),
+        Err(err) => {
+            log::warn!("{err}; falling back to default {DEFAULT_MAX_MINIBLOCK_VALUES}");
+            None
+        }
+    }
+}
 
 static CONFIGURED_MAX_MINIBLOCK_VALUES: LazyLock<Option<u64>> = LazyLock::new(|| {
-    std::env::var("LANCE_MINIBLOCK_MAX_VALUES")
+    std::env::var(ENV_LANCE_MINIBLOCK_MAX_VALUES)
         .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|values| values.clamp(1, MAX_CONFIGURABLE_MINIBLOCK_VALUES))
+        .and_then(|raw| parse_max_miniblock_values(&raw))
 });
 
 pub static MAX_MINIBLOCK_VALUES: LazyLock<u64> =
@@ -348,6 +358,7 @@ mod tests {
     #[case::custom_value(Some("256"), Some(256))]
     #[case::non_power_of_two(Some("9000"), Some(9000))]
     #[case::can_raise_to_32k(Some("32768"), Some(32768))]
+    #[case::trims_whitespace(Some(" 8192 \n"), Some(8192))]
     #[case::clamps_zero_to_one(Some("0"), Some(1))]
     #[case::clamps_above_max(Some("99999"), Some(MAX_CONFIGURABLE_MINIBLOCK_VALUES))]
     #[case::invalid_falls_back_to_default(Some("not_a_number"), None)]
