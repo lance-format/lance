@@ -114,6 +114,7 @@ import org.lance.namespace.model.UpdateTableTagRequest;
 import org.lance.namespace.model.UpdateTableTagResponse;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
@@ -174,7 +175,8 @@ public class RestNamespace implements LanceNamespace, Closeable {
   private static final ObjectMapper OBJECT_MAPPER =
       new ObjectMapper()
           .registerModule(new JavaTimeModule())
-          .registerModule(new JsonNullableModule());
+          .registerModule(new JsonNullableModule())
+          .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false);
 
   private long nativeRestNamespaceHandle;
   // Native calls hold the read lock so close() cannot free the handle underneath them.
@@ -732,7 +734,7 @@ public class RestNamespace implements LanceNamespace, Closeable {
     }
   }
 
-  private static <T> T fromJson(String json, Class<T> clazz) {
+  static <T> T fromJson(String json, Class<T> clazz) {
     try {
       return OBJECT_MAPPER.readValue(json, clazz);
     } catch (JsonProcessingException e) {
