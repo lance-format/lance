@@ -1159,10 +1159,13 @@ def _coerce_query_vector(
     elif (
         target_element_type is not None
         and not is_int8_target
+        and not pa.types.is_uint8(target_element_type)
         and query.type != target_element_type
     ):
         # Arrow arrays and Series keep their own precision up to here, and the
         # scanner only converts Float32 queries to the column's element type.
+        # Queries on UInt8 columns drop their fraction later. Rounding them to
+        # Float32 first could move a coordinate up to the next integer.
         query = _cast_query_array(query, query_float_type)
 
     if is_int8_target:
@@ -1229,6 +1232,7 @@ def _build_vector_search_query(
         matching element type. Mismatched types are cast to Int8 for Int8 columns
         and normally to Float32 for other columns. On Float64 columns, integers
         outside Float32's exact range use a checked Float64 cast.
+        A single Arrow or pandas query on a UInt8 column drops its fraction directly.
         Python lists and NumPy arrays retain double precision on Float64 columns.
         Batch queries return up to ``k`` rows per query vector and include a
         non-null Int32 ``query_index`` as the first output column.
