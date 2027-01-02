@@ -6155,6 +6155,46 @@ async fn test_concurrent_branch_deletes_and_listing(#[case] use_storage: bool) {
     }
 }
 
+#[rstest]
+#[case::local(false)]
+#[case::storage(true)]
+#[tokio::test]
+async fn test_concurrent_tag_deletes_and_listing(#[case] use_storage: bool) {
+    let tempdir = TempDir::default();
+    let uri = if use_storage {
+        let path_prefix = if cfg!(windows) { "/" } else { "" };
+        format!("file-object-store://{path_prefix}{}", tempdir.path_str())
+    } else {
+        tempdir.path_str()
+    };
+    let data = gen_batch()
+        .col("id", array::step::<Int32Type>())
+        .into_reader_rows(RowCount::from(2), BatchCount::from(1));
+    let dataset = Dataset::write(data, &uri, None).await.unwrap();
+    const TAG_COUNT: usize = 32;
+    for i in 0..TAG_COUNT {
+        dataset.tags().create(&format!("t{i}"), 1).await.unwrap();
+    }
+    let deleted = AtomicBool::new(false);
+    let deletes = async {
+        futures::future::join_all((0..TAG_COUNT).map(|i| {
+            let dataset = dataset.clone();
+            async move { dataset.tags().delete(&format!("t{i}")).await.unwrap() }
+        }))
+        .await;
+        deleted.store(true, AtomicOrdering::SeqCst);
+    };
+    // A tag deleted between the LIST and the read of its record is skipped.
+    let list = async {
+        while !deleted.load(AtomicOrdering::SeqCst) {
+            dataset.tags().list().await.unwrap();
+            tokio::task::yield_now().await;
+        }
+    };
+    tokio::join!(deletes, list);
+    assert!(dataset.tags().list().await.unwrap().is_empty());
+}
+
 #[derive(Debug)]
 struct DirectoryMarkerStore {
     inner: Arc<dyn StorageBackend>,

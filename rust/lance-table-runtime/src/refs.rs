@@ -852,12 +852,11 @@ impl Branches<'_> {
         });
         let page = futures::stream::iter(branches)
             .map(|(name, path)| async move {
-                match BranchContents::from_path(&path, self.storage(), &name).await {
-                    Ok(contents) => Ok(Some((name, contents))),
-                    // A concurrent delete can remove a ref between LIST and GET.
-                    Err(Error::NotFound { .. }) => Ok(None),
-                    Err(error) => Err(error),
-                }
+                // A concurrent delete can remove a ref between LIST and GET.
+                let contents =
+                    read_listed_ref(|| BranchContents::from_path(&path, self.storage(), &name))
+                        .await?;
+                Ok::<_, Error>(contents.map(|contents| (name, contents)))
             })
             .buffer_unordered(10)
             .try_filter_map(futures::future::ok)
@@ -2335,6 +2334,62 @@ where
     parse_ref_json(path, &storage.read_one_all(path).await?)
 }
 
+/// Read a ref record found by a LIST. Returns `None` when a concurrent delete
+/// removed the record between the LIST and the read.
+pub(crate) async fn read_listed_ref<T, F, Fut>(read: F) -> Result<Option<T>>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let result = read().await;
+    #[cfg(windows)]
+    let result = retry_delete_pending(result, &read).await;
+    match result {
+        Ok(contents) => Ok(Some(contents)),
+        Err(Error::NotFound { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// On Windows, opening a file that another handle is deleting fails with
+/// "access denied" instead of "not found" until the delete completes.
+#[cfg(windows)]
+async fn retry_delete_pending<T, F, Fut>(mut result: Result<T>, read: &F) -> Result<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    for _ in 0..10 {
+        match &result {
+            Err(error) if is_access_denied(error) => {}
+            _ => break,
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        result = read().await;
+    }
+    result
+}
+
+#[cfg(windows)]
+fn is_access_denied(error: &Error) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && io.kind() == ErrorKind::PermissionDenied
+        {
+            return true;
+        }
+        if matches!(
+            error.downcast_ref::<StorageError>(),
+            Some(StorageError::PermissionDenied { .. })
+        ) {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
 fn parse_ref_json<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T> {
     let json_str =
         std::str::from_utf8(bytes).map_err(|e| Error::corrupt_file(path.clone(), e.to_string()))?;
@@ -2601,6 +2656,60 @@ mod tests {
         Mock, MockServer, Request, ResponseTemplate,
         matchers::{header, method},
     };
+
+    #[tokio::test]
+    async fn test_read_listed_ref_skips_only_missing_records() {
+        let found = read_listed_ref(|| async { Ok::<_, Error>(7) })
+            .await
+            .unwrap();
+        assert_eq!(found, Some(7));
+
+        let missing = read_listed_ref(|| async { Err::<u32, _>(Error::not_found("t.json")) })
+            .await
+            .unwrap();
+        assert_eq!(missing, None);
+
+        // Any other failure still fails the listing.
+        let failed = read_listed_ref(|| async { Err::<u32, _>(Error::io("corrupt record")) }).await;
+        assert!(failed.is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn test_read_listed_ref_retries_delete_pending_records() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn denied() -> Error {
+            Error::io_source(Box::new(std::io::Error::from(ErrorKind::PermissionDenied)))
+        }
+
+        // Denied while the delete completes, then gone: the record is skipped.
+        let attempts = AtomicUsize::new(0);
+        let skipped = read_listed_ref(|| {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    Err::<u32, _>(denied())
+                } else {
+                    Err(Error::not_found("t.json"))
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(skipped, None);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+
+        // A denial that persists is a real permission error.
+        let attempts = AtomicUsize::new(0);
+        let failed = read_listed_ref(|| {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            async { Err::<u32, _>(denied()) }
+        })
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(attempts.load(Ordering::SeqCst), 11);
+    }
 
     #[tokio::test]
     async fn duplicate_branch_paths_use_canonical_metadata_on_every_page() {
