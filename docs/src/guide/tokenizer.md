@@ -113,8 +113,16 @@ on the index. A phrase query for `>>` matches two consecutive `>` tokens,
 including `> >`. A match query for `>>` can also find a single `>`.
 
 `split_on_numerics` and `preserve_original` only take effect when
-`split_identifiers=True`. The code profile also disables stemming and stop-word
-removal, and keeps the default `max_token_length` of 40.
+`split_identifiers=True`. The code profile disables stemming and stop-word
+removal.
+
+By default, **identifiers of 40 UTF-8 bytes or more are dropped**. For example,
+a search for `AbstractSingletonProxyFactoryBeanTransactionInterceptorConfig`
+will miss the class declaration. To keep the full name, set
+`max_token_length=128` when creating the index, or use `None` to disable the
+[length limit](#token-length-limit). Splitting happens before filtering, so
+shorter subwords can survive even when `preserve_original=True` cannot keep
+the full name.
 
 Because `split_identifiers` defaults to `False`, `getUserName` is not found by
 `user`; enable splitting to match subwords:
@@ -137,9 +145,17 @@ tokens = lance.tokenize(
 
 When identifiers are split, subwords are assigned consecutive positions starting
 at the identifier's position, and the preserved original identifier is stored at
-the first position with a length covering all subwords. With
-`with_position=True`, phrase queries can match subword sequences inside a single
-identifier, such as `'user name'` within `getUserName`.
+the first position. With `with_position=True`, phrase queries can match
+subword sequences inside a single identifier, such as `'user name'` within
+`getUserName`.
+
+For an exact phrase that continues past a split identifier, keep the case
+boundaries or spell out the subwords. In `getUserName(request)`, the tokens
+`getusername` and `get` start at position 0, followed by `user` at 1, `name`
+at 2 and `request` at 3. Both `"getUserName request"` and
+`"get user name request"` match. The phrase `"getusername request"` expects
+`request` at position 1, so it misses the call even though `getusername`
+alone matches.
 
 For BM25 scoring, tokens at the same position in split code identifiers count
 once toward document length, whether or not positions are stored. The preserved
