@@ -32,7 +32,7 @@ use lance_index::{
         bq::{
             RQBuildParams, RQRotationType,
             builder::RabitQuantizer,
-            storage::{RabitQuantizationMetadata, RabitQueryEstimator},
+            storage::{RabitQuantizationMetadata, RabitQueryEstimator, rabit_vector_dim},
         },
         flat::index::{FlatBinQuantizer, FlatIndex, FlatMetadata, FlatQuantizer},
         hnsw::{HNSW, builder::HnswBuildParams},
@@ -216,7 +216,12 @@ impl NormalizedQuantizerSummary {
             Self::Flat { dim } | Self::FlatBin { dim } => *dim,
             Self::Scalar(meta) => meta.dim,
             Self::Product { dimension, .. } => *dimension,
-            Self::Rabit { code_dim, .. } => *code_dim as usize,
+            Self::Rabit {
+                code_dim,
+                num_bits,
+                query_estimator,
+                ..
+            } => rabit_vector_dim(*code_dim as usize, *num_bits, *query_estimator),
         }
     }
 

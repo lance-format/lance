@@ -74,6 +74,7 @@ use lance_table::io::manifest::read_manifest_indexes;
 mod create;
 mod fts_covered_merge_receipt;
 mod fts_lone_task_receipt;
+mod legacy_rq;
 mod lifecycle;
 mod loading_behaviors;
 mod merge;

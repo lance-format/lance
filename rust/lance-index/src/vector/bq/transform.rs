@@ -450,6 +450,7 @@ impl Transformer for RQTransformer {
     #[instrument(name = "RQTransformer::transform", level = "debug", skip_all)]
     fn transform(&self, batch: &RecordBatch) -> Result<RecordBatch> {
         let has_split_codes = self.rq.num_bits() == 1
+            || self.rq.metadata_ref().query_estimator == RabitQueryEstimator::ResidualQuery
             || (batch.column_by_name(RABIT_BLOCKED_EX_CODE_COLUMN).is_some()
                 && batch.column_by_name(EX_ADD_FACTORS_COLUMN).is_some()
                 && batch.column_by_name(EX_SCALE_FACTORS_COLUMN).is_some());
@@ -495,11 +496,11 @@ impl Transformer for RQTransformer {
             return self.transform_raw_query(batch, residual_vectors, &res_norm_square);
         }
 
-        let rq_codes = self.rq.quantize_split(residual_vectors)?;
-        let codes_fsl = rq_codes.binary_codes.as_fixed_size_list();
+        let rq_codes = self.rq.quantize(residual_vectors)?;
+        let codes_fsl = rq_codes.as_fixed_size_list();
         debug_assert_eq!(codes_fsl.len(), batch.num_rows());
 
-        let mut batch = batch.try_with_column(self.rq.field(), rq_codes.binary_codes)?;
+        let mut batch = batch.try_with_column(self.rq.field(), rq_codes)?;
         if self.rq.metadata_ref().query_estimator == RabitQueryEstimator::ResidualQuery {
             // Preserve the released residual-query estimator and factor layout.
             let ip_rq_res = match residual_vectors.value_type() {
@@ -960,5 +961,111 @@ mod tests {
         let ex_scale_factors = factors.ex_scale_factors.unwrap();
         assert!((ex_add_factors.value(0) + 2.6666667).abs() < 1e-5);
         assert!((ex_scale_factors.value(0) + 1.1111112).abs() < 1e-5);
+    }
+
+    #[rstest]
+    #[case::fast_l2(RQRotationType::Fast, DistanceType::L2)]
+    #[case::fast_dot(RQRotationType::Fast, DistanceType::Dot)]
+    #[case::matrix_l2(RQRotationType::Matrix, DistanceType::L2)]
+    #[case::matrix_dot(RQRotationType::Matrix, DistanceType::Dot)]
+    fn test_rq_transformer_legacy_expanded_multi_bit_residual_query(
+        #[case] rotation: RQRotationType,
+        #[case] distance: DistanceType,
+    ) {
+        use super::SCALE_FACTORS_COLUMN;
+        use crate::vector::bq::storage::{RABIT_CODE_COLUMN, RabitQueryEstimator};
+        use crate::vector::quantizer::{Quantization, Quantizer};
+
+        let (dim, num_bits, code_dim, rows) = (16usize, 4u8, 64usize, 4usize);
+        let mut ref_meta =
+            RabitQuantizer::new_with_rotation::<Float32Type>(1, code_dim as i32, rotation)
+                .metadata(None);
+        ref_meta.query_estimator = RabitQueryEstimator::ResidualQuery;
+        let mut legacy_meta = ref_meta.clone();
+        legacy_meta.num_bits = num_bits;
+
+        let Quantizer::Rabit(ref_rq) = RabitQuantizer::from_metadata(&ref_meta, distance).unwrap()
+        else {
+            panic!("expected RabitQuantizer");
+        };
+        let Quantizer::Rabit(legacy_rq) =
+            RabitQuantizer::from_metadata(&legacy_meta, distance).unwrap()
+        else {
+            panic!("expected RabitQuantizer");
+        };
+        assert_eq!(legacy_rq.dim(), dim);
+
+        let build_fsl = |n: usize, width: usize, f: fn(usize, usize) -> f32| {
+            let mut vals = Vec::with_capacity(n * width);
+            for r in 0..n {
+                for c in 0..dim {
+                    vals.push(f(r, c));
+                }
+                vals.resize((r + 1) * width, 0.0);
+            }
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vals), width as i32).unwrap()
+        };
+        fn res_val(r: usize, c: usize) -> f32 {
+            ((r * 7 + c * 13 + 1) % 29) as f32 * 0.11 - 1.3
+        }
+        fn cen_val(p: usize, c: usize) -> f32 {
+            ((p * 5 + c * 3 + 1) % 17) as f32 * 0.07
+        }
+
+        let part_ids = Arc::new(UInt32Array::from(vec![0, 1, 0, 1])) as ArrayRef;
+        let centroid_dists = Arc::new(Float32Array::from(vec![1.2, 2.3, 0.7, 1.9])) as ArrayRef;
+        let make_batch = |width| {
+            RecordBatch::try_from_iter(vec![
+                (
+                    "vector",
+                    Arc::new(build_fsl(rows, width, res_val)) as ArrayRef,
+                ),
+                (PART_ID_COLUMN, part_ids.clone()),
+                (CENTROID_DIST_COLUMN, centroid_dists.clone()),
+            ])
+            .unwrap()
+        };
+
+        let legacy_tx =
+            RQTransformer::new(legacy_rq, distance, build_fsl(2, dim, cen_val), "vector").unwrap();
+        let ref_tx =
+            RQTransformer::new(ref_rq, distance, build_fsl(2, code_dim, cen_val), "vector")
+                .unwrap();
+
+        let transformed = legacy_tx.transform(&make_batch(dim)).unwrap();
+        let expected = ref_tx.transform(&make_batch(code_dim)).unwrap();
+
+        for absent in [
+            ERROR_FACTORS_COLUMN,
+            RABIT_BLOCKED_EX_CODE_COLUMN,
+            EX_ADD_FACTORS_COLUMN,
+            EX_SCALE_FACTORS_COLUMN,
+        ] {
+            assert!(transformed.column_by_name(absent).is_none(), "{absent}");
+        }
+        assert_eq!(
+            transformed[RABIT_CODE_COLUMN]
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<UInt8Type>()
+                .values(),
+            expected[RABIT_CODE_COLUMN]
+                .as_fixed_size_list()
+                .values()
+                .as_primitive::<UInt8Type>()
+                .values(),
+        );
+        for col in [ADD_FACTORS_COLUMN, SCALE_FACTORS_COLUMN] {
+            let got = transformed[col].as_primitive::<Float32Type>().values();
+            let want = expected[col].as_primitive::<Float32Type>().values();
+            for (g, w) in got.iter().zip(want.iter()) {
+                assert!((g - w).abs() < 1e-5, "{col}: {g} != {w}");
+            }
+        }
+        assert_eq!(legacy_tx.transform(&transformed).unwrap(), transformed);
+
+        let mut bad_meta = legacy_meta;
+        bad_meta.num_bits = 3;
+        assert!(RabitQuantizer::from_metadata(&bad_meta, distance).is_err());
     }
 }

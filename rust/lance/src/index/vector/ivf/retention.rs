@@ -241,7 +241,7 @@ pub fn quantizer_dimension(quantizer: &Quantizer) -> usize {
         Quantizer::FlatBin(quantizer) => quantizer.metadata(None).dim,
         Quantizer::Product(quantizer) => quantizer.dimension,
         Quantizer::Scalar(quantizer) => quantizer.metadata(None).dim,
-        Quantizer::Rabit(quantizer) => quantizer.metadata(None).rotated_dim(),
+        Quantizer::Rabit(quantizer) => quantizer.dim(),
     }
 }
 
