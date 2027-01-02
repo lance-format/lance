@@ -118,6 +118,7 @@ impl Dataset {
             )));
         }
         let version = self.manifest.version;
+        let mut fragments = Vec::with_capacity(slices.len());
         for &FragmentSlice {
             fragment_id,
             row_offset,
@@ -144,22 +145,31 @@ impl Dataset {
             {
                 return Err(error("is outside fragment bounds", physical_rows));
             }
+            fragments.push(fragment);
         }
-        let fragment_ids = slices
-            .iter()
-            .map(|slice| slice.fragment_id)
-            .collect::<RoaringBitmap>();
+        let all = self.fragments();
+        // The cached bitmap holds the IDs of the manifest this handle loaded.
+        let unique_ids = self.table_state.is_stored_manifest(&self.manifest)
+            && all.len() as u64 == self.fragment_bitmap().len();
         let mut manifest = self.manifest.as_ref().clone();
-        manifest.fragments = Arc::new(
-            self.manifest
-                .fragments
+        manifest.fragments = Arc::new(if unique_ids {
+            // `find_fragment` borrows from `all`, so offsets give the manifest's order.
+            fragments.sort_unstable_by_key(|fragment| all.element_offset(fragment));
+            fragments.dedup_by_key(|fragment| fragment.id);
+            fragments.into_iter().cloned().collect()
+        } else {
+            // Manifests from Lance 0.16 and earlier can repeat an ID: keep every entry.
+            let fragment_ids = slices
                 .iter()
+                .map(|slice| slice.fragment_id)
+                .collect::<RoaringBitmap>();
+            all.iter()
                 .filter(|fragment| {
                     u32::try_from(fragment.id).is_ok_and(|id| fragment_ids.contains(id))
                 })
                 .cloned()
-                .collect(),
-        );
+                .collect()
+        });
         // With an index section, a filtered scan reads the manifest file again.
         manifest.index_section = None;
         let state = PartialState {
@@ -815,6 +825,59 @@ mod tests {
             dataset.version().version
         );
         assert!(message.contains(&fields), "{message}");
+    }
+
+    /// Manifests from Lance 0.10 and earlier can list fragments out of ID order,
+    /// and those from 0.16 and earlier can repeat an ID.
+    #[rstest]
+    #[case::current(&[0, 1, 2], true, &[1, 2], 10)]
+    #[case::unsorted(&[2, 0, 1], true, &[2, 1], 10)]
+    #[case::duplicate_ids(&[0, 1, 1, 2], true, &[1, 1, 2], 17)]
+    #[case::replaced_manifest(&[1, 1, 2], false, &[1, 1, 2], 17)]
+    #[tokio::test]
+    async fn serialize_partial_state_lists_named_fragments_in_manifest_order(
+        #[case] manifest_ids: &[u64],
+        #[case] loaded: bool,
+        #[case] listed_ids: &[u64],
+        #[case] rows: usize,
+    ) {
+        let (dir, mut dataset) = fixture(false).await;
+        let mut manifest = dataset.manifest.as_ref().clone();
+        manifest.fragments = Arc::new(
+            manifest_ids
+                .iter()
+                .map(|&id| dataset.find_fragment(id).unwrap().clone())
+                .collect(),
+        );
+        if loaded {
+            let location = dataset.manifest_location().clone();
+            dataset.set_manifest(Arc::new(manifest), location);
+        } else {
+            // The handle's cached fragment bitmap still holds IDs 0, 1 and 2.
+            dataset.manifest = Arc::new(manifest);
+        }
+        // Descending fragment order, two slices of fragment 1, none of fragment 0.
+        let slices =
+            [(2, 5, 3), (1, 6, 4), (1, 0, 4)].map(|(fragment_id, row_offset, row_count)| {
+                FragmentSlice {
+                    fragment_id,
+                    row_offset,
+                    row_count,
+                }
+            });
+        let state = dataset.serialize_partial_state(&slices).unwrap();
+        let encoded = PartialState::decode(state.as_slice()).unwrap().manifest;
+        let manifest = pb::Manifest::decode(encoded.as_slice()).unwrap();
+        let fragment_ids = manifest.fragments.iter().map(|fragment| fragment.id);
+        assert_eq!(fragment_ids.collect::<Vec<_>>(), listed_ids);
+
+        let mut scanner = dataset.scan();
+        scanner.project(&["id"]).unwrap();
+        scanner.with_fragment_slices(&slices).await.unwrap();
+        let expected = ids(&[scanner.try_into_batch().await.unwrap()]);
+        assert_eq!(expected.len(), rows);
+        let builder = DatasetBuilder::from_uri(&dir);
+        assert_eq!(scan_ids(builder, &state, None).await, expected);
     }
 
     #[tokio::test]
