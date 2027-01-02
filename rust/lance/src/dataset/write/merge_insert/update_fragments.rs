@@ -19,7 +19,7 @@ use crate::{
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchIterator, UInt64Array};
 use arrow_buffer::NullBuffer;
-use arrow_schema::{DataType, Field};
+use arrow_schema::{DataType, Field, SchemaBuilder};
 use datafusion::common::tree_node::{Transformed, TreeNode};
 use datafusion::physical_plan::replace_children_if_necessary;
 use datafusion::{
@@ -51,6 +51,7 @@ use lance_datafusion::{
 };
 use lance_file::version::ConcreteFileVersion;
 use lance_table::format::Fragment;
+use lance_table_runtime::fragment::relax_nullability;
 use lance_table_runtime::write::FragmentColumnRewrite;
 use roaring::RoaringBitmap;
 use std::{
@@ -668,28 +669,38 @@ impl MergeInsertJob {
                         )
                         .await?;
 
-                    // We will use interleave to update the rows. The first batch
-                    // will be the original source data, and all subsequent batches
-                    // will be updates.
+                    // Slot zero is replaced by each batch read from the fragment.
                     let mut source_batches = Vec::with_capacity(batches.len() + 1);
-                    // Convert Arrow JSON columns (Utf8) to Lance JSON (LargeBinary) so every
-                    // batch is in physical format, matching what the updater reads from the
-                    // fragment. `convert_json_columns` is a no-op clone when there is nothing
-                    // to convert, so it can be applied unconditionally. The first entry is a
-                    // placeholder for the source data (overwritten each iteration below); it
-                    // must be converted too, otherwise its schema would diverge from the rest.
-                    source_batches.push(convert_json_columns(&batches[0]).map_err(Error::from)?);
+                    source_batches.push(batches[0].clone());
                     for batch in &batches {
                         let dropped = batch.drop_column(ROW_ADDR)?;
+                        // Match the physical JSON representation read by the updater.
                         source_batches.push(convert_json_columns(&dropped).map_err(Error::from)?);
+                    }
+
+                    // Old rows can contain nulls even when the source cannot. The writer
+                    // enforces the dataset's nullability on the interleaved values.
+                    let fields = source_batches[1].schema_ref().fields();
+                    let mut schema = SchemaBuilder::with_capacity(fields.len());
+                    let mut has_nested_changes = false;
+                    for field in fields {
+                        let relaxed = relax_nullability(field);
+                        has_nested_changes |= relaxed.data_type() != field.data_type();
+                        schema.push(relaxed);
+                    }
+                    let interleave_schema = schema.finish();
+                    // Only nested nullability affects the array types interleave compares.
+                    if has_nested_changes {
+                        for batch in &mut source_batches[1..] {
+                            *batch = batch.project_by_schema(&interleave_schema)?;
+                        }
                     }
 
                     let mut updated_rows =
                         UpdatedRowAddrReconciler::new(get_row_addr_iter(&batches));
 
                     while let Some(batch) = updater.next().await? {
-                        source_batches[0] =
-                            batch.project_by_schema(source_batches[1].schema().as_ref())?;
+                        source_batches[0] = batch.project_by_schema(&interleave_schema)?;
 
                         let original_row_addrs = batch
                             .column_by_name(ROW_ADDR)
