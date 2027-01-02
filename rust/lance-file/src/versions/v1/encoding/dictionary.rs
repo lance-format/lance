@@ -4,6 +4,7 @@
 //! Dictionary encoding.
 //!
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -13,8 +14,10 @@ use arrow_array::types::{
     UInt32Type, UInt64Type,
 };
 use arrow_array::{Array, ArrayRef, DictionaryArray, PrimitiveArray, UInt32Array};
+use arrow_buffer::ArrowNativeType;
 use arrow_schema::DataType;
 
+use lance_arrow::scalar::ArrowScalar;
 use lance_core::{Error, Result};
 use lance_io::{
     ReadBatchParams,
@@ -27,11 +30,29 @@ use super::plain::{PlainDecoder, PlainEncoder};
 pub struct DictionaryEncoder<'a> {
     writer: &'a mut dyn Writer,
     key_type: &'a DataType,
+    /// The field's dictionary, which readers pair with every key of the field.
+    dictionary: Option<&'a ArrayRef>,
 }
 
 impl<'a> DictionaryEncoder<'a> {
     pub fn new(writer: &'a mut dyn Writer, key_type: &'a DataType) -> Self {
-        Self { writer, key_type }
+        Self {
+            writer,
+            key_type,
+            dictionary: None,
+        }
+    }
+
+    /// Write keys that index `dictionary`, the one dictionary a v1 file keeps
+    /// for the field.
+    ///
+    /// An array whose own dictionary differs, such as a later batch of the
+    /// write or a value computed by an update, has its keys rewritten to the
+    /// positions of the same values in `dictionary`. Its nulls become the
+    /// position of a null there, and are an error when there is none.
+    pub fn with_dictionary(mut self, dictionary: &'a ArrayRef) -> Self {
+        self.dictionary = Some(dictionary);
+        self
     }
 
     async fn write_typed_array<T: ArrowDictionaryKeyType>(
@@ -40,17 +61,37 @@ impl<'a> DictionaryEncoder<'a> {
     ) -> Result<usize> {
         assert!(!arrs.is_empty());
         let data_type = arrs[0].data_type();
-        let pos = self.writer.tell().await?;
-        let mut plain_encoder = PlainEncoder::new(self.writer, data_type);
 
+        let differs = |array: &&dyn Array| {
+            self.dictionary
+                .is_some_and(|dictionary| as_dictionary_array::<T>(*array).values() != dictionary)
+        };
+        let null_position = self
+            .dictionary
+            .and_then(|values| (0..values.len()).find(|&position| values.is_null(position)));
+        // A null key is stored as the position of a null, if the dictionary has one.
+        let needs_rekey = |array: &&dyn Array| {
+            differs(array) || (null_position.is_some() && array.null_count() > 0)
+        };
+        let positions = if arrs.iter().any(needs_rekey) {
+            self.dictionary.map(value_positions).transpose()?
+        } else {
+            None
+        };
         let keys = arrs
             .iter()
             .map(|a| {
                 let dict_arr = as_dictionary_array::<T>(*a);
-                dict_arr.keys() as &dyn Array
+                match &positions {
+                    Some(positions) if needs_rekey(a) => rekey(dict_arr, positions, null_position),
+                    _ => Ok(dict_arr.keys().clone()),
+                }
             })
-            .collect::<Vec<_>>();
+            .collect::<Result<Vec<_>>>()?;
+        let keys = keys.iter().map(|k| k as &dyn Array).collect::<Vec<_>>();
 
+        let pos = self.writer.tell().await?;
+        let mut plain_encoder = PlainEncoder::new(self.writer, data_type);
         plain_encoder.encode(keys.as_slice()).await?;
         Ok(pos)
     }
@@ -73,6 +114,76 @@ impl DictionaryEncoder<'_> {
                 "DictionaryEncoder: unsupported key type: {:?}",
                 self.key_type
             ))),
+        }
+    }
+}
+
+/// Map each value of `dictionary` to its first position.
+fn value_positions(dictionary: &ArrayRef) -> Result<HashMap<ArrowScalar, usize>> {
+    let mut positions = HashMap::with_capacity(dictionary.len());
+    for position in 0..dictionary.len() {
+        positions
+            .entry(ArrowScalar::try_new(dictionary, position)?)
+            .or_insert(position);
+    }
+    Ok(positions)
+}
+
+/// The keys of `array` as positions in the dictionary described by `positions`.
+///
+/// A v1 file does not store the validity of the keys, so a null row, whether its
+/// key or the value it points to is null, becomes `null_position`, the position
+/// of a null in the dictionary.
+fn rekey<T: ArrowDictionaryKeyType>(
+    array: &DictionaryArray<T>,
+    positions: &HashMap<ArrowScalar, usize>,
+    null_position: Option<usize>,
+) -> Result<PrimitiveArray<T>> {
+    let to_key = |position: usize| {
+        T::Native::from_usize(position).ok_or_else(|| {
+            Error::invalid_input(format!(
+                "Dictionary position {position} does not fit the key type {}",
+                T::DATA_TYPE
+            ))
+        })
+    };
+    let null_key = null_position.map(to_key).transpose()?;
+    let values = array.values();
+    let new_keys = (0..values.len())
+        .map(|index| {
+            if values.is_null(index) {
+                return Ok(null_key);
+            }
+            let value = ArrowScalar::try_new(values, index)?;
+            positions.get(&value).copied().map(to_key).transpose()
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // Only a value that a key points to has to be in the dictionary.
+    let rekeyed = array
+        .keys()
+        .iter()
+        .map(|key| {
+            let index = key.map(|key| key.as_usize());
+            index.map_or(null_key, |index| new_keys[index]).ok_or(index)
+        })
+        .collect::<std::result::Result<Vec<_>, _>>();
+    match rekeyed {
+        Ok(keys) => Ok(PrimitiveArray::from_iter_values(keys)),
+        Err(index) => {
+            let value = match index.filter(|&index| values.is_valid(index)) {
+                Some(index) => format!(
+                    "the dictionary value {}",
+                    ArrowScalar::try_new(values, index)?
+                ),
+                None => "a null dictionary value".to_string(),
+            };
+            Err(Error::invalid_input(format!(
+                "Cannot write {value} to a legacy (0.1) data file: the \
+                 file's dictionary for this column does not contain it. Legacy files store one \
+                 dictionary per column; other values need a dataset written with data storage \
+                 version 2.0 or later"
+            )))
         }
     }
 }
