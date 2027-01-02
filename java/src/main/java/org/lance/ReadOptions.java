@@ -100,7 +100,7 @@ public class ReadOptions {
         .add("blockSize", blockSize.orElse(null))
         .add("indexCacheSizeBytes", indexCacheSizeBytes)
         .add("metadataCacheSizeBytes", metadataCacheSizeBytes)
-        .add("storageOptions", storageOptions)
+        .add("storageOptionCount", storageOptions == null ? null : storageOptions.size())
         .add(
             "serializedManifest",
             serializedManifest.map(buf -> "ByteBuffer[" + buf.remaining() + " bytes]").orElse(null))
