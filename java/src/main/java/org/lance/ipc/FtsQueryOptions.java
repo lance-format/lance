@@ -16,7 +16,7 @@ package org.lance.ipc;
 import java.util.Optional;
 
 /**
- * Optional selection of the logical index used by a dataset full-text query.
+ * Options for dataset full-text queries.
  *
  * <p>A selected index must be an FTS index for the query's single input field and compatible
  * document granularity. Missing or incompatible names fail rather than selecting another index.
@@ -30,9 +30,11 @@ import java.util.Optional;
  */
 public final class FtsQueryOptions {
   private final Optional<String> indexName;
+  private final Optional<Integer> minimumShouldMatch;
 
   private FtsQueryOptions(Builder builder) {
     this.indexName = builder.indexName;
+    this.minimumShouldMatch = builder.minimumShouldMatch;
   }
 
   /** Returns a builder with implicit index selection. */
@@ -45,9 +47,15 @@ public final class FtsQueryOptions {
     return indexName;
   }
 
-  /** Builder for dataset FTS selection options. */
+  /** Returns the minimum number of matching SHOULD clauses, or empty for the engine default. */
+  public Optional<Integer> getMinimumShouldMatch() {
+    return minimumShouldMatch;
+  }
+
+  /** Builder for dataset full-text query options. */
   public static final class Builder {
     private Optional<String> indexName = Optional.empty();
+    private Optional<Integer> minimumShouldMatch = Optional.empty();
 
     private Builder() {}
 
@@ -63,7 +71,31 @@ public final class FtsQueryOptions {
       return this;
     }
 
-    /** Returns immutable selection options. */
+    /**
+     * Requires at least this many direct SHOULD clauses of a root Boolean query to match before
+     * ranking and limiting rows. A nested clause counts once. Without MUST clauses at least one
+     * SHOULD must match, even when the minimum is zero.
+     *
+     * <p>Only supported for row-level lexical scans. Vector and query filters, cursor pagination,
+     * and total-hit metadata are unsupported. This threshold does not change global term
+     * statistics.
+     *
+     * <pre>{@code
+     * FtsQueryOptions options = FtsQueryOptions.builder().minimumShouldMatch(2).build();
+     * }</pre>
+     *
+     * @param minimum number from zero through the number of SHOULD clauses, or null to reset
+     * @return this builder
+     */
+    public Builder minimumShouldMatch(Integer minimum) {
+      if (minimum != null && minimum < 0) {
+        throw new IllegalArgumentException("minimumShouldMatch must be non-negative");
+      }
+      this.minimumShouldMatch = Optional.ofNullable(minimum);
+      return this;
+    }
+
+    /** Returns immutable full-text query options. */
     public FtsQueryOptions build() {
       return new FtsQueryOptions(this);
     }

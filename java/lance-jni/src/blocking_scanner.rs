@@ -351,6 +351,7 @@ pub(crate) struct ScannerOptions<'a> {
     pub include_deleted_rows: jboolean,
     pub strict_batch_size: jboolean,
     pub disable_scoring_autoprojection: jboolean,
+    pub minimum_should_match_obj: JObject<'a>,
 }
 
 fn parse_fragment_slices(
@@ -665,6 +666,12 @@ pub(crate) fn build_scanner_with_options<'a>(
     if let Some(index_name) = env.get_string_opt(&options.fts_index_name_obj)? {
         scanner.with_fts_index_name(index_name)?;
     }
+    if let Some(minimum) = env.get_int_opt(&options.minimum_should_match_obj)? {
+        let minimum = usize::try_from(minimum).map_err(|_| {
+            Error::input_error("minimumShouldMatch must be non-negative".to_string())
+        })?;
+        scanner.with_minimum_should_match(Some(minimum));
+    }
 
     if options.fast_search == JNI_TRUE {
         scanner.fast_search();
@@ -779,6 +786,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
     include_deleted_rows: jboolean,              // boolean
     strict_batch_size: jboolean,                 // boolean
     disable_scoring_autoprojection: jboolean,    // boolean
+    minimum_should_match_obj: JObject<'local>,   // Optional<Integer>
 ) -> JObject<'local> {
     ok_or_throw!(
         env,
@@ -818,6 +826,7 @@ pub extern "system" fn Java_org_lance_ipc_LanceScanner_createScanner<'local>(
             include_deleted_rows,
             strict_batch_size,
             disable_scoring_autoprojection,
+            minimum_should_match_obj,
         )
     )
 }
@@ -859,6 +868,7 @@ fn inner_create_scanner<'local>(
     include_deleted_rows: jboolean,
     strict_batch_size: jboolean,
     disable_scoring_autoprojection: jboolean,
+    minimum_should_match_obj: JObject<'local>,
 ) -> Result<JObject<'local>> {
     let dataset_guard =
         unsafe { env.get_rust_field::<_, _, BlockingDataset>(jdataset, NATIVE_DATASET) }?;
@@ -898,6 +908,7 @@ fn inner_create_scanner<'local>(
         include_deleted_rows,
         strict_batch_size,
         disable_scoring_autoprojection,
+        minimum_should_match_obj,
     };
 
     let scanner = build_scanner_with_options(env, &dataset, options)?;

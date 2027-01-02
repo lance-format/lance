@@ -63,6 +63,47 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class LanceScannerFullTextSearchTest {
 
   @Test
+  void testMinimumShouldMatchCopyAndReset() {
+    FullTextQuery query = FullTextQuery.match("hello", "doc");
+    FtsQueryOptions options = FtsQueryOptions.builder().minimumShouldMatch(2).build();
+    ScanOptions scan = new ScanOptions.Builder().fullTextQuery(query, options).build();
+    ScanOptions.Builder copy = new ScanOptions.Builder(scan);
+    assertEquals(Optional.of(2), copy.build().getFtsQueryOptions().getMinimumShouldMatch());
+    assertTrue(
+        copy.fullTextQuery(query).build().getFtsQueryOptions().getMinimumShouldMatch().isEmpty());
+    assertThrows(
+        IllegalArgumentException.class, () -> FtsQueryOptions.builder().minimumShouldMatch(-1));
+  }
+
+  @ParameterizedTest
+  @ValueSource(ints = {0, 2})
+  void testMinimumShouldMatch(int minimum) throws Exception {
+    try (BufferAllocator allocator = new RootAllocator();
+        Dataset dataset = createNamedFtsDataset(allocator, "full")) {
+      FullTextQuery query =
+          FullTextQuery.booleanQuery(
+              Arrays.asList(
+                  new FullTextQuery.BooleanClause(
+                      FullTextQuery.Occur.SHOULD, FullTextQuery.match("hello", "doc")),
+                  new FullTextQuery.BooleanClause(
+                      FullTextQuery.Occur.SHOULD, FullTextQuery.match("world", "doc")),
+                  new FullTextQuery.BooleanClause(
+                      FullTextQuery.Occur.SHOULD, FullTextQuery.match("zebra", "doc"))));
+      FtsQueryOptions options = FtsQueryOptions.builder().minimumShouldMatch(minimum).build();
+      ScanOptions scan = new ScanOptions.Builder().fullTextQuery(query, options).build();
+      List<Integer> expected = minimum == 2 ? Arrays.asList(0, 3) : Arrays.asList(0, 2, 3);
+      try (LanceScanner scanner = dataset.newScan(scan);
+          ArrowReader reader = scanner.scanBatches()) {
+        assertEquals(expected, readIds(reader));
+      }
+      try (AsyncScanner scanner = AsyncScanner.create(dataset, scan, allocator);
+          ArrowReader reader = scanner.scanBatchesAsync().get(10, TimeUnit.SECONDS)) {
+        assertEquals(expected, readIds(reader));
+      }
+    }
+  }
+
+  @Test
   void testNamedFtsOptionsCopyAndReset() {
     FullTextQuery query = FullTextQuery.match("hello", "doc");
     FtsQueryOptions options = FtsQueryOptions.builder().indexName("raw_idx").build();

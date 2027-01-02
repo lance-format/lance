@@ -97,7 +97,7 @@ public class ScanOptions {
   private final Optional<Long> offset;
   private final Optional<Query> nearest;
   private final Optional<FullTextQuery> fullTextQuery;
-  private final Optional<String> fullTextIndexName;
+  private final FtsQueryOptions ftsQueryOptions;
   private final boolean prefilter;
   private final boolean withRowId;
   private final boolean withRowAddress;
@@ -301,7 +301,7 @@ public class ScanOptions {
         offset,
         nearest,
         fullTextQuery,
-        Optional.empty(),
+        FtsQueryOptions.builder().build(),
         prefilter,
         withRowId,
         withRowAddress,
@@ -337,7 +337,7 @@ public class ScanOptions {
       Optional<Long> offset,
       Optional<Query> nearest,
       Optional<FullTextQuery> fullTextQuery,
-      Optional<String> fullTextIndexName,
+      FtsQueryOptions ftsQueryOptions,
       boolean prefilter,
       boolean withRowId,
       boolean withRowAddress,
@@ -395,7 +395,7 @@ public class ScanOptions {
     this.offset = offset;
     this.nearest = nearest;
     this.fullTextQuery = fullTextQuery;
-    this.fullTextIndexName = fullTextIndexName;
+    this.ftsQueryOptions = ftsQueryOptions;
     this.prefilter = prefilter;
     this.withRowId = withRowId;
     this.withRowAddress = withRowAddress;
@@ -583,7 +583,12 @@ public class ScanOptions {
 
   /** Returns the logical FTS index selected for the query, or empty for implicit selection. */
   public Optional<String> getFullTextIndexName() {
-    return fullTextIndexName;
+    return ftsQueryOptions.getIndexName();
+  }
+
+  /** Returns the options supplied with the full-text query. */
+  public FtsQueryOptions getFtsQueryOptions() {
+    return ftsQueryOptions;
   }
 
   /**
@@ -765,7 +770,8 @@ public class ScanOptions {
         .add("offset", offset.orElse(null))
         .add("nearest", nearest.orElse(null))
         .add("fullTextQuery", fullTextQuery.orElse(null))
-        .add("fullTextIndexName", fullTextIndexName.orElse(null))
+        .add("fullTextIndexName", getFullTextIndexName().orElse(null))
+        .add("minimumShouldMatch", ftsQueryOptions.getMinimumShouldMatch().orElse(null))
         .add("prefilter", prefilter)
         .add("withRowId", withRowId)
         .add("WithRowAddress", withRowAddress)
@@ -807,7 +813,7 @@ public class ScanOptions {
     private Optional<Long> offset = Optional.empty();
     private Optional<Query> nearest = Optional.empty();
     private Optional<FullTextQuery> fullTextQuery = Optional.empty();
-    private Optional<String> fullTextIndexName = Optional.empty();
+    private FtsQueryOptions ftsQueryOptions = FtsQueryOptions.builder().build();
     private boolean prefilter = false;
     private boolean withRowId = false;
     private boolean withRowAddress = false;
@@ -852,7 +858,7 @@ public class ScanOptions {
       this.offset = options.getOffset();
       this.nearest = options.getNearest();
       this.fullTextQuery = options.getFullTextQuery();
-      this.fullTextIndexName = options.getFullTextIndexName();
+      this.ftsQueryOptions = options.getFtsQueryOptions();
       this.prefilter = options.isPrefilter();
       this.withRowId = options.isWithRowId();
       this.withRowAddress = options.isWithRowAddress();
@@ -1097,21 +1103,21 @@ public class ScanOptions {
     }
 
     /**
-     * Sets the full-text query and its logical index selection together. Calling the one-argument
-     * overload clears a previous index selection.
+     * Sets the full-text query and its options together. Calling the one-argument overload resets
+     * all full-text query options.
      *
      * <pre>{@code
      * builder.fullTextQuery(query, FtsQueryOptions.builder().indexName("text_raw").build());
      * }</pre>
      *
      * @param fullTextQuery full-text query definition
-     * @param options index selection options; must not be null
+     * @param options full-text query options; must not be null
      * @return this builder
      */
     public Builder fullTextQuery(FullTextQuery fullTextQuery, FtsQueryOptions options) {
       Preconditions.checkNotNull(options, "options must not be null");
       this.fullTextQuery = Optional.ofNullable(fullTextQuery);
-      this.fullTextIndexName = options.getIndexName();
+      this.ftsQueryOptions = options;
       return this;
     }
 
@@ -1392,7 +1398,7 @@ public class ScanOptions {
           offset,
           nearest,
           fullTextQuery,
-          fullTextIndexName,
+          ftsQueryOptions,
           prefilter,
           withRowId,
           withRowAddress,
