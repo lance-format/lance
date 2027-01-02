@@ -2454,6 +2454,79 @@ async fn test_manifest_first_listing_deduplicates_table_names() {
 }
 
 #[tokio::test]
+async fn test_manifest_first_listing_filters_declared_tables_by_location() {
+    use lance_namespace::models::{DeclareTableRequest, RegisterTableRequest};
+
+    let temp_dir = TempStdDir::default();
+    let root = temp_dir.to_str().unwrap();
+    let namespace = create_listed_tables_namespace(root, true, &["other"]).await;
+    let mut register = RegisterTableRequest::new("other.lance".to_string());
+    register.id = Some(vec!["users".to_string()]);
+    namespace.register_table(register).await.unwrap();
+
+    // The alias is readable even though there is no users.lance directory.
+    let mut describe = DescribeTableRequest::new();
+    describe.id = Some(vec!["users".to_string()]);
+    describe.load_detailed_metadata = Some(true);
+    assert_eq!(
+        namespace.describe_table(describe).await.unwrap().version,
+        Some(1)
+    );
+
+    let request = ListTablesRequest {
+        id: Some(vec![]),
+        include_declared: Some(false),
+        ..Default::default()
+    };
+    assert_eq!(
+        namespace
+            .list_all_tables(request.clone())
+            .await
+            .unwrap()
+            .tables,
+        ["users"]
+    );
+    assert_eq!(
+        namespace.list_tables(request).await.unwrap().tables,
+        ["users"]
+    );
+
+    // Both manifest declarations and directory-only declarations should still
+    // be hidden when include_declared is false, while a directory-only
+    // written table remains visible.
+    let mut declare = DeclareTableRequest::new();
+    declare.id = Some(vec!["pending_manifest".to_string()]);
+    namespace.declare_table(declare).await.unwrap();
+    let directory_only = DirectoryNamespaceBuilder::new(root)
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    create_scalar_table(&directory_only, "plain").await;
+    let mut declare = DeclareTableRequest::new();
+    declare.id = Some(vec!["pending_dir".to_string()]);
+    directory_only.declare_table(declare).await.unwrap();
+
+    for (include_declared, expected) in [
+        (false, vec!["plain", "users"]),
+        (
+            true,
+            vec!["pending_dir", "pending_manifest", "plain", "users"],
+        ),
+    ] {
+        let request = ListTablesRequest {
+            id: Some(vec![]),
+            include_declared: Some(include_declared),
+            ..Default::default()
+        };
+        let all = namespace.list_all_tables(request.clone()).await.unwrap();
+        let listed = namespace.list_tables(request).await.unwrap();
+        assert_eq!(all.tables, expected);
+        assert_eq!(listed.tables, all.tables);
+    }
+}
+
+#[tokio::test]
 async fn test_alter_table_alter_columns_missing_id() {
     use lance_namespace::models::{AlterColumnsEntry, AlterTableAlterColumnsRequest};
 

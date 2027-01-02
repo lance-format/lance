@@ -226,7 +226,7 @@ impl LanceNamespace for DirectoryNamespace {
 
         // When both manifest and directory listing are enabled with migration mode,
         // we need to merge and deduplicate
-        let mut tables = if mode.merges_manifest_listing()
+        let (mut tables, dir_tables) = if mode.merges_manifest_listing()
             && let Some(manifest_ns) = self.manifest_ns_for_read()
         {
             // Get all manifest table locations (for deduplication)
@@ -238,30 +238,27 @@ impl LanceNamespace for DirectoryNamespace {
             manifest_request.page_token = None;
             let manifest_tables = manifest_ns.list_tables(manifest_request).await?.tables;
 
-            // Start with all manifest table names
             // Add directory tables that aren't already in the manifest (by location)
-            let mut all_tables: Vec<String> = manifest_tables;
-            let dir_tables = self.list_directory_tables().await?;
-            for table_name in dir_tables {
-                // Check if this table's location is already in the manifest
+            let mut dir_tables = self.list_directory_tables().await?;
+            dir_tables.retain(|table_name| {
                 // Manifest stores full URIs, so we need to check both formats
                 let full_location = format!("{}/{}.lance", self.root, table_name);
                 let relative_location = format!("{}.lance", table_name);
-                if !manifest_locations.contains(&full_location)
+                !manifest_locations.contains(&full_location)
                     && !manifest_locations.contains(&relative_location)
-                {
-                    all_tables.push(table_name);
-                }
-            }
+            });
 
-            all_tables
+            (manifest_tables, dir_tables)
         } else {
-            self.list_directory_tables().await?
+            (Vec::new(), self.list_directory_tables().await?)
         };
 
-        tables = self
-            .filter_declared_tables(tables, request.include_declared.unwrap_or(true))
-            .await?;
+        // The manifest has already filtered declarations by registered location.
+        // Only directory fallbacks can be checked using the table name as a path.
+        tables.extend(
+            self.filter_declared_tables(dir_tables, request.include_declared.unwrap_or(true))
+                .await?,
+        );
 
         // Apply sorting and pagination
         let next_page_token =
