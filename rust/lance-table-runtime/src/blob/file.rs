@@ -620,6 +620,70 @@ impl BlobFile {
         }
     }
 
+    /// Read through the next newline, at most `limit` bytes, advancing the cursor.
+    ///
+    /// ```
+    /// # use lance_table_runtime::blob::BlobFile;
+    /// # async fn example(file: &BlobFile) -> lance_core::Result<()> {
+    /// let _line = file.read_line(1024).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[doc(hidden)]
+    pub async fn read_line(&self, limit: usize) -> Result<Bytes> {
+        let mut state = self.state.lock().await;
+        let BlobFileState::Open {
+            cursor,
+            buffer_size,
+            prefetch,
+        } = state.deref_mut()
+        else {
+            return Err(Error::invalid_input(
+                "Blob file is already closed".to_string(),
+            ));
+        };
+        let mut result = Vec::new();
+        while result.len() < limit && *cursor < self.size {
+            let available = prefetch
+                .as_ref()
+                .and_then(|window| window.slice_from(*cursor, limit - result.len()));
+            let data = if let Some(data) = available {
+                data
+            } else {
+                // With read-ahead disabled, do not read past the newline.
+                let fetch_len = if *buffer_size == 0 { 1 } else { *buffer_size };
+                let end = *cursor + (self.size - *cursor).min(fetch_len as u64);
+                let physical = self.read_phys_range(*cursor..end)?;
+                let data = self
+                    .source
+                    .read_ranges(vec![physical])
+                    .await?
+                    .pop()
+                    .unwrap_or_default();
+                if *buffer_size > 0 {
+                    *prefetch = Some(BlobPrefetch {
+                        start: *cursor,
+                        bytes: data.clone(),
+                    });
+                }
+                data.slice(..data.len().min(limit - result.len()))
+            };
+            if data.is_empty() {
+                break;
+            }
+            let count = data
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(data.len(), |index| index + 1);
+            result.extend_from_slice(&data[..count]);
+            *cursor += count as u64;
+            if data[count - 1] == b'\n' {
+                break;
+            }
+        }
+        Ok(result.into())
+    }
+
     /// Sequential read-ahead size in bytes. `0` disables read-ahead. Changing
     /// the size drops any unused prefetch.
     pub async fn set_buffer_size(&self, buffer_size: usize) -> Result<()> {
@@ -828,6 +892,32 @@ mod tests {
         assert_eq!(blob.read_up_to(1).await.unwrap().as_ref(), b"x");
         assert_eq!(blob.tell().await.unwrap(), 1);
         assert_eq!(blob.read_up_to(1).await.unwrap().as_ref(), b"y");
+    }
+
+    #[rstest]
+    #[case::unbuffered(0, 9)]
+    #[case::cross_window(4, 3)]
+    #[tokio::test]
+    async fn blob_read_line_does_not_reread_ranges(
+        #[case] buffer_size: usize,
+        #[case] expected_reads: usize,
+    ) {
+        let payload = Bytes::from_static(b"a\nbb\nccc\n");
+        let (store, recording) = recording_range_store(payload.clone());
+        let blob = BlobFile::new_dedicated(store, Path::from("blob"), payload.len() as u64);
+        blob.set_buffer_size(buffer_size).await.unwrap();
+        for expected in [b"a\n".as_slice(), b"bb\n", b"ccc\n", b""] {
+            assert_eq!(blob.read_line(usize::MAX).await.unwrap().as_ref(), expected);
+        }
+        assert_eq!(blob.tell().await.unwrap(), payload.len() as u64);
+        let ranges = recording.requested_ranges();
+        assert_eq!(ranges.len(), expected_reads, "ranges: {ranges:?}");
+        let bytes: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+        assert_eq!(bytes, payload.len() as u64, "ranges: {ranges:?}");
+        assert!(
+            ranges.windows(2).all(|pair| pair[0].end == pair[1].start),
+            "ranges: {ranges:?}"
+        );
     }
 
     #[tokio::test]
