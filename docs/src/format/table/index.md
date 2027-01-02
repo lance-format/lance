@@ -82,6 +82,53 @@ if the target has a UUID and the current table has a different UUID or none. Oth
 Two absent UUIDs do not establish table identity.
 This specification does not yet define how to add a UUID to an existing table.
 
+### Manifest File Layout
+
+A manifest file holds the `Manifest` message, optional sections that the message points to,
+and a 16-byte footer. All integers are little-endian.
+
+```
+[u32 length][IndexSection]     <- Manifest.index_section (optional)
+[u32 length][Transaction]      <- Manifest.transaction_section (optional)
+[u32 length][Manifest]         <- position in the footer
+[i64 position][i16 major version][i16 minor version]["LANC"]
+```
+
+Each position is a byte offset from the start of the file to a length prefix. The length
+counts the message bytes and excludes the prefix itself. Readers must locate sections by
+position: the order of the sections is not significant, and other data may precede them.
+
+Writers must place the footer immediately after the `Manifest` message.
+
+A writer must encode each non-repeated field of `Manifest` at most once. Protobuf otherwise
+lets a later occurrence override an earlier one, so a reader could not trust a value until it
+had read the whole message.
+
+### Partial Reads
+
+A reader may decode only some fields of a manifest, for example to find the index section
+without decoding the fragments. Fields may appear in any order, so a reader must not infer
+from one field that another is absent.
+
+A reader that does this must follow these rules:
+
+- All bytes, including those of the sections, must come from the same object. The object at a
+  path can be replaced, for example when a table is dropped and recreated. A reader that
+  issues more than one request must ensure that they all read the same object, for example
+  with requests conditional on its ETag.
+- `version` must be nonzero and must match the version the reader requested.
+- The reader must check `reader_feature_flags` before it interprets any other field or
+  section. If it uses the result to modify the table or delete its files, it must also check
+  `writer_feature_flags`. See [Format Versioning](versioning.md).
+- The reader must reach the end of the message before it treats a field it has not seen as
+  absent or at its default value, or a repeated or map field as complete. If it stops earlier
+  for any reason, the state of an unseen field is unknown, not absent.
+- The reader must also read every field that this specification requires to interpret the
+  fields it uses. For example, `base_paths` is required to resolve a `base_id`.
+- The reader must read every field that can reference a file before it decides that a file is
+  unreferenced.
+- A writer must decode the whole message before it writes a manifest derived from it.
+
 ## Schema & Fields
 
 The schema of the table is written as a series of fields, plus a schema metadata map.

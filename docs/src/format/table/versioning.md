@@ -9,6 +9,15 @@ Readers should check the `reader_feature_flags` to see if there are any flag it 
 Writers should check `writer_feature_flags`. If either sees a flag they don't know,
 they should return an "unsupported" error on any read or write operation.
 
+### When a Reader Flag Is Required
+
+A format change that alters the meaning of an existing field, or moves its content to another
+field, must set a reader feature flag unless readers that do not know about the change still
+get correct results. Wrongly concluding that a field is absent is not a correct result.
+
+This also protects [partial reads](index.md#partial-reads), which can stop before they reach a
+field they do not recognize.
+
 ## Current Feature Flags
 
 <style>
