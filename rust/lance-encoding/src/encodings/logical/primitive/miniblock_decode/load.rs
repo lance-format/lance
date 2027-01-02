@@ -5,7 +5,33 @@ use bytes::Bytes;
 use futures::{FutureExt, channel::oneshot, future::BoxFuture};
 use lance_core::{Error, Result, error::CloneableError};
 
-use super::{ChunkInstructions, MiniBlockChunkIndex, PreambleAction};
+use std::{collections::VecDeque, sync::Arc};
+
+use super::{ChunkInstructions, MiniBlockChunkIndex, PreambleAction, SparseInstructionSpan};
+
+pub(super) enum LoadInstructions {
+    Owned(Vec<ChunkInstructions>),
+    Shared {
+        all: Arc<Vec<ChunkInstructions>>,
+        span: SparseInstructionSpan,
+    },
+}
+
+impl LoadInstructions {
+    pub(super) fn as_slice(&self) -> &[ChunkInstructions] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared { all, span } => &all[span.start_idx..span.slice_end()],
+        }
+    }
+
+    pub(super) fn into_deque(self) -> VecDeque<ChunkInstructions> {
+        match self {
+            Self::Owned(v) => VecDeque::from(v),
+            Self::Shared { all, span } => span.materialize(&all),
+        }
+    }
+}
 
 pub(super) struct Load {
     pub rows: u64,
@@ -89,7 +115,7 @@ pub(super) fn plan(
 }
 
 type Chunks = BoxFuture<'static, Result<Vec<Bytes>>>;
-pub(super) type Boundary = BoxFuture<'static, Result<Bytes>>;
+pub(in super::super) type Boundary = BoxFuture<'static, Result<Bytes>>;
 
 /// Both loads can be polled independently. Only the last chunk crosses the
 /// boundary: cloning its slice would pin the entire coalesced I/O allocation
@@ -335,9 +361,24 @@ mod tests {
         for leaf in [
             DataType::new_fixed_size_list(DataType::Utf8, 3, true),
             DataType::new_fixed_size_list(DataType::Binary, 3, true),
+            DataType::new_fixed_size_list(
+                DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+                3,
+                true,
+            ),
             DataType::new_fixed_size_list(DataType::Int32, 0, true),
             DataType::FixedSizeBinary(0),
-            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8View)),
+            DataType::Dictionary(
+                Box::new(DataType::UInt32),
+                Box::new(DataType::Struct(
+                    vec![ArrowField::new("a", DataType::Int32, true)].into(),
+                )),
+            ),
+            DataType::Dictionary(
+                Box::new(DataType::UInt32),
+                Box::new(DataType::new_fixed_size_list(DataType::Float32, 3, true)),
+            ),
             DataType::Utf8View,
             DataType::BinaryView,
             DataType::Struct(vec![ArrowField::new("a", DataType::Int32, true)].into()),
@@ -354,6 +395,14 @@ mod tests {
             DataType::LargeBinary,
             DataType::Boolean,
             DataType::FixedSizeBinary(16),
+            DataType::Dictionary(Box::new(DataType::UInt32), Box::new(DataType::Utf8)),
+            DataType::Dictionary(Box::new(DataType::UInt8), Box::new(DataType::Binary)),
+            DataType::Dictionary(Box::new(DataType::Int16), Box::new(DataType::Int64)),
+            DataType::Dictionary(Box::new(DataType::UInt16), Box::new(DataType::Boolean)),
+            DataType::Dictionary(
+                Box::new(DataType::UInt32),
+                Box::new(DataType::FixedSizeBinary(8)),
+            ),
             DataType::new_fixed_size_list(DataType::Boolean, 3, true),
             DataType::new_fixed_size_list(DataType::FixedSizeBinary(4), 2, true),
             DataType::Int16,
@@ -1446,5 +1495,273 @@ mod tests {
             .expect("expected at least two split loads for fault injection");
         let err = second_task.decoder_fut.await.unwrap_err();
         assert!(err.to_string().contains("injected follow-up I/O error"));
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum DictShardCase {
+        U8Utf8Full256,
+        U16Binary,
+        U32Int64,
+        ListU32Utf8,
+        StructU32Utf8,
+    }
+
+    #[rstest::rstest]
+    #[case::u8_utf8_full_256(DictShardCase::U8Utf8Full256)]
+    #[case::u16_binary(DictShardCase::U16Binary)]
+    #[case::u32_i64(DictShardCase::U32Int64)]
+    #[case::list_u32_utf8(DictShardCase::ListU32Utf8)]
+    #[case::struct_u32_utf8(DictShardCase::StructU32Utf8)]
+    #[tokio::test]
+    async fn test_dictionary_miniblock_sharding_roundtrip_and_state_reuse(
+        #[case] case: DictShardCase,
+    ) {
+        use crate::compression::DefaultDecompressionStrategy;
+        use crate::decoder::{LoadedPageShard, PageEncoding, StructuralFieldDecoder};
+        use crate::encoder::{
+            ColumnIndexSequence, EncodingOptions, MIN_PAGE_BUFFER_ALIGNMENT, OutOfLineBuffers,
+        };
+        use crate::encodings::logical::r#struct::StructuralStructDecoder;
+        use crate::format::metadata::page_layout::Layout;
+        use crate::repdef::RepDefBuilder;
+        use crate::testing::{TestEncoding, create_test_field_encoder, test_encoding_strategy};
+        use arrow_array::cast::AsArray;
+        use arrow_array::{
+            Array, ArrayRef, BinaryArray, DictionaryArray, Int64Array, ListArray, StringArray,
+            StructArray, UInt8Array, UInt16Array, UInt32Array,
+        };
+        use arrow_buffer::{NullBuffer, OffsetBuffer};
+        use arrow_select::concat::concat;
+        use std::collections::VecDeque;
+
+        #[derive(Debug)]
+        struct DictIo(Bytes, Arc<Mutex<Vec<Range<u64>>>>);
+        impl EncodingsIo for DictIo {
+            fn submit_request(&self, ranges: Vec<Range<u64>>, _priority: u64) -> Chunks {
+                self.1.lock().unwrap().extend(ranges.iter().cloned());
+                let out = ranges
+                    .into_iter()
+                    .map(|r| self.0.slice(r.start as usize..r.end as usize))
+                    .collect();
+                futures::future::ready(Ok(out)).boxed()
+            }
+            fn with_bypass_backpressure(&self) -> Option<Arc<dyn EncodingsIo>> {
+                Some(Arc::new(Self(self.0.clone(), self.1.clone())))
+            }
+        }
+
+        let (input, leaf, path): (ArrayRef, DataType, VecDeque<u32>) = match case {
+            DictShardCase::U8Utf8Full256 => {
+                // 256 UInt8 entries: naive concat overflows u8 keys; shared dict reuses values.
+                let vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+                    (0..256).map(|i| format!("dict_val_{i:03}")),
+                ));
+                let keys = UInt8Array::from_iter(
+                    (0..12_000).map(|i| (i % 17 != 0).then_some((i % 256) as u8)),
+                );
+                let arr: ArrayRef = Arc::new(DictionaryArray::try_new(keys, vals).unwrap());
+                let dt = arr.data_type().clone();
+                (arr, dt, VecDeque::from([0]))
+            }
+            DictShardCase::U16Binary => {
+                let vals: ArrayRef = Arc::new(BinaryArray::from_iter_values(
+                    (0..64u64).map(|i| i.to_le_bytes().to_vec()),
+                ));
+                let keys = UInt16Array::from_iter(
+                    (0..8_000).map(|i| (i % 19 != 0).then_some((i % 64) as u16)),
+                );
+                let arr: ArrayRef = Arc::new(DictionaryArray::try_new(keys, vals).unwrap());
+                let dt = arr.data_type().clone();
+                (arr, dt, VecDeque::from([0]))
+            }
+            DictShardCase::U32Int64 => {
+                let vals: ArrayRef = Arc::new(Int64Array::from_iter_values(
+                    (0..32i64).map(|i| i * 1009 - 7),
+                ));
+                let keys = UInt32Array::from_iter(
+                    (0..1500).map(|i| (i % 11 != 0).then_some((i % 32) as u32)),
+                );
+                let arr: ArrayRef = Arc::new(DictionaryArray::try_new(keys, vals).unwrap());
+                let dt = arr.data_type().clone();
+                (arr, dt, VecDeque::from([0]))
+            }
+            DictShardCase::ListU32Utf8 | DictShardCase::StructU32Utf8 => {
+                let specs: &[(bool, usize)] = &[
+                    (false, 0),
+                    (true, 0),
+                    (true, 180),
+                    (true, 220),
+                    (true, 900),
+                    (false, 0),
+                    (true, 240),
+                    (true, 300),
+                    (true, 0),
+                    (true, 250),
+                ];
+                let mut keys = Vec::new();
+                for (r, &(_, len)) in specs.iter().enumerate() {
+                    for j in 0..len {
+                        keys.push(((r + j) % 23 != 0).then_some(((r * 31 + j) % 48) as u32));
+                    }
+                }
+                let dict_vals: ArrayRef = Arc::new(StringArray::from_iter_values(
+                    (0..48).map(|i| format!("token_{i:02}")),
+                ));
+                let dict_arr: ArrayRef = Arc::new(
+                    DictionaryArray::try_new(UInt32Array::from_iter(keys), dict_vals).unwrap(),
+                );
+                let dict_dt = dict_arr.data_type().clone();
+                let list: ArrayRef = Arc::new(ListArray::new(
+                    Arc::new(ArrowField::new("item", dict_dt.clone(), true)),
+                    OffsetBuffer::from_lengths(specs.iter().map(|&(_, l)| l)),
+                    dict_arr,
+                    Some(NullBuffer::from_iter(specs.iter().map(|&(ok, _)| ok))),
+                ));
+                if matches!(case, DictShardCase::StructU32Utf8) {
+                    let s: ArrayRef = Arc::new(StructArray::new(
+                        vec![ArrowField::new("items", list.data_type().clone(), true)].into(),
+                        vec![list],
+                        Some(NullBuffer::from_iter((0..specs.len()).map(|i| i != 5))),
+                    ));
+                    (s, dict_dt, VecDeque::from([0, 0]))
+                } else {
+                    (list, dict_dt, VecDeque::from([0]))
+                }
+            }
+        };
+        let field = ArrowField::new("data", input.data_type().clone(), true);
+        let make_decoder =
+            || StructuralStructDecoder::new(vec![field.clone()].into(), true, true, false).unwrap();
+        let lance_field = lance_core::datatypes::Field::try_from(&field).unwrap();
+        let strategy = test_encoding_strategy(TestEncoding::StructuralU32);
+        let mut col_seq = ColumnIndexSequence::default();
+        let options = EncodingOptions {
+            cache_bytes_per_column: 32 * 1024 * 1024,
+            max_page_bytes: 32 * 1024 * 1024,
+            keep_original_array: true,
+            buffer_alignment: MIN_PAGE_BUFFER_ALIGNMENT,
+        };
+        let mut encoder =
+            create_test_field_encoder(strategy.as_ref(), &lance_field, &mut col_seq, &options)
+                .unwrap();
+        let mut external = OutOfLineBuffers::new(0, MIN_PAGE_BUFFER_ALIGNMENT);
+        let mut enc_tasks = encoder
+            .maybe_encode(
+                input.clone(),
+                &mut external,
+                RepDefBuilder::default(),
+                0,
+                input.len() as u64,
+            )
+            .unwrap();
+        enc_tasks.extend(encoder.flush(&mut external).unwrap());
+        let mut pages = Vec::new();
+        for t in enc_tasks {
+            pages.push(t.await.unwrap());
+        }
+        for col in encoder.finish(&mut external).await.unwrap() {
+            pages.extend(col.final_pages);
+        }
+        assert_eq!(pages.len(), 1, "{case:?}: expected 1 MiniBlock page");
+        let encoded_page = pages.into_iter().next().unwrap();
+        let PageEncoding::Structural(page_layout) = &encoded_page.description else {
+            panic!("{case:?}: expected structural page");
+        };
+        let Some(Layout::MiniBlockLayout(mini_block)) = &page_layout.layout else {
+            panic!("{case:?}: expected MiniBlockLayout");
+        };
+        assert!(mini_block.dictionary.is_some());
+
+        let mut blob = Vec::new();
+        let mut offsets_and_sizes = Vec::new();
+        for buf in encoded_page.data {
+            blob.resize(
+                blob.len()
+                    + lance_core::utils::bit::pad_bytes::<{ MIN_PAGE_BUFFER_ALIGNMENT as usize }>(
+                        blob.len(),
+                    ),
+                0,
+            );
+            offsets_and_sizes.push((blob.len() as u64, buf.len() as u64));
+            blob.extend_from_slice(&buf);
+        }
+        let raw_bytes = Bytes::from(blob);
+        let mut scheduler = MiniBlockScheduler::try_new(
+            &offsets_and_sizes,
+            7,
+            None,
+            mini_block,
+            &DefaultDecompressionStrategy::default(),
+        )
+        .unwrap();
+        scheduler.enable_sharding_for(&leaf);
+
+        let init_io: Arc<dyn EncodingsIo> = Arc::new(DictIo(raw_bytes.clone(), Default::default()));
+        let init = scheduler.init_layout().unwrap();
+        let init_bufs = init_io
+            .submit_request(init.required_ranges().cloned().collect(), 0)
+            .await
+            .unwrap();
+        let cached = scheduler
+            .init_from_buffers(init.with_buffers(init_bufs).unwrap(), &init_io)
+            .await
+            .unwrap();
+        scheduler.try_load(&cached).unwrap();
+        assert!(scheduler.num_chunks_for_test() >= 2);
+        let dict_range = scheduler.buffers.dictionary.unwrap();
+        let dict_end = dict_range.0 + dict_range.1;
+
+        let full = vec![0..input.len() as u64];
+        let disjoint = vec![0..2, 3..6, 7..input.len() as u64];
+        for ranges in [&full, &disjoint] {
+            let parts: Vec<ArrayRef> = ranges
+                .iter()
+                .map(|r| input.slice(r.start as usize, (r.end - r.start) as usize))
+                .collect();
+            let expected = concat(&parts.iter().map(|a| a.as_ref()).collect::<Vec<_>>()).unwrap();
+
+            for (limit, expect_split) in [(u64::MAX, false), (256, true)] {
+                let fetched = Arc::new(Mutex::new(Vec::new()));
+                let io: Arc<dyn EncodingsIo> = Arc::new(DictIo(raw_bytes.clone(), fetched.clone()));
+                let tasks = scheduler
+                    .schedule_ranges_with_policy(ranges, &io, path.len() - 1, limit, limit)
+                    .unwrap();
+                assert_eq!(tasks.len() >= 2, expect_split, "{case:?} limit={limit}");
+                let mut dec = make_decoder();
+                for task in tasks {
+                    dec.accept_page(LoadedPageShard {
+                        decoder: task.decoder_fut.await.unwrap(),
+                        path: path.clone(),
+                    })
+                    .unwrap();
+                }
+                for r in fetched.lock().unwrap().iter() {
+                    assert!(r.end <= dict_range.0 || r.start >= dict_end);
+                }
+                let actual = dec
+                    .drain(expected.len() as u64)
+                    .unwrap()
+                    .decode()
+                    .unwrap()
+                    .array;
+                assert_eq!(actual.as_struct().column(0).to_data(), expected.to_data());
+            }
+        }
+
+        let early_fetched = Arc::new(Mutex::new(Vec::new()));
+        let early_io: Arc<dyn EncodingsIo> = Arc::new(DictIo(raw_bytes, early_fetched.clone()));
+        let mut early_tasks = scheduler
+            .schedule_ranges_with_policy(&full, &early_io, path.len() - 1, 256, 256)
+            .unwrap()
+            .into_iter();
+        let _ = early_tasks.next().unwrap().decoder_fut.await.unwrap();
+        drop(early_tasks);
+        let early_bytes: u64 = early_fetched
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|r| r.end - r.start)
+            .sum();
+        assert!(early_bytes < scheduler.buffers.chunk_data.1);
     }
 }

@@ -4075,9 +4075,57 @@ mod tests {
     }
 
     #[test]
+    fn test_concat_decoded_arrays_reuses_shared_dictionary() {
+        // Shards of one page share the values buffers. Arrow can reuse both the
+        // offsets and the payload even when every UInt8 key is in use.
+        let values = StringArray::from_iter_values((0..=u8::MAX).map(|i| format!("entry_{i:03}")));
+        let keys = UInt8Array::from_iter(
+            [None]
+                .into_iter()
+                .chain((0..=u8::MAX).map(Some))
+                .chain([None]),
+        );
+        let page = DictionaryArray::new(keys, Arc::new(values));
+        let first = page.slice(0, 129);
+        let second = page.slice(129, 129);
+
+        let merged = concat_decoded_arrays(&[&first, &second]).unwrap();
+        let merged = merged.as_dictionary::<UInt8Type>();
+        assert!(merged.values().to_data().ptr_eq(&page.values().to_data()));
+        assert_eq!(merged.keys(), page.keys());
+    }
+
+    #[test]
+    fn test_concat_decoded_arrays_with_separate_string_dictionaries() {
+        let shard = |keys: [u8; 3]| {
+            let values =
+                StringArray::from_iter_values((0..=u8::MAX).map(|i| format!("entry_{i:03}")));
+            DictionaryArray::new(UInt8Array::from_iter_values(keys), Arc::new(values))
+        };
+        let a = shard([1, 2, 254]);
+        let b = shard([0, 5, 255]);
+        assert!(!a.values().to_data().ptr_eq(&b.values().to_data()));
+
+        let merged = concat_decoded_arrays(&[&a, &b]).unwrap();
+        assert_eq!(merged.data_type(), a.data_type());
+        let decoded = arrow_cast::cast(&merged, &DataType::Utf8).unwrap();
+        assert_eq!(
+            decoded.as_string::<i32>(),
+            &StringArray::from(vec![
+                "entry_001",
+                "entry_002",
+                "entry_254",
+                "entry_000",
+                "entry_005",
+                "entry_255",
+            ])
+        );
+    }
+
+    #[test]
     fn test_concat_decoded_arrays_merges_dictionaries_exactly() {
-        // Two pages that each carry the same 127-value dictionary: Arrow's lossy
-        // merge overflows Int8, the exact merge fits.
+        // Separate allocations force Arrow to merge these equal dictionaries.
+        // Its lossy merge overflows Int8, so Lance retries with reencode_dict_arrays.
         let a = Arc::new(all_int8_dictionary()) as ArrayRef;
         let b = Arc::new(all_int8_dictionary()) as ArrayRef;
         assert!(
