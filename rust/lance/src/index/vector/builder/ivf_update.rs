@@ -8,15 +8,26 @@ use super::*;
 use lance_linalg::distance::l2::F32L2Kernel;
 
 mod join;
-use join::JoinAssignment;
+pub(super) use join::JoinAssignment;
 
 #[derive(Clone)]
 pub(in crate::index::vector) enum IvfUpdate {
     Unchanged,
     Split {
         reference: Arc<IvfModel>,
+        /// Rows belonging to the split partitions themselves (plus neighbors when
+        /// M2 delta-only neighbor reassignment is ineligible).
         reassign_ids: RoaringTreemap,
         reassigned_partitions: RoaringBitmap,
+        /// Non-split neighbor partitions kept in place and scanned via M2
+        /// delta-only scoring (only migrating rows are shuffled and excluded).
+        delta_neighbors: RoaringBitmap,
+        /// Neighbor rows that migrated to a different partition or overlapped
+        /// with incoming new rows; populated post-shuffle.
+        migrated_ids: RoaringTreemap,
+        /// Exact centroid distance loss of delta-neighbor rows that stayed in
+        /// their original partition `q`, retained across post-shuffle retries.
+        staying_neighbor_loss: f64,
     },
     Join(Arc<JoinAssignment>),
 }
@@ -46,6 +57,59 @@ impl IvfUpdate {
         }
     }
 
+    pub(super) fn effective_reassign_ids(&self) -> RoaringTreemap {
+        match self {
+            Self::Split {
+                reassign_ids,
+                migrated_ids,
+                ..
+            } => {
+                if migrated_ids.is_empty() {
+                    reassign_ids.clone()
+                } else {
+                    reassign_ids | migrated_ids
+                }
+            }
+            Self::Join(assignment) => assignment.reassign_ids.clone(),
+            _ => RoaringTreemap::new(),
+        }
+    }
+
+    pub(super) fn delta_neighbors(&self) -> Option<&RoaringBitmap> {
+        match self {
+            Self::Split {
+                delta_neighbors, ..
+            } if !delta_neighbors.is_empty() => Some(delta_neighbors),
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_migrated_ids(&mut self, ids: RoaringTreemap) {
+        if let Self::Split { migrated_ids, .. } = self {
+            *migrated_ids = ids;
+        }
+    }
+
+    pub(super) fn staying_neighbor_loss(&self) -> f64 {
+        match self {
+            Self::Split {
+                staying_neighbor_loss,
+                ..
+            } => *staying_neighbor_loss,
+            _ => 0.0,
+        }
+    }
+
+    pub(super) fn set_staying_neighbor_loss(&mut self, loss: f64) {
+        if let Self::Split {
+            staying_neighbor_loss,
+            ..
+        } = self
+        {
+            *staying_neighbor_loss = loss;
+        }
+    }
+
     pub(super) fn reference(&self) -> Option<&IvfModel> {
         match self {
             Self::Unchanged => None,
@@ -60,11 +124,14 @@ impl IvfUpdate {
             Self::Split {
                 reference,
                 reassigned_partitions,
+                delta_neighbors,
                 ..
             } => (0..count)
                 .map(|id| {
-                    (id < reference.num_partitions() && !reassigned_partitions.contains(id as u32))
-                        .then_some(id)
+                    (id < reference.num_partitions()
+                        && (!reassigned_partitions.contains(id as u32)
+                            || delta_neighbors.contains(id as u32)))
+                    .then_some(id)
                 })
                 .collect(),
             Self::Join(assignment) => assignment.kept.iter().copied().map(Some).collect(),
@@ -83,6 +150,127 @@ impl IvfUpdate {
     }
 }
 
+/// Maximum RAM budget for caching `(row_id, partition_id)` pairs during the
+/// initial `update_ivf` sizing scan (`12 bytes/row` across parallel `Vec<u64>`
+/// and `Vec<u32>` -> ~1.39M new rows). When `!trim_heap` and the input stays
+/// within this cap, split candidate collection and join planning reuse the
+/// cached assignments directly in memory instead of re-scanning `input` from
+/// object storage. Exceeding the cap drops the cache and falls back cleanly to
+/// re-streaming `input`.
+const MAX_CACHED_NEW_ASSIGNMENTS_BYTES: usize = 16 * 1024 * 1024;
+const CACHED_ASSIGNMENT_ROW_BYTES: usize = size_of::<u64>() + size_of::<u32>();
+
+struct BoundedAssignmentCache {
+    ids: Vec<u64>,
+    parts: Vec<u32>,
+    max_bytes: usize,
+    max_rows: usize,
+    overflowed: bool,
+}
+
+impl BoundedAssignmentCache {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            ids: Vec::new(),
+            parts: Vec::new(),
+            max_bytes,
+            max_rows: max_bytes / CACHED_ASSIGNMENT_ROW_BYTES,
+            overflowed: false,
+        }
+    }
+
+    fn allocated_bytes(&self) -> usize {
+        self.ids
+            .capacity()
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(self.parts.capacity().saturating_mul(size_of::<u32>()))
+    }
+
+    fn drop_cache(&mut self) {
+        self.overflowed = true;
+        self.ids = Vec::new();
+        self.parts = Vec::new();
+    }
+
+    fn push(&mut self, row_id: u64, partition: u32) {
+        if self.overflowed {
+            return;
+        }
+        if self.ids.len() >= self.max_rows {
+            self.drop_cache();
+            return;
+        }
+        if self.ids.len() == self.ids.capacity() {
+            let next_cap = self
+                .ids
+                .capacity()
+                .saturating_mul(2)
+                .max(4096.min(self.max_rows))
+                .min(self.max_rows);
+            self.ids.reserve_exact(next_cap - self.ids.len());
+        }
+        if self.parts.len() == self.parts.capacity() {
+            let next_cap = self
+                .parts
+                .capacity()
+                .saturating_mul(2)
+                .max(4096.min(self.max_rows))
+                .min(self.max_rows);
+            self.parts.reserve_exact(next_cap - self.parts.len());
+        }
+        if self.allocated_bytes() > self.max_bytes {
+            self.drop_cache();
+            return;
+        }
+        self.ids.push(row_id);
+        self.parts.push(partition);
+    }
+
+    fn as_slices(&self) -> Option<(&[u64], &[u32])> {
+        (!self.overflowed).then_some((self.ids.as_slice(), self.parts.as_slice()))
+    }
+}
+
+/// Run `IvfTransformer::transform` in `<= 1024`-row slices when `num_centroids > 256`
+/// so `[rows x K]` distance matrices stay `<= 4 MiB` on worker threads.
+fn transform_partition_batch_sliced(
+    transformer: &IvfTransformer,
+    batch: &RecordBatch,
+    num_centroids: usize,
+) -> Result<Vec<RecordBatch>> {
+    const MAX_ASSIGN_SLICE_ROWS: usize = 1024;
+    if batch.num_rows() <= MAX_ASSIGN_SLICE_ROWS || num_centroids <= 256 {
+        return Ok(vec![transformer.transform(batch)?]);
+    }
+    let mut out = Vec::with_capacity(batch.num_rows().div_ceil(MAX_ASSIGN_SLICE_ROWS));
+    let mut offset = 0usize;
+    while offset < batch.num_rows() {
+        let len = MAX_ASSIGN_SLICE_ROWS.min(batch.num_rows() - offset);
+        out.push(transformer.transform(&batch.slice(offset, len))?);
+        offset += len;
+    }
+    Ok(out)
+}
+
+async fn run_guarded_cpu<F, R>(
+    inline: bool,
+    guard: &Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+    f: F,
+) -> Result<R>
+where
+    F: FnOnce() -> Result<R> + Send + 'static,
+    R: Send + 'static,
+{
+    let job_guard = guard.clone();
+    super::run_cpu_bounded(inline, move || {
+        // Bind `_guard` first so LIFO drop order releases memory admission
+        // strictly after `f()` and its temporary allocations drop.
+        let _guard = job_guard;
+        f()
+    })
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn update_ivf(
     dataset: &Dataset,
@@ -93,41 +281,82 @@ pub(super) async fn update_ivf(
     input: &RawVectorSource,
     target_size: usize,
     f32_l2: F32L2Kernel,
+    input_address_domain: bool,
+    admission_guard: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
 ) -> Result<(IvfModel, IvfUpdate)> {
     validate_target_size(target_size)?;
     let centroids = ivf
         .centroids_array()
         .ok_or_else(|| Error::invalid_input("IVF centroids missing before partition update"))?;
     let (_, element_type) = get_vector_type(dataset.schema(), column)?;
+    // Resolve the stored identifier domain explicitly so overlay refreshes that
+    // cleared `sources` on stable-row-ID segments never default to physical row
+    // addresses when the input carries logical row IDs.
+    let address_domain = sources
+        .first()
+        .map(ExistingIndex::stores_row_addrs)
+        .or_else(|| input.address_domain())
+        .unwrap_or(input_address_domain);
     let transformer = Arc::new(IvfTransformer::new_partition_transformer_with_l2(
         centroids.clone(),
         distance_type,
         column,
         f32_l2,
     ));
+    let trim_heap = is_constrained_heap_limit();
+    let inline_cpu = bounded_vector_scan_batch_bytes().is_some();
     let mut sizes = vec![0usize; ivf.num_partitions()];
+    let mut cached_assignments =
+        (!trim_heap).then(|| BoundedAssignmentCache::new(MAX_CACHED_NEW_ASSIGNMENTS_BYTES));
     let mut batches = input.open().await?;
+    let mut scanned_bytes = 0usize;
     while let Some(batch) = batches.try_next().await? {
+        let batch_mem = if trim_heap {
+            batch.get_array_memory_size()
+        } else {
+            0
+        };
         let transformer = transformer.clone();
+        let num_centroids = ivf.num_partitions();
         row_ids(&batch)?;
-        let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
-        for partition in assigned
-            .column_by_name(PART_ID_COLUMN)
-            .ok_or_else(|| Error::internal("partition assignment produced no partition ids"))?
-            .as_primitive::<datatypes::UInt32Type>()
-            .iter()
-            .flatten()
-        {
-            let size = sizes.get_mut(partition as usize).ok_or_else(|| {
-                Error::invalid_input(format!(
-                    "partition id {partition} exceeds {} centroids",
-                    ivf.num_partitions()
-                ))
-            })?;
-            *size = size
-                .checked_add(1)
-                .ok_or_else(|| Error::invalid_input("IVF new partition size overflow"))?;
+        let assigned_batches = run_guarded_cpu(inline_cpu, &admission_guard, move || {
+            transform_partition_batch_sliced(&transformer, &batch, num_centroids)
+        })
+        .await?;
+        for assigned in assigned_batches {
+            let ids = row_ids(&assigned)?;
+            let parts = assigned
+                .column_by_name(PART_ID_COLUMN)
+                .ok_or_else(|| Error::internal("partition assignment produced no partition ids"))?
+                .as_primitive::<datatypes::UInt32Type>();
+            for (row_id, partition) in ids.values().iter().zip(parts.iter()) {
+                let Some(partition) = partition else {
+                    continue;
+                };
+                let size = sizes.get_mut(partition as usize).ok_or_else(|| {
+                    Error::invalid_input(format!(
+                        "partition id {partition} exceeds {} centroids",
+                        ivf.num_partitions()
+                    ))
+                })?;
+                *size = size
+                    .checked_add(1)
+                    .ok_or_else(|| Error::invalid_input("IVF new partition size overflow"))?;
+                if let Some(cache) = cached_assignments.as_mut() {
+                    cache.push(*row_id, partition);
+                }
+            }
         }
+        if trim_heap {
+            scanned_bytes = scanned_bytes.saturating_add(batch_mem);
+            if scanned_bytes >= CONSTRAINED_HEAP_TRIM_INTERVAL_BYTES {
+                scanned_bytes = 0;
+                lance_core::memory::trim_glibc_heap();
+            }
+        }
+    }
+    if trim_heap {
+        lance_core::memory::trim_glibc_heap();
     }
     for (partition, size) in sizes.iter_mut().enumerate() {
         for source in sources {
@@ -144,7 +373,7 @@ pub(super) async fn update_ivf(
     })?;
     let (splits, joins) = plan_partition_adjustment(&sizes, target_size);
     if splits.is_empty() {
-        return join::update(
+        return Box::pin(join::update(
             dataset,
             column,
             distance_type,
@@ -152,10 +381,16 @@ pub(super) async fn update_ivf(
             ivf,
             sources,
             input,
+            cached_assignments
+                .as_ref()
+                .and_then(BoundedAssignmentCache::as_slices),
             joins,
             sizes,
             target_size,
-        )
+            address_domain,
+            inline_cpu,
+            admission_guard,
+        ))
         .await;
     }
 
@@ -174,8 +409,11 @@ pub(super) async fn update_ivf(
 
     let concurrency = partition_scan_concurrency(dataset, sources);
     // Gather only candidate ids, not vectors. The sample is selected from the
-    // same sorted union as the former reader-based split implementation.
+    // same sorted union as the former reader-based split implementation, and
+    // `new_candidates` tracks which sampled ids came from `input` so dataset-backed
+    // sampling preserves the exact `[new..., old...]` training order for seeded K-means.
     let mut candidates = vec![RoaringTreemap::new(); splits.len()];
+    let mut new_candidates = vec![RoaringTreemap::new(); splits.len()];
     let mut split_positions = HashMap::with_capacity(splits.len());
     for (position, split) in splits.iter().enumerate() {
         split_positions.insert(split.partition, position);
@@ -190,22 +428,62 @@ pub(super) async fn update_ivf(
         },
     )
     .await?;
-    let mut batches = input.open().await?;
-    while let Some(batch) = batches.try_next().await? {
-        let transformer = transformer.clone();
-        row_ids(&batch)?;
-        let assigned = spawn_cpu(move || transformer.transform(&batch)).await?;
-        let ids = row_ids(&assigned)?;
-        let partitions = assigned
-            .column_by_name(PART_ID_COLUMN)
-            .ok_or_else(|| Error::internal("partition assignment produced no partition ids"))?
-            .as_primitive::<datatypes::UInt32Type>();
-        for (row_id, partition) in ids.values().iter().zip(partitions.iter()) {
-            if let Some(position) = partition.and_then(|p| split_positions.get(&(p as usize))) {
-                candidates[*position].insert(*row_id);
+    if let Some((cached_ids, cached_parts)) = cached_assignments
+        .as_ref()
+        .and_then(BoundedAssignmentCache::as_slices)
+    {
+        for (&row_id, &partition) in cached_ids.iter().zip(cached_parts.iter()) {
+            if let Some(position) = split_positions.get(&(partition as usize)) {
+                candidates[*position].insert(row_id);
+                new_candidates[*position].insert(row_id);
             }
         }
+    } else {
+        let mut batches = input.open().await?;
+        let mut scanned_bytes = 0usize;
+        while let Some(batch) = batches.try_next().await? {
+            let batch_mem = if trim_heap {
+                batch.get_array_memory_size()
+            } else {
+                0
+            };
+            let transformer = transformer.clone();
+            let num_centroids = ivf.num_partitions();
+            row_ids(&batch)?;
+            let assigned_batches = run_guarded_cpu(inline_cpu, &admission_guard, move || {
+                transform_partition_batch_sliced(&transformer, &batch, num_centroids)
+            })
+            .await?;
+            for assigned in assigned_batches {
+                let ids = row_ids(&assigned)?;
+                let partitions = assigned
+                    .column_by_name(PART_ID_COLUMN)
+                    .ok_or_else(|| {
+                        Error::internal("partition assignment produced no partition ids")
+                    })?
+                    .as_primitive::<datatypes::UInt32Type>();
+                for (row_id, partition) in ids.values().iter().zip(partitions.iter()) {
+                    if let Some(position) =
+                        partition.and_then(|p| split_positions.get(&(p as usize)))
+                    {
+                        candidates[*position].insert(*row_id);
+                        new_candidates[*position].insert(*row_id);
+                    }
+                }
+            }
+            if trim_heap {
+                scanned_bytes = scanned_bytes.saturating_add(batch_mem);
+                if scanned_bytes >= CONSTRAINED_HEAP_TRIM_INTERVAL_BYTES {
+                    scanned_bytes = 0;
+                    lance_core::memory::trim_glibc_heap();
+                }
+            }
+        }
+        if trim_heap {
+            lance_core::memory::trim_glibc_heap();
+        }
     }
+    drop(cached_assignments);
     let max_sample_vectors = constrained_split_sample_bytes()
         .map(|budget| -> Result<usize> {
             let field = dataset
@@ -219,20 +497,23 @@ pub(super) async fn update_ivf(
                     dimension.saturating_mul(vector_field_element_width(&Field::from(field)))
                 }
             };
-            // Int8 samples are widened to Float32, and both copies are live at once.
+            // Account for 2x live copies during `BoundedVectorReservoir::finish()`
+            // (`arrow::compute::concat` / `FlatVectorReservoir::from_initial`)
+            // plus `Int8 -> Float32` widening.
             let copies = if element_type == DataType::Int8 {
-                1 + size_of::<f32>()
+                2 + size_of::<f32>()
             } else {
-                1
+                2
             };
             let single_vector_bytes = single_vector_bytes.saturating_mul(copies);
             Ok((budget / single_vector_bytes.max(1)).max(2))
         })
         .transpose()?;
+    let mut new_sample_ids = Vec::with_capacity(splits.len());
     let samples = splits
         .iter()
-        .zip(candidates)
-        .map(|(split, ids)| {
+        .zip(candidates.into_iter().zip(new_candidates))
+        .map(|(split, (ids, new_ids))| {
             let mut limit = SPLIT_SAMPLE_RATE
                 .checked_mul(split.ways)
                 .ok_or_else(|| Error::invalid_input("IVF split sample size overflow"))?;
@@ -240,35 +521,28 @@ pub(super) async fn update_ivf(
                 limit = limit.min(max_vectors);
             }
             let step = (ids.len() / limit as u64).max(1) as usize;
-            Ok(ids
+            let sample = ids
                 .iter()
                 .step_by(step)
                 .take(limit)
-                .collect::<RoaringTreemap>())
+                .collect::<RoaringTreemap>();
+            new_sample_ids.push(&sample & &new_ids);
+            Ok(sample)
         })
         .collect::<Result<Vec<_>>>()?;
-    let new_samples = sample_new_vectors(dataset, input, &samples).await?;
-    // A split re-reads the raw vectors of rows the partitions already hold, by
-    // the identifier those partitions store. Every source agrees on its domain.
-    let address_domain = sources.first().is_none_or(ExistingIndex::stores_row_addrs);
+    let split_runner = if inline_cpu && !super::is_in_constrained_build_runtime() {
+        Some(SingleThreadCpuRunner::spawn(admission_guard.clone())?)
+    } else {
+        None
+    };
     let mut applied = Vec::new();
-    for ((split, ids), new_sample) in splits.iter().zip(samples).zip(new_samples) {
-        let Some(vectors) = sample_vectors(
-            dataset,
-            column,
-            ids,
-            new_sample,
-            max_sample_vectors,
-            address_domain,
-        )
-        .await?
-        else {
-            continue;
-        };
-        let split = *split;
-        let element_type = element_type.clone();
-        let model = ivf.clone();
-        let trained = spawn_cpu(move || {
+    let train_one_split = |split: PartitionSplit,
+                           vectors: FixedSizeListArray,
+                           element_type: DataType,
+                           model: IvfModel| {
+        let job_guard = admission_guard.clone();
+        let work = move || {
+            let _guard = job_guard;
             let vectors = utils::filter_finite_training_data(vectors)?;
             match element_type {
                 DataType::Float16 => train_split_centroids::<Float16Type>(
@@ -312,14 +586,79 @@ pub(super) async fn update_ivf(
                 ),
                 _ => Err(Error::invalid_input("unsupported split element type")),
             }
-        })
-        .await?;
-        if let Some(trained) = trained {
-            applied.push((split.partition, trained));
+        };
+        let runner = split_runner.as_ref();
+        async move {
+            if let Some(runner) = runner {
+                runner.run(work).await
+            } else {
+                super::run_cpu_bounded(inline_cpu, work).await
+            }
+        }
+    };
+
+    if input.is_dataset_or_empty() {
+        let is_multivector = matches!(
+            dataset.schema().field(column).map(|f| f.data_type()),
+            Some(DataType::List(_))
+        );
+        let sample_lens: Vec<usize> = samples.iter().map(|ids| ids.len() as usize).collect();
+        let groups = plan_split_sample_groups(&sample_lens, is_multivector, max_sample_vectors);
+        for group in groups {
+            let group_len = group.len();
+            let mut reservoirs = sample_vectors_batch_from_dataset_with_runner(
+                dataset,
+                column,
+                &samples[group.clone()],
+                input.is_dataset().then_some(&new_sample_ids[group.clone()]),
+                max_sample_vectors,
+                address_domain,
+                split_runner.as_ref(),
+            )
+            .await?;
+            debug_assert_eq!(reservoirs.len(), group_len);
+            for (local_idx, split) in splits[group].iter().enumerate() {
+                let Some(vectors) = std::mem::take(&mut reservoirs[local_idx]) else {
+                    continue;
+                };
+                let trained =
+                    train_one_split(*split, vectors, element_type.clone(), ivf.clone()).await?;
+                if let Some(trained) = trained {
+                    applied.push((split.partition, trained));
+                }
+                if trim_heap {
+                    lance_core::memory::trim_glibc_heap();
+                }
+            }
+        }
+    } else {
+        let new_samples = sample_new_vectors(dataset, input, &samples).await?;
+        for ((split, ids), new_sample) in splits.iter().zip(samples).zip(new_samples) {
+            let Some(vectors) = sample_vectors(
+                dataset,
+                column,
+                ids,
+                new_sample,
+                max_sample_vectors,
+                address_domain,
+            )
+            .await?
+            else {
+                continue;
+            };
+            let trained =
+                train_one_split(*split, vectors, element_type.clone(), ivf.clone()).await?;
+            if let Some(trained) = trained {
+                applied.push((split.partition, trained));
+            }
+            if trim_heap {
+                lance_core::memory::trim_glibc_heap();
+            }
         }
     }
+    drop(split_runner);
     if applied.is_empty() {
-        return join::update(
+        return Box::pin(join::update(
             dataset,
             column,
             distance_type,
@@ -327,10 +666,14 @@ pub(super) async fn update_ivf(
             ivf,
             sources,
             input,
+            None,
             joins,
             sizes,
             target_size,
-        )
+            address_domain,
+            inline_cpu,
+            admission_guard,
+        ))
         .await;
     }
     let final_count = applied
@@ -344,8 +687,10 @@ pub(super) async fn update_ivf(
         Error::invalid_input(format!("IVF partition count {final_count} exceeds u32"))
     })?;
     let centroids = apply_centroid_splits(centroids, &applied)?;
+    let mut split_partitions_bitmap = RoaringBitmap::new();
     let mut reassigned_partitions = RoaringBitmap::new();
     for (partition, _) in &applied {
+        split_partitions_bitmap.insert(*partition as u32);
         reassigned_partitions.insert(*partition as u32);
         let centroid = ivf.centroid(*partition).ok_or_else(|| {
             Error::invalid_input(format!("missing centroid for partition {partition}"))
@@ -359,8 +704,18 @@ pub(super) async fn update_ivf(
         )?;
         reassigned_partitions.extend(neighbors.values().iter().copied());
     }
+    let is_multivector = is_multivector_column(dataset.schema(), column)?;
+    let delta_neighbors = if !sources.is_empty()
+        && !is_multivector
+        && sources.iter().all(|source| source.is_dataset_index)
+    {
+        &reassigned_partitions - &split_partitions_bitmap
+    } else {
+        RoaringBitmap::new()
+    };
+    let full_reassign_partitions = &reassigned_partitions - &delta_neighbors;
     let mut reassign_ids = RoaringTreemap::new();
-    let reassigned_list: Vec<usize> = reassigned_partitions
+    let reassigned_list: Vec<usize> = full_reassign_partitions
         .iter()
         .map(|partition| partition as usize)
         .collect();
@@ -381,6 +736,9 @@ pub(super) async fn update_ivf(
             reference: Arc::new(ivf.clone()),
             reassign_ids,
             reassigned_partitions,
+            delta_neighbors,
+            migrated_ids: RoaringTreemap::new(),
+            staying_neighbor_loss: 0.0,
         },
     ))
 }
@@ -418,7 +776,8 @@ pub(super) async fn validate_reference(
         )));
     }
     let centroids = centroids.clone();
-    spawn_cpu(move || {
+    let inline = bounded_vector_scan_batch_bytes().is_some();
+    super::run_cpu_bounded(inline, move || {
         if utils::filter_finite_training_data(centroids)?.len() != count {
             return Err(Error::invalid_input(format!(
                 "IVF model must contain {count} finite, non-null centroids"
@@ -455,7 +814,7 @@ fn row_ids(batch: &RecordBatch) -> Result<&UInt64Array> {
 }
 
 fn partition_scan_concurrency(dataset: &Dataset, sources: &[ExistingIndex]) -> usize {
-    if constrained_vector_batch_bytes().is_some()
+    if bounded_vector_scan_batch_bytes().is_some()
         || sources
             .iter()
             .any(|source| !source.index.supports_row_id_only_partition_reader())
@@ -518,7 +877,7 @@ async fn scan_partition_row_ids(
     Ok(ids)
 }
 
-async fn for_each_partition_row_ids(
+pub(super) async fn for_each_partition_row_ids(
     sources: &[ExistingIndex],
     partitions: &[usize],
     concurrency: usize,
@@ -872,7 +1231,7 @@ async fn sample_vectors(
             .schema()
             .field(column)
             .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
-        let constrained_bytes = constrained_vector_batch_bytes();
+        let constrained_bytes = bounded_vector_scan_batch_bytes();
         let batch_bytes = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
         let is_multivector = matches!(field.data_type(), DataType::List(_));
         let arrow_field = Field::from(field);
@@ -887,7 +1246,7 @@ async fn sample_vectors(
                 (batch_bytes / row_bytes.max(1)).clamp(1, 1024)
             }
         } else {
-            1024
+            u32::MAX as usize
         };
         let (rows_per_fetch, default_prefetch) =
             raw_vector_fetch_shape(is_multivector, dimension, &arrow_field, max_rows);
@@ -896,8 +1255,7 @@ async fn sample_vectors(
         } else {
             default_prefetch
         };
-        let ids = ids.iter().collect::<Vec<_>>();
-        let old = take_vectors_stream(
+        let old = fetch_selected_vectors_stream(
             dataset,
             column,
             &ids,
@@ -906,13 +1264,390 @@ async fn sample_vectors(
             address_domain,
         )
         .await?;
-        let mut old = bound_raw_input(old.boxed(), column, batch_bytes);
+        let mut old = bound_raw_input(old, column, batch_bytes);
         while let Some(batch) = old.try_next().await? {
             let batch = Flatten::new(column).transform(&batch)?;
             reservoir.push(utils::get_column_from_batch(&batch, column)?)?;
         }
     }
     reservoir.finish()
+}
+
+/// Default upper bound on total sampled vectors per coalesced dataset-sampling
+/// group when RAM is not cgroup-constrained. Keeps `owners` maps and live
+/// reservoirs bounded even across thousands of simultaneous splits while
+/// preserving single-scan coalescing for typical multi-split workloads.
+const DEFAULT_SPLIT_SAMPLE_GROUP_VECTORS: usize = 262_144;
+
+/// Pack dataset-backed splits into RAM-bounded reservoir groups so aggregate
+/// expanded vectors across live reservoirs stay within `max_sample_vectors`
+/// (or `DEFAULT_SPLIT_SAMPLE_GROUP_VECTORS` when unconstrained).
+///
+/// Multivector rows expand into arbitrarily many sub-vectors per row ID, so
+/// multivector splits are never grouped simultaneously (1 live reservoir at a time).
+pub(super) fn plan_split_sample_groups(
+    sample_lens: &[usize],
+    is_multivector: bool,
+    max_sample_vectors: Option<usize>,
+) -> Vec<std::ops::Range<usize>> {
+    if is_multivector {
+        return (0..sample_lens.len()).map(|i| i..i + 1).collect();
+    }
+    let group_limit = max_sample_vectors.unwrap_or(DEFAULT_SPLIT_SAMPLE_GROUP_VECTORS);
+    let mut groups = Vec::new();
+    let mut start = 0usize;
+    while start < sample_lens.len() {
+        let mut end = start + 1;
+        let mut group_vectors = sample_lens[start];
+        while end < sample_lens.len() {
+            let next_vecs = sample_lens[end];
+            if group_vectors.saturating_add(next_vecs) > group_limit {
+                break;
+            }
+            group_vectors = group_vectors.saturating_add(next_vecs);
+            end += 1;
+        }
+        groups.push(start..end);
+        start = end;
+    }
+    groups
+}
+
+/// Dedicated single-thread runner for large split-sample `concat` + K-means
+/// allocations under tight (`<= 2 GiB`) memory limits. Running all split
+/// training allocations and frees on one OS thread confines glibc's dynamic
+/// `mmap_threshold` / arena retention to a single arena instead of dozens of
+/// Tokio worker arenas.
+struct SingleThreadCpuRunner {
+    tx: std::sync::mpsc::SyncSender<Box<dyn FnOnce() + Send + 'static>>,
+    guard: Option<Arc<tokio::sync::OwnedSemaphorePermit>>,
+}
+
+impl SingleThreadCpuRunner {
+    fn spawn(guard: Option<Arc<tokio::sync::OwnedSemaphorePermit>>) -> Result<Self> {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Box<dyn FnOnce() + Send + 'static>>(1);
+        std::thread::Builder::new()
+            .name("lance-ivf-split-cpu".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job();
+                }
+            })
+            .map_err(|e| Error::internal(format!("failed to spawn split CPU thread: {e}")))?;
+        Ok(Self { tx, guard })
+    }
+
+    async fn run<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let job_guard = self.guard.clone();
+        self.tx
+            .send(Box::new(move || {
+                // Bind `_guard` first so LIFO drop order releases memory
+                // admission strictly AFTER `f()` and any undelivered return
+                // value (when the async caller was cancelled) are dropped.
+                let _guard = job_guard;
+                let result = f();
+                let _ = done_tx.send(result);
+            }))
+            .map_err(|_| Error::internal("IVF split CPU thread terminated unexpectedly"))?;
+        done_rx
+            .await
+            .map_err(|_| Error::internal("IVF split CPU task cancelled unexpectedly"))?
+    }
+}
+
+fn finish_split_reservoirs(
+    new_reservoirs: Vec<BoundedVectorReservoir>,
+    old_reservoirs: Vec<BoundedVectorReservoir>,
+    per_split_old_row_ids: Vec<Vec<u64>>,
+) -> Result<Vec<Option<FixedSizeListArray>>> {
+    new_reservoirs
+        .into_iter()
+        .zip(old_reservoirs)
+        .zip(per_split_old_row_ids)
+        .map(|((new_res, old_res), old_ids)| {
+            let new_arr = new_res.finish()?;
+            let old_arr = match old_res.finish()? {
+                Some(o)
+                    if old_ids.len() == o.len() && !old_ids.windows(2).all(|w| w[0] <= w[1]) =>
+                {
+                    let mut order: Vec<u32> = (0..old_ids.len() as u32).collect();
+                    order.sort_by_key(|&i| old_ids[i as usize]);
+                    Some(
+                        arrow::compute::take(&o, &UInt32Array::from(order), None)?
+                            .as_fixed_size_list()
+                            .clone(),
+                    )
+                }
+                other => other,
+            };
+            match (new_arr, old_arr) {
+                (Some(n), Some(o)) => {
+                    let combined = arrow::compute::concat(&[&n as &dyn Array, &o as &dyn Array])?;
+                    Ok(Some(combined.as_fixed_size_list().clone()))
+                }
+                (Some(n), None) => Ok(Some(n)),
+                (None, Some(o)) => Ok(Some(o)),
+                (None, None) => Ok(None),
+            }
+        })
+        .collect()
+}
+
+/// Sample one RAM-bounded group of splits from `dataset` in a single coalesced
+/// sequential scan (`0 B` temp disk), routing each fetched row into its split's
+/// `BoundedVectorReservoir` while enforcing an aggregate cap `<= max_sample_vectors`.
+///
+/// When `new_split_samples` is provided, vectors whose row ID belongs to
+/// `new_split_samples[i]` are emitted ahead of existing (`old`) vectors for
+/// split `i`, matching `sample_vectors`'s exact `[new..., old...]` ordering for
+/// seeded K-means without extra S3 reads or temp-disk spill.
+#[cfg(test)]
+pub(super) async fn sample_vectors_batch_from_dataset(
+    dataset: &Dataset,
+    column: &str,
+    split_samples: &[RoaringTreemap],
+    new_split_samples: Option<&[RoaringTreemap]>,
+    max_sample_vectors: Option<usize>,
+    address_domain: bool,
+) -> Result<Vec<Option<FixedSizeListArray>>> {
+    sample_vectors_batch_from_dataset_with_runner(
+        dataset,
+        column,
+        split_samples,
+        new_split_samples,
+        max_sample_vectors,
+        address_domain,
+        None,
+    )
+    .await
+}
+
+async fn sample_vectors_batch_from_dataset_with_runner(
+    dataset: &Dataset,
+    column: &str,
+    split_samples: &[RoaringTreemap],
+    new_split_samples: Option<&[RoaringTreemap]>,
+    max_sample_vectors: Option<usize>,
+    address_domain: bool,
+    cpu_runner: Option<&SingleThreadCpuRunner>,
+) -> Result<Vec<Option<FixedSizeListArray>>> {
+    if split_samples.is_empty() {
+        return Ok(Vec::new());
+    }
+    let has_new_ordering =
+        new_split_samples.is_some_and(|new_sets| new_sets.iter().any(|ids| !ids.is_empty()));
+    if split_samples.len() == 1 && !has_new_ordering {
+        let one = sample_vectors(
+            dataset,
+            column,
+            split_samples[0].clone(),
+            RawReplay::empty(),
+            max_sample_vectors,
+            address_domain,
+        )
+        .await?;
+        return Ok(vec![one]);
+    }
+
+    let mut union_ids = RoaringTreemap::new();
+    let total_entries: usize = split_samples.iter().map(|ids| ids.len() as usize).sum();
+    // Map each sampled row ID to `(split_idx, is_new)` pairs.
+    let mut owners: HashMap<u64, Vec<(usize, bool)>> = HashMap::with_capacity(total_entries);
+    for (local_idx, ids) in split_samples.iter().enumerate() {
+        let new_ids = new_split_samples.and_then(|s| s.get(local_idx));
+        union_ids |= ids;
+        for id in ids.iter() {
+            let is_new = new_ids.is_some_and(|n| n.contains(id));
+            owners.entry(id).or_default().push((local_idx, is_new));
+        }
+    }
+    if union_ids.is_empty() {
+        return Ok(vec![None; split_samples.len()]);
+    }
+
+    let field = dataset
+        .schema()
+        .field(column)
+        .ok_or_else(|| Error::invalid_input(format!("column {column} not found")))?;
+    let constrained_bytes = bounded_vector_scan_batch_bytes();
+    let trim_heap = is_constrained_heap_limit();
+    let batch_bytes = constrained_bytes.unwrap_or(RAW_VECTOR_FETCH_BYTES);
+    let is_multivector = matches!(field.data_type(), DataType::List(_));
+    let arrow_field = Field::from(field);
+    let dimension = utils::get_vector_dim(dataset.schema(), column)?;
+    let max_rows = if constrained_bytes.is_some() {
+        if is_multivector {
+            1
+        } else {
+            let row_bytes = dimension
+                .saturating_mul(vector_field_element_width(&arrow_field))
+                .saturating_add(size_of::<u64>());
+            (batch_bytes / row_bytes.max(1)).clamp(1, 1024)
+        }
+    } else {
+        u32::MAX as usize
+    };
+    let (rows_per_fetch, default_prefetch) =
+        raw_vector_fetch_shape(is_multivector, dimension, &arrow_field, max_rows);
+    let prefetch = if constrained_bytes.is_some() {
+        1
+    } else {
+        default_prefetch
+    };
+
+    let raw = fetch_selected_vectors_stream(
+        dataset,
+        column,
+        &union_ids,
+        rows_per_fetch,
+        prefetch,
+        address_domain,
+    )
+    .await?;
+    let mut bounded = bound_raw_input(raw, column, batch_bytes);
+    // Enforce strict aggregate expanded-vector budget across all live reservoirs:
+    // - For single-vector rows, allocate each split its exact row count capped by
+    //   remaining aggregate budget (or equal shares if called directly with sum > limit).
+    // - For multivector rows, callers pass singleton groups; defensively divide
+    //   `limit` evenly across splits if ever invoked directly with `len > 1`.
+    // - When a split has both `new` and `old` ids, partition its cap cleanly across
+    //   `new_reservoirs[i]` and `old_reservoirs[i]` so aggregate live vectors never
+    //   exceed `per_split_caps[i]`.
+    let per_split_caps: Vec<Option<usize>> = match max_sample_vectors {
+        None => vec![None; split_samples.len()],
+        Some(limit) => {
+            if is_multivector || total_entries > limit {
+                let base = (limit / split_samples.len()).max(1);
+                let mut rem = limit.saturating_sub(base * split_samples.len());
+                (0..split_samples.len())
+                    .map(|_| {
+                        let extra = usize::from(rem > 0);
+                        rem = rem.saturating_sub(extra);
+                        Some(base + extra)
+                    })
+                    .collect()
+            } else {
+                split_samples
+                    .iter()
+                    .map(|ids| Some((ids.len() as usize).max(1)))
+                    .collect()
+            }
+        }
+    };
+    let mut new_reservoirs: Vec<BoundedVectorReservoir> = Vec::with_capacity(split_samples.len());
+    let mut old_reservoirs: Vec<BoundedVectorReservoir> = Vec::with_capacity(split_samples.len());
+    let mut old_caps: Vec<Option<usize>> = Vec::with_capacity(split_samples.len());
+    for (s_idx, cap) in per_split_caps.into_iter().enumerate() {
+        let total = split_samples[s_idx].len() as usize;
+        let new_cnt = new_split_samples
+            .and_then(|s| s.get(s_idx))
+            .map_or(0, |n| n.len() as usize);
+        let old_cnt = total.saturating_sub(new_cnt);
+        let (new_cap, old_cap) = match cap {
+            None => (None, None),
+            Some(c) if new_cnt == 0 => (Some(0), Some(c)),
+            Some(c) if old_cnt == 0 => (Some(c), Some(0)),
+            Some(c) if !is_multivector => {
+                let nc = new_cnt.min(c);
+                (Some(nc), Some(c.saturating_sub(nc)))
+            }
+            Some(c) => {
+                let nc = ((c as u128 * new_cnt as u128) / (total.max(1) as u128))
+                    .clamp(1, c as u128) as usize;
+                (Some(nc), Some(c.saturating_sub(nc)))
+            }
+        };
+        new_reservoirs.push(BoundedVectorReservoir::new(new_cap));
+        old_reservoirs.push(BoundedVectorReservoir::new(old_cap));
+        old_caps.push(old_cap);
+    }
+    let mut per_split_new_indices: Vec<Vec<u32>> = vec![Vec::new(); split_samples.len()];
+    let mut per_split_old_indices: Vec<Vec<u32>> = vec![Vec::new(); split_samples.len()];
+    // Track `old` row IDs per split so when `fetch_selected_vectors_stream` scans
+    // across fragments whose stable row IDs are non-monotonic (e.g. `UpdateBuilder`),
+    // `old` vectors are restored to ascending `_rowid` order matching `take_rows`.
+    let mut per_split_old_row_ids: Vec<Vec<u64>> = vec![Vec::new(); split_samples.len()];
+    let mut processed_bytes = 0usize;
+
+    while let Some(batch) = bounded.try_next().await? {
+        if batch.num_rows() == 0 {
+            continue;
+        }
+        let batch_mem = if trim_heap {
+            batch.get_array_memory_size()
+        } else {
+            0
+        };
+        let flat = Flatten::new(column).transform(&batch)?;
+        let ids = row_ids(&flat)?;
+        let vectors = utils::get_column_from_batch(&flat, column)?;
+        for indices in &mut per_split_new_indices {
+            indices.clear();
+        }
+        for indices in &mut per_split_old_indices {
+            indices.clear();
+        }
+        for (row_idx, id) in ids.values().iter().enumerate() {
+            if let Some(split_entries) = owners.get(id) {
+                for &(s_idx, is_new) in split_entries {
+                    if is_new {
+                        per_split_new_indices[s_idx].push(row_idx as u32);
+                    } else {
+                        per_split_old_indices[s_idx].push(row_idx as u32);
+                        if old_caps[s_idx]
+                            .is_none_or(|cap| per_split_old_row_ids[s_idx].len() <= cap)
+                        {
+                            per_split_old_row_ids[s_idx].push(*id);
+                        }
+                    }
+                }
+            }
+        }
+        for (s_idx, indices) in per_split_new_indices.iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let taken = if indices.len() == flat.num_rows() {
+                vectors.clone()
+            } else {
+                arrow::compute::take(vectors.as_ref(), &UInt32Array::from(indices.clone()), None)?
+            };
+            new_reservoirs[s_idx].push(taken)?;
+        }
+        for (s_idx, indices) in per_split_old_indices.iter().enumerate() {
+            if indices.is_empty() {
+                continue;
+            }
+            let taken = if indices.len() == flat.num_rows() {
+                vectors.clone()
+            } else {
+                arrow::compute::take(vectors.as_ref(), &UInt32Array::from(indices.clone()), None)?
+            };
+            old_reservoirs[s_idx].push(taken)?;
+        }
+        if trim_heap {
+            processed_bytes = processed_bytes.saturating_add(batch_mem);
+            if processed_bytes >= CONSTRAINED_HEAP_TRIM_INTERVAL_BYTES {
+                processed_bytes = 0;
+                lance_core::memory::trim_glibc_heap();
+            }
+        }
+    }
+
+    if let Some(runner) = cpu_runner {
+        runner
+            .run(move || {
+                finish_split_reservoirs(new_reservoirs, old_reservoirs, per_split_old_row_ids)
+            })
+            .await
+    } else {
+        finish_split_reservoirs(new_reservoirs, old_reservoirs, per_split_old_row_ids)
+    }
 }
 
 pub(super) fn train_split_centroids<T: ArrowPrimitiveType>(
@@ -1040,13 +1775,14 @@ mod tests {
             FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0., 100., 200.]), 1)?,
             None,
         );
-        let raw = RawVectorSource::Dataset {
-            address_domain: true,
-            dataset: Arc::new(dataset.clone()),
-            column: "vec".into(),
-            fragments: None,
-            replay: Default::default(),
-        };
+        let raw = RawVectorSource::dataset(
+            Arc::new(dataset.clone()),
+            "vec".into(),
+            None,
+            true,
+            false,
+            None,
+        );
         let (updated, result) = update_ivf(
             &dataset,
             "vec",
@@ -1056,6 +1792,8 @@ mod tests {
             &raw,
             4,
             F32L2Kernel::Standard,
+            true,
+            None,
         )
         .await?;
         if duplicates {
@@ -1159,13 +1897,14 @@ mod tests {
         .await?;
         let model = IvfModel::new(make_vectors(centers, &centroid_type)?, None);
         validate_reference(&dataset, "vec", &model).await?;
-        let raw = RawVectorSource::Dataset {
-            address_domain: true,
-            dataset: Arc::new(dataset.clone()),
-            column: "vec".into(),
-            fragments: None,
-            replay: Default::default(),
-        };
+        let raw = RawVectorSource::dataset(
+            Arc::new(dataset.clone()),
+            "vec".into(),
+            None,
+            true,
+            false,
+            None,
+        );
         let (updated, result) = update_ivf(
             &dataset,
             "vec",
@@ -1175,6 +1914,8 @@ mod tests {
             &raw,
             if join { 8 } else { 1 },
             F32L2Kernel::Standard,
+            true,
+            None,
         )
         .await?;
         if join {
@@ -1353,13 +2094,14 @@ mod tests {
             None,
         );
         validate_reference(&dataset, "vec", &model).await?;
-        let raw = RawVectorSource::Dataset {
-            address_domain: true,
-            dataset: Arc::new(dataset.clone()),
-            column: "vec".into(),
-            fragments: None,
-            replay: Default::default(),
-        };
+        let raw = RawVectorSource::dataset(
+            Arc::new(dataset.clone()),
+            "vec".into(),
+            None,
+            true,
+            false,
+            None,
+        );
         let (updated, result) = update_ivf(
             &dataset,
             "vec",
@@ -1369,6 +2111,8 @@ mod tests {
             &raw,
             if join { 8 } else { 1 },
             F32L2Kernel::Standard,
+            true,
+            None,
         )
         .await?;
         assert_eq!(
@@ -1445,6 +2189,8 @@ mod tests {
             &RawVectorSource::Empty,
             4,
             F32L2Kernel::Standard,
+            true,
+            None,
         )
         .await?;
         assert!(matches!(result, IvfUpdate::Unchanged));
@@ -2067,5 +2813,102 @@ mod tests {
         let sources = [ExistingIndex::unfiltered(index, true)];
         assert_eq!(partition_scan_concurrency(&dataset, &sources), 1);
         Ok(())
+    }
+
+    #[test]
+    fn bounded_assignment_cache_stores_within_cap_and_drops_on_overflow() {
+        let mut cache = BoundedAssignmentCache::new(3 * CACHED_ASSIGNMENT_ROW_BYTES);
+        cache.push(10, 1);
+        cache.push(20, 2);
+        cache.push(30, 3);
+        assert!(cache.allocated_bytes() <= 3 * CACHED_ASSIGNMENT_ROW_BYTES);
+        assert_eq!(
+            cache.as_slices(),
+            Some((&[10u64, 20, 30][..], &[1u32, 2, 3][..]))
+        );
+
+        cache.push(40, 4);
+        assert_eq!(cache.as_slices(), None);
+        assert!(cache.ids.is_empty());
+        assert!(cache.parts.is_empty());
+        assert_eq!(cache.allocated_bytes(), 0);
+
+        // Subsequent pushes after overflow stay dropped.
+        cache.push(50, 5);
+        assert_eq!(cache.as_slices(), None);
+    }
+
+    #[test]
+    fn bounded_assignment_cache_bounds_allocated_capacity_at_growth_boundary() {
+        // Choose a non-power-of-two cap past the 4096-row initial step where
+        // naive geometric doubling (4096 -> 8192) would double allocated bytes.
+        let max_rows = 4097usize;
+        let max_bytes = max_rows * CACHED_ASSIGNMENT_ROW_BYTES;
+        let mut cache = BoundedAssignmentCache::new(max_bytes);
+        for i in 0..max_rows {
+            cache.push(i as u64, (i % 16) as u32);
+            assert!(
+                cache.allocated_bytes() <= max_bytes,
+                "allocated {} bytes exceeded budget {} at row {}",
+                cache.allocated_bytes(),
+                max_bytes,
+                i
+            );
+        }
+        assert_eq!(cache.as_slices().map(|(ids, _)| ids.len()), Some(max_rows));
+
+        // One more row overflows and releases both backing allocations.
+        cache.push(max_rows as u64, 0);
+        assert_eq!(cache.as_slices(), None);
+        assert_eq!(cache.allocated_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_single_thread_cpu_runner_retains_admission_guard_on_cancellation() {
+        let sem = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = Arc::new(Arc::clone(&sem).acquire_owned().await.unwrap());
+        let runner = SingleThreadCpuRunner::spawn(Some(Arc::clone(&permit))).unwrap();
+
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+
+        let handle = tokio::spawn(async move {
+            let _ = runner
+                .run(move || {
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    let _ = finished_tx.send(());
+                    Ok(())
+                })
+                .await;
+        });
+
+        // Wait until the worker thread is actively executing the job, then
+        // cancel the async caller and drop the caller's permit handle.
+        started_rx.await.unwrap();
+        handle.abort();
+        let _ = handle.await;
+        drop(permit);
+
+        // Admission must stay held while the blocked worker retains its
+        // allocations so a retry cannot start concurrently.
+        assert!(
+            sem.try_acquire().is_err(),
+            "admission permit must remain held while cancelled CPU worker is still blocked"
+        );
+
+        // Unblock the worker and confirm the permit is released once the job
+        // completes and exits.
+        release_tx.send(()).unwrap();
+        finished_rx.await.unwrap();
+        let reacquired = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            Arc::clone(&sem).acquire_owned(),
+        )
+        .await
+        .expect("admission permit must be released after blocked worker finishes")
+        .unwrap();
+        drop(reacquired);
     }
 }

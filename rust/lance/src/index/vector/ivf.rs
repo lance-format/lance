@@ -3,9 +3,7 @@
 
 //! IVF - Inverted File index.
 
-use super::builder::pipeline::{
-    BuildInput, BuildOptions, VectorInput, build_ivf_index, prepare_ivf_model, refresh_merge_input,
-};
+use super::builder::optimize_partitions;
 use super::details::target_partition_size_from_details;
 use super::{
     LogicalIvfView, VectorIndexParams, build_vector_index, derive_hnsw_params,
@@ -19,7 +17,6 @@ use super::{
     builder::{ExistingIndex, IvfIndexBuilder, index_type_string},
     utils::PartitionLoadLock,
 };
-use crate::dataset::index::dataset_format_version;
 use crate::index::DatasetIndexExt;
 use crate::index::loading::DatasetIndexInternalExt;
 use crate::index::vector::open_index_file;
@@ -88,7 +85,6 @@ use lance_index::vector::pq::storage::{
 };
 use lance_index::vector::quantizer::{QuantizationType, QuantizerMetadata as _};
 use lance_index::vector::storage::{STORAGE_METADATA_KEY, VectorStore};
-use lance_index::vector::v3::shuffler::create_owned_ivf_shuffler;
 use lance_index::vector::v3::subindex::{IvfSubIndex, SubIndexType};
 use lance_index::{
     INDEX_AUXILIARY_FILE_NAME, INDEX_FILE_NAME, INDEX_METADATA_SCHEMA_KEY, Index, IndexMetadata,
@@ -107,8 +103,6 @@ use lance_index::{
         },
     },
 };
-#[cfg(test)]
-use lance_index::{MAX_PARTITION_SIZE_FACTOR, MIN_PARTITION_SIZE_PERCENT};
 use lance_io::scheduler::{ScanScheduler, SchedulerConfig};
 use lance_io::storage::Path;
 use lance_io::utils::CachedFileSize;
@@ -441,94 +435,45 @@ pub(crate) fn index_type_for_segmented_optimize(index: &dyn VectorIndex) -> Resu
 pub(crate) enum SteadyStateRebalance {
     /// Rewrite this one segment alone: it holds oversized partitions.
     Segment(Uuid),
-    /// Merge every segment: some partitions are undersized across the whole
-    /// logical index, which only a merge can repair.
+    /// Merge every segment: some partitions are undersized or combined-oversized
+    /// across the whole logical index, which only a merge can repair.
     MergeAll,
 }
 
+/// Ordered steady-state rebalance plan shared across descriptor planning,
+/// streaming retention accumulation, and execution fallback.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SteadyStateRebalancePlan {
+    /// Single-segment split candidates ordered from best to worst.
+    pub segment_candidates: Vec<Uuid>,
+    /// Whether a shared-model full merge is warranted (combined split or join)
+    /// when no single-segment candidate produces a rewrite.
+    pub merge_all_fallback: bool,
+}
+
+impl SteadyStateRebalancePlan {
+    pub(crate) fn primary(&self) -> Option<SteadyStateRebalance> {
+        if let Some(&first) = self.segment_candidates.first() {
+            Some(SteadyStateRebalance::Segment(first))
+        } else if self.merge_all_fallback {
+            Some(SteadyStateRebalance::MergeAll)
+        } else {
+            None
+        }
+    }
+}
+
 /// Pick the steady-state rebalance for a logical IVF index.
-///
-/// Splits are decided per segment, since an oversized partition lives in one
-/// segment's file. Joins are decided on the partition sizes summed over all
-/// segments: a delta segment's partitions are small on their own but normal
-/// once merged with the base segment, so joining them per segment would
-/// collapse every delta into a handful of partitions. That merge needs the
-/// segments to share one model, so segments with different centroids (whose
-/// partition ids do not even correspond) are never joined.
 #[cfg(test)]
 pub(crate) fn select_steady_state_rebalance(
     logical_index: &LogicalIvfView<'_>,
     compatibility: VectorSegmentCompatibility,
 ) -> Result<Option<SteadyStateRebalance>> {
-    let mut best_split = None;
-    let mut summed_sizes: Vec<usize> = Vec::new();
-    let mut join_threshold = None;
-
+    let mut acc = SteadyStateRebalanceAccumulator::new();
     for (metadata, index) in logical_index.segments() {
-        // The legacy writer keeps the partitions it is given, so rebalancing a
-        // legacy segment would rewrite the same file on every optimize.
-        // An index with a legacy segment never joins either: its segments do
-        // not share a storage format, or all are legacy and leave no join
-        // threshold.
-        if index.as_any().is::<IVFIndex>() {
-            continue;
-        }
-        let index_type = index_type_for_segmented_optimize(index.as_ref())?;
-        let target_partition_size = metadata
-            .index_details
-            .as_deref()
-            .and_then(target_partition_size_from_details)
-            .unwrap_or_else(|| index_type.target_partition_size());
-        let split_threshold = MAX_PARTITION_SIZE_FACTOR * target_partition_size;
-        // The builder derives its thresholds from the first segment's target.
-        join_threshold.get_or_insert(MIN_PARTITION_SIZE_PERCENT * target_partition_size / 100);
-        let num_partitions = index.ivf_model().num_partitions();
-        if num_partitions == 0 {
-            continue;
-        }
-        if summed_sizes.len() < num_partitions {
-            summed_sizes.resize(num_partitions, 0);
-        }
-
-        let mut split_partition_count = 0usize;
-        for (partition_id, summed_size) in summed_sizes.iter_mut().enumerate().take(num_partitions)
-        {
-            let partition_size = index.partition_size(partition_id);
-            *summed_size += partition_size;
-            if partition_size > split_threshold {
-                split_partition_count += 1;
-            }
-        }
-
-        let created_at_ms = metadata
-            .created_at
-            .map(|dt| dt.timestamp_millis())
-            .unwrap_or(i64::MIN);
-
-        let split_candidate = (split_partition_count > 0).then_some(SegmentRebalanceCandidate {
-            segment_id: metadata.uuid,
-            score: split_partition_count,
-            created_at_ms,
-        });
-        if let Some(candidate) = split_candidate
-            && candidate_is_better(candidate, best_split)
-        {
-            best_split = Some(candidate);
-        }
+        acc.observe(metadata, index.as_ref())?;
     }
-
-    if let Some(candidate) = best_split {
-        return Ok(Some(SteadyStateRebalance::Segment(candidate.segment_id)));
-    }
-    if compatibility != VectorSegmentCompatibility::SharedModel {
-        return Ok(None);
-    }
-    let Some(join_threshold) = join_threshold else {
-        return Ok(None);
-    };
-    let has_join_candidate =
-        summed_sizes.len() > 1 && summed_sizes.iter().any(|&size| size < join_threshold);
-    Ok(has_join_candidate.then_some(SteadyStateRebalance::MergeAll))
+    Ok(acc.finish(compatibility))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -759,9 +704,18 @@ pub(crate) struct VectorIndexOptimizeResult {
 }
 
 /// Current input values and the fragments whose coverage they will add.
-pub(crate) struct VectorIndexInput<S> {
-    pub data: S,
-    pub fragments: RoaringBitmap,
+///
+/// `Fragments` lets the optimize pipeline read immutable snapshot fragments
+/// directly (and re-read them across planning/windowed shuffle with zero local
+/// raw-replay temp disk above the 64 MiB small-input cache threshold). `Stream`
+/// preserves explicit caller-supplied authoritative streams.
+pub(crate) enum VectorIndexInput<S> {
+    #[allow(dead_code)]
+    Stream { data: S, fragments: RoaringBitmap },
+    Fragments {
+        fragments: RoaringBitmap,
+        filter_nulls: bool,
+    },
 }
 
 // TODO: move to `lance-index` crate.
@@ -804,7 +758,7 @@ pub(crate) async fn optimize_vector_indices(
         } else {
             Vec::new()
         };
-        return optimize_vector_indices_v2(
+        return Box::pin(optimize_vector_indices_v2(
             &dataset,
             unindexed,
             vector_column,
@@ -812,7 +766,7 @@ pub(crate) async fn optimize_vector_indices(
             &source_metadata,
             options,
             target_partition_size,
-        )
+        ))
         .await;
     }
 
@@ -877,11 +831,50 @@ pub(crate) async fn optimize_vector_indices(
                 "optimizing vector index: the legacy sub index was checked above".to_string(),
             )
         })?;
+    let legacy_unindexed = match unindexed {
+        None => None,
+        Some(VectorIndexInput::Stream { data, .. }) => {
+            let schema = data.schema();
+            Some(lance_io::stream::RecordBatchStreamAdapter::new(
+                schema,
+                data.boxed(),
+            ))
+        }
+        Some(VectorIndexInput::Fragments {
+            fragments,
+            filter_nulls,
+        }) => {
+            let frag_ids: Vec<u32> = fragments.iter().collect();
+            let mut scanner = dataset.scan();
+            scanner.with_fragments(dataset.get_existing_fragment_metadata_from_ids(&frag_ids));
+            scanner.with_row_id();
+            scanner.project(&[vector_column])?;
+            if let Some(batch_bytes) = super::builder::bounded_vector_scan_batch_bytes() {
+                super::builder::configure_constrained_vector_scan(
+                    &mut scanner,
+                    &dataset,
+                    vector_column,
+                    batch_bytes,
+                )?;
+            }
+            if filter_nulls {
+                let column_expr =
+                    lance_datafusion::logical_expr::field_path_to_expr(vector_column)?;
+                scanner.filter_expr(column_expr.is_not_null());
+            }
+            let stream = scanner.try_into_stream().await?;
+            let schema = stream.schema();
+            Some(lance_io::stream::RecordBatchStreamAdapter::new(
+                schema,
+                stream.boxed(),
+            ))
+        }
+    };
     let (merged, file) = optimize_ivf_pq_indices(
         first_idx,
         pq_index,
         vector_column,
-        unindexed.map(|input| input.data),
+        legacy_unindexed,
         &existing_indices,
         options,
         writer,
@@ -897,105 +890,6 @@ pub(crate) async fn optimize_vector_indices(
         files: vec![file],
         refreshed_at: None,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn optimize_partitions<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
-    dataset: &Dataset,
-    column: &str,
-    index_dir: Path,
-    distance_type: DistanceType,
-    shuffler: Option<Box<dyn lance_index::vector::v3::shuffler::Shuffler>>,
-    sub_index_params: S::BuildParams,
-    frag_reuse_index: Option<Arc<lance_index::frag_reuse::CompactFragReuseIndex>>,
-    options: &OptimizeOptions,
-    target_partition_size: Option<usize>,
-    ivf: IvfModel,
-    quantizer: Q,
-    mut existing_sources: Vec<ExistingIndex>,
-    source_metadata: &[TableIndexMetadata],
-    unindexed: Option<VectorIndexInput<impl RecordBatchStream + Unpin + 'static>>,
-) -> Result<(super::builder::VectorIndexBuildSummary, bool)> {
-    let (vectors, new_coverage) = match unindexed {
-        Some(input) => (VectorInput::Stream(input.data.boxed()), input.fragments),
-        None => (VectorInput::Empty, RoaringBitmap::new()),
-    };
-    // A segment written here joins the index `existing_sources` belong to
-    // and stores what they store, whether it merges them or is appended
-    // beside them, so it takes their domain rather than a fresh build's.
-    // Appending a row-address delta to a row-id-domain index would leave
-    // one index holding both numbering systems, and -- because the delta
-    // inherits that index's `index_version` -- announcing the wrong one.
-    let address_domain = existing_sources
-        .first()
-        .map(|existing| existing.stores_row_addrs())
-        .ok_or_else(|| {
-            Error::internal(format!(
-                "optimizing vector index on column '{column}' found no existing segment to take \
-                 its identity domain from"
-            ))
-        })?;
-    let build_options = BuildOptions::<S, Q> {
-        progress: options.progress.clone(),
-        optimize_options: Some(options.clone()),
-        target_partition_size,
-        ..BuildOptions::new(
-            dataset.clone(),
-            column.to_owned(),
-            index_dir,
-            distance_type,
-            shuffler,
-            None,
-            None,
-            sub_index_params,
-            frag_reuse_index,
-            address_domain,
-        )
-    };
-    let mut input = BuildInput {
-        update: None,
-        ivf: Some(ivf.clone()),
-        quantizer: Some(quantizer),
-        vectors,
-    };
-    prepare_ivf_model(&build_options, &mut input, &existing_sources).await?;
-    let merged_count = input
-        .update
-        .as_ref()
-        .ok_or_else(|| Error::internal("IVF update result missing"))?
-        .num_indices_to_merge(Some(options), existing_sources.len());
-    let mut refreshed = false;
-    if merged_count > 0 && !source_metadata.is_empty() {
-        if source_metadata.len() != existing_sources.len() {
-            return Err(Error::internal(format!(
-                "Vector merge has {} source metadata entries for {} sources",
-                source_metadata.len(),
-                existing_sources.len()
-            )));
-        }
-        let merged_metadata = &source_metadata[source_metadata.len() - merged_count..];
-        let live = dataset.load_fragment_bitmap().await?;
-        let coverage = merged_metadata
-            .iter()
-            .filter_map(|metadata| metadata.effective_fragment_bitmap(&live))
-            .fold(RoaringBitmap::new(), |coverage, fragments| {
-                coverage | fragments
-            });
-        let output_coverage = &coverage | &new_coverage;
-        if super::merge::needs_overlay_refresh(dataset, merged_metadata, &output_coverage).await? {
-            // Refresh only sources the normal policy actually merges. Resolve
-            // partitions again from current values: an overlay can move a row
-            // between kept and removed partitions of the first join plan.
-            refresh_merge_input(&build_options, &mut input, &coverage).await?;
-            existing_sources.clear();
-            input.ivf = Some(ivf);
-            input.update = None;
-            refreshed = true;
-        }
-    }
-    let mut summary = build_ivf_index(&build_options, &mut input, existing_sources).await?;
-    summary.indices_merged = merged_count;
-    Ok((summary, refreshed))
 }
 
 pub(crate) async fn optimize_vector_indices_v2(
@@ -1021,21 +915,12 @@ pub(crate) async fn optimize_vector_indices_v2(
     let ivf_model = reference_index.ivf_model();
     let quantizer = reference_index.quantizer();
     let distance_type = reference_index.metric_type();
-    let num_partitions = ivf_model.num_partitions();
     let index_type = reference_index.sub_index_type();
     let frag_reuse_index = dataset.open_frag_reuse_index(&NoOpMetricsCollector).await?;
 
-    let format_version = dataset_format_version(dataset);
-
-    let shuffler = if super::builder::pipeline::uses_fixed_partitions(options) {
-        Some(create_owned_ivf_shuffler(
-            num_partitions,
-            format_version,
-            None,
-        )?)
-    } else {
-        None
-    };
+    // Let `build_ivf_index` allocate bounded spill-store-backed shufflers per
+    // partition window even for fixed-partition `merge(1)` / append paths.
+    let shuffler = None;
 
     let (_, element_type) = get_vector_type(dataset.schema(), vector_column)?;
     let (summary, refreshed) = match index_type {

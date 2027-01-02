@@ -1433,7 +1433,7 @@ async fn test_h1_without_admission_nonzero_cache_cold_warm_and_release() {
     let warm_dir = TempStrDir::default();
     let warm_uri = warm_dir.as_str();
     let (setup_ds, warm_live, _warm_dormant, warm_unindexed) =
-        build_multi_segment_rq_dataset(warm_uri, 32, 64, 4, 0, 2, None).await;
+        build_multi_segment_rq_dataset(warm_uri, 32, 64, 4, 0, 2, Some(64)).await;
     drop(setup_ds);
 
     let warm_log = Arc::new(ReadLog::default());
@@ -4362,4 +4362,155 @@ async fn test_h1_cold_v1_tagged_fri_planning_shares_single_fri_session() {
         cache_before,
         "shared CompatibilityFriSession planning must not admit into dataset.index_cache"
     );
+}
+
+#[tokio::test]
+async fn test_composed_steady_state_rebalance_plan_combined_split_and_starvation_fallback() {
+    let dim = 16usize;
+    let schema = rq_schema(dim);
+    let make_constant_batch = |start_id: i32, rows: usize, value: f32| {
+        let ids = Int32Array::from_iter_values(start_id..start_id + rows as i32);
+        let vals = Float32Array::from(vec![value; rows * dim]);
+        let vecs = FixedSizeListArray::try_new_from_values(vals, dim as i32).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(ids), Arc::new(vecs)]).unwrap()
+    };
+    let make_varied_batch = |start_id: i32, rows: usize, base: f32| {
+        clustered_vector_batch(schema.clone(), start_id, rows, dim, base).0
+    };
+
+    // Case 1: Shared-model combined split `3T + 3T > 4T` where neither segment
+    // alone exceeds `4T` (`T = 16`, `split_threshold = 64`, `join_threshold = 4`).
+    {
+        let dir = TempStrDir::default();
+        let params = rq_params_with_centroids(dim, 2, Some(16));
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(
+                [
+                    Ok(make_varied_batch(0, 48, 0.0)),
+                    Ok(make_varied_batch(48, 16, 50.0)),
+                ],
+                schema.clone(),
+            ),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new(
+                [
+                    Ok(make_varied_batch(100, 48, 0.5)),
+                    Ok(make_varied_batch(148, 16, 50.5)),
+                ],
+                schema.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            ds.load_indices_by_name("vector_idx").await.unwrap().len(),
+            2
+        );
+
+        // Both SteadyStateRebalanceAccumulator and descriptor planner detect MergeAll.
+        assert_physical_planning_parity(
+            &ds,
+            VectorSegmentCompatibility::SharedModel,
+            Some(SteadyStateRebalance::MergeAll),
+            2,
+        )
+        .await;
+
+        // End-to-end default optimize converges into 1 segment with >2 partitions.
+        ds.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        let after = ds.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(after.len(), 1);
+        let opened = ds
+            .open_vector_index("vector", &after[0].uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(opened.ivf_model().num_partitions() > 2);
+    }
+
+    // Case 2: Composed starvation `(5T_dup, 3T) + (T, 3T)` where segment 0 has
+    // an unsplittable 5T duplicate partition (so single-segment rebalance yields
+    // `indices_merged == 0`), and partition 1 has combined `3T + 3T = 6T > 4T`
+    // splittable rows across the two shared-model segments -> falls back cleanly
+    // to `MergeAll` instead of stalling or committing an empty manifest!
+    {
+        let dir = TempStrDir::default();
+        let params = rq_params_with_centroids(dim, 2, Some(16));
+        let mut ds = Dataset::write(
+            RecordBatchIterator::new(
+                [
+                    Ok(make_constant_batch(0, 80, 0.0)), // 5T identical duplicates in part 0
+                    Ok(make_varied_batch(80, 48, 50.0)), // 3T splittable rows in part 1
+                ],
+                schema.clone(),
+            ),
+            dir.as_str(),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".to_string()),
+            &params,
+            true,
+        )
+        .await
+        .unwrap();
+        ds.append(
+            RecordBatchIterator::new(
+                [
+                    Ok(make_constant_batch(200, 16, 0.0)), // T in part 0
+                    Ok(make_varied_batch(216, 48, 50.5)),  // 3T in part 1 (combined 6T > 4T!)
+                ],
+                schema.clone(),
+            ),
+            None,
+        )
+        .await
+        .unwrap();
+        ds.optimize_indices(&OptimizeOptions::append())
+            .await
+            .unwrap();
+        assert_eq!(
+            ds.load_indices_by_name("vector_idx").await.unwrap().len(),
+            2
+        );
+
+        // Single-segment rebalance on seg0 fails to split duplicates, then
+        // `merge_all_fallback` converges both segments and splits part 1!
+        ds.optimize_indices(&OptimizeOptions::default())
+            .await
+            .unwrap();
+        let after = ds.load_indices_by_name("vector_idx").await.unwrap();
+        assert_eq!(after.len(), 1);
+        let opened = ds
+            .open_vector_index("vector", &after[0].uuid, &NoOpMetricsCollector)
+            .await
+            .unwrap();
+        assert!(
+            opened.ivf_model().num_partitions() > 2,
+            "fallback merge must split combined oversized partition 1"
+        );
+    }
 }

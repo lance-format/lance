@@ -203,17 +203,32 @@ pub struct SpillMetrics {
     quota_failures: AtomicU64,
     cleanup_failures: AtomicU64,
     pending_cleanup_files: AtomicU64,
+    parent: Option<Arc<Self>>,
 }
 
 impl SpillMetrics {
+    fn with_parent(parent: Arc<Self>) -> Self {
+        Self {
+            parent: Some(parent),
+            ..Self::default()
+        }
+    }
+
     /// Files whose deletion failed and whose quota is still retained.
     pub fn pending_cleanup_files(&self) -> u64 {
         self.pending_cleanup_files.load(Ordering::Relaxed)
     }
 
-    fn allocated(&self) {
+    fn allocated_local(&self) {
         self.live_files.fetch_add(1, Ordering::Relaxed);
         self.files_created.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.allocated_local();
+        }
+    }
+
+    fn allocated(&self) {
+        self.allocated_local();
         #[cfg(feature = "metrics")]
         {
             metrics::counter!("lance_spill_files_created_total").increment(1);
@@ -241,11 +256,18 @@ impl SpillMetrics {
         }
     }
 
-    fn accept(&self, bytes: u64) {
+    fn accept_local(&self, bytes: u64) {
         self.accepted_bytes.fetch_add(bytes, Ordering::Relaxed);
         let current = self.charged_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
         self.peak_charged_bytes
             .fetch_max(current, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.accept_local(bytes);
+        }
+    }
+
+    fn accept(&self, bytes: u64) {
+        self.accept_local(bytes);
         #[cfg(feature = "metrics")]
         {
             metrics::counter!("lance_spill_accepted_bytes_total").increment(bytes);
@@ -257,9 +279,16 @@ impl SpillMetrics {
         }
     }
 
-    fn reclaimed(&self, bytes: u64) {
+    fn reclaimed_local(&self, bytes: u64) {
         self.charged_bytes.fetch_sub(bytes, Ordering::Relaxed);
         self.live_files.fetch_sub(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.reclaimed_local(bytes);
+        }
+    }
+
+    fn reclaimed(&self, bytes: u64) {
+        self.reclaimed_local(bytes);
         #[cfg(feature = "metrics")]
         {
             let mut aggregate = AGGREGATE_USAGE
@@ -271,10 +300,72 @@ impl SpillMetrics {
         }
     }
 
-    fn cleanup_failed(&self) {
+    fn cleanup_failed_local(&self) {
         self.cleanup_failures.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.cleanup_failed_local();
+        }
+    }
+
+    fn cleanup_failed(&self) {
+        self.cleanup_failed_local();
         #[cfg(feature = "metrics")]
         metrics::counter!("lance_spill_cleanup_failures_total").increment(1);
+    }
+
+    fn record_quota_failure_local(&self) {
+        self.quota_failures.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.record_quota_failure_local();
+        }
+    }
+
+    fn record_quota_failure(&self) {
+        self.record_quota_failure_local();
+        #[cfg(feature = "metrics")]
+        metrics::counter!("lance_spill_quota_failures_total").increment(1);
+    }
+
+    fn record_write_time_local(&self, nanos: u64) {
+        self.write_time_ns.fetch_add(nanos, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.record_write_time_local(nanos);
+        }
+    }
+
+    fn record_bytes_written_local(&self, bytes: u64) {
+        self.bytes_written.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.record_bytes_written_local(bytes);
+        }
+    }
+
+    fn record_read_time_local(&self, nanos: u64) {
+        self.read_time_ns.fetch_add(nanos, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.record_read_time_local(nanos);
+        }
+    }
+
+    fn record_bytes_read_local(&self, bytes: u64) {
+        self.bytes_read.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.record_bytes_read_local(bytes);
+        }
+    }
+
+    fn inc_pending_cleanup_local(&self) {
+        self.pending_cleanup_files.fetch_add(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.inc_pending_cleanup_local();
+        }
+    }
+
+    fn dec_pending_cleanup_local(&self) {
+        self.pending_cleanup_files.fetch_sub(1, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.dec_pending_cleanup_local();
+        }
     }
 }
 
@@ -438,12 +529,7 @@ impl AsyncWrite for SpillWriter {
         if let Some(quota) = &this.backing.quota
             && let Err(e) = quota.try_reserve(buf.len() as u64)
         {
-            this.backing
-                .metrics
-                .quota_failures
-                .fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "metrics")]
-            metrics::counter!("lance_spill_quota_failures_total").increment(1);
+            this.backing.metrics.record_quota_failure();
             return Poll::Ready(Err(io::Error::other(e)));
         }
         let poll = Pin::new(this.inner.as_mut()).poll_write(cx, buf);
@@ -530,7 +616,84 @@ pub struct LocalSpillStore {
 #[derive(Clone)]
 struct SpillScope {
     resources: Arc<dyn SpillResources>,
+    owners: Vec<Arc<dyn SpillResources>>,
     cleanup: Arc<LocalCleanupWorker>,
+}
+
+impl SpillScope {
+    fn new(resources: Arc<dyn SpillResources>, cleanup: Arc<LocalCleanupWorker>) -> Self {
+        Self {
+            owners: vec![Arc::clone(&resources)],
+            resources,
+            cleanup,
+        }
+    }
+
+    fn nested(&self, child: Arc<dyn SpillResources>) -> Self {
+        if self.uses_resources(&child) {
+            return self.clone();
+        }
+        let mut owners = self.owners.clone();
+        owners.push(Arc::clone(&child));
+        Self {
+            resources: Arc::new(NestedSpillResources {
+                parent: Arc::clone(&self.resources),
+                child,
+            }),
+            owners,
+            cleanup: Arc::clone(&self.cleanup),
+        }
+    }
+
+    fn uses_resources(&self, resources: &Arc<dyn SpillResources>) -> bool {
+        self.owners
+            .iter()
+            .any(|owner| Arc::ptr_eq(owner, resources))
+    }
+}
+
+struct NestedPreparedSpillIo {
+    parent: Box<dyn PreparedSpillIo>,
+    child: Box<dyn PreparedSpillIo>,
+}
+
+impl PreparedSpillIo for NestedPreparedSpillIo {
+    fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
+        let parent_job = self.parent.start()?;
+        let child_job = self.child.start()?;
+        Ok(Box::new((parent_job, child_job)))
+    }
+}
+
+#[derive(Debug)]
+struct NestedSpillResources {
+    parent: Arc<dyn SpillResources>,
+    child: Arc<dyn SpillResources>,
+}
+
+impl SpillResources for NestedSpillResources {
+    fn check_open(&self, stage: &str) -> Result<()> {
+        self.parent.check_open(stage)?;
+        self.child.check_open(stage)
+    }
+
+    fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+        let parent_owner = self.parent.reserve(stage, bytes)?;
+        let child_owner = self.child.reserve(stage, bytes)?;
+        Ok(Box::new((parent_owner, child_owner)))
+    }
+
+    fn prepare_io(&self, stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+        let parent = self.parent.prepare_io(stage)?;
+        let child = self.child.prepare_io(stage)?;
+        Ok(Box::new(NestedPreparedSpillIo { parent, child }))
+    }
+
+    fn start_io(&self, stage: &'static str) -> Result<Box<dyn Send + Sync>> {
+        let parent_job = self.parent.start_io(stage)?;
+        let child_job = self.child.start_io(stage)?;
+        Ok(Box::new((parent_job, child_job)))
+    }
 }
 
 /// Create `path` without creating its parents. On Unix, request mode `0o700`,
@@ -816,7 +979,7 @@ impl SpillStore for LocalSpillStore {
     fn uses_resources(&self, resources: &Arc<dyn SpillResources>) -> bool {
         self.resources
             .as_ref()
-            .is_some_and(|scope| Arc::ptr_eq(&scope.resources, resources))
+            .is_some_and(|scope| scope.uses_resources(resources))
     }
 
     async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
@@ -832,18 +995,26 @@ impl SpillStore for LocalSpillStore {
         if cap_bytes == Some(0) {
             return Err(Error::invalid_input("spill cap_bytes=0 must be positive"));
         }
-        let mut scope = self.scope();
-        if let Some(cap) = cap_bytes {
-            scope.quota = Some(DiskQuota {
-                parent: scope.quota.take().map(Arc::new),
+        let metrics = Arc::new(SpillMetrics::with_parent(self.metrics.clone()));
+        let quota = match cap_bytes {
+            Some(cap) => Some(DiskQuota {
+                parent: self.quota.clone().map(Arc::new),
                 ..DiskQuota::new(cap)
-            });
-        }
-        scope.resources = Some(SpillScope {
-            resources,
-            cleanup: LocalCleanupWorker::get()?,
-        });
-        let metrics = scope.metrics();
+            }),
+            None => self.quota.clone(),
+        };
+        let resources = match &self.resources {
+            Some(parent) => parent.nested(resources),
+            None => SpillScope::new(resources, LocalCleanupWorker::get()?),
+        };
+        let scope = Self {
+            temp_dir: self.temp_dir.clone(),
+            file_counter: self.file_counter.clone(),
+            quota,
+            parent_dir: self.parent_dir.clone(),
+            metrics: metrics.clone(),
+            resources: Some(resources),
+        };
         Ok((Arc::new(scope), metrics))
     }
 }
@@ -944,16 +1115,12 @@ impl LocalSpillWriter {
             let result = handle.write_all(bytes);
             let elapsed = start.elapsed();
             if let Some(metrics) = &file.metrics {
-                metrics
-                    .write_time_ns
-                    .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+                metrics.record_write_time_local(elapsed.as_nanos() as u64);
                 #[cfg(feature = "metrics")]
                 metrics::histogram!("lance_spill_io_duration_seconds", "operation" => "write")
                     .record(elapsed.as_secs_f64());
                 if result.is_ok() {
-                    metrics
-                        .bytes_written
-                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    metrics.record_bytes_written_local(bytes.len() as u64);
                     #[cfg(feature = "metrics")]
                     metrics::counter!("lance_spill_write_bytes_total")
                         .increment(bytes.len() as u64);
@@ -1098,28 +1265,68 @@ impl AsyncWrite for LocalSpillWriter {
                 std::task::ready!(this.poll_reap_pending(cx))?;
                 this.dispatch_buffer()?;
             }
-            if resources.is_none()
-                && this.buffer.bytes.is_empty()
-                && buf.len() >= LOCAL_SPILL_BUFFER_CAPACITY
-            {
-                std::task::ready!(this.poll_reap_pending(cx))?;
-                let position = this
-                    .position
-                    .checked_add(buf.len())
-                    .ok_or_else(|| io::Error::other("spill writer position overflow"))?;
-                let buffer = if buf.len() <= this.spare_buffer.bytes.capacity() {
-                    let mut buffer = std::mem::take(&mut this.spare_buffer);
-                    buffer.bytes.extend_from_slice(buf);
-                    buffer
-                } else {
-                    SpillWriteBuffer {
-                        bytes: buf.to_vec(),
-                        _capacity_owner: None,
+            if this.buffer.bytes.is_empty() {
+                if let Some(resources) = &resources {
+                    if this.file.metrics.is_some() && buf.len() > LOCAL_SPILL_BUFFER_CAPACITY {
+                        if this.prepared_write.is_none() {
+                            match resources.prepare_io("write spill") {
+                                Ok(permit) => this.prepared_write = Some(permit),
+                                Err(_) if this.pending.is_some() => {
+                                    std::task::ready!(this.poll_reap_pending(cx))?;
+                                    continue;
+                                }
+                                Err(error) => return Poll::Ready(Err(io::Error::other(error))),
+                            }
+                        }
+                        if let Ok(owner) = resources.reserve("spill write buffer", buf.len()) {
+                            std::task::ready!(this.poll_reap_pending(cx))?;
+                            let position =
+                                this.position.checked_add(buf.len()).ok_or_else(|| {
+                                    io::Error::other("spill writer position overflow")
+                                })?;
+                            let mut bytes = Vec::new();
+                            bytes.try_reserve_exact(buf.len()).map_err(|error| {
+                                io::Error::other(Error::execution(format!(
+                                    "allocate spill write buffer of {} bytes: {error}",
+                                    buf.len()
+                                )))
+                            })?;
+                            let permit = this.prepared_write.take().ok_or_else(|| {
+                                io::Error::other(
+                                    "bounded spill write requires a dispatch reservation",
+                                )
+                            })?;
+                            let job = Some(permit.start().map_err(io::Error::other)?);
+                            bytes.extend_from_slice(buf);
+                            let buffer = SpillWriteBuffer {
+                                bytes,
+                                _capacity_owner: Some(owner),
+                            };
+                            this.spawn_write(buffer, job);
+                            this.position = position;
+                            return Poll::Ready(Ok(buf.len()));
+                        }
                     }
-                };
-                this.spawn_write(buffer, None);
-                this.position = position;
-                return Poll::Ready(Ok(buf.len()));
+                } else if buf.len() >= LOCAL_SPILL_BUFFER_CAPACITY {
+                    std::task::ready!(this.poll_reap_pending(cx))?;
+                    let position = this
+                        .position
+                        .checked_add(buf.len())
+                        .ok_or_else(|| io::Error::other("spill writer position overflow"))?;
+                    let buffer = if buf.len() <= this.spare_buffer.bytes.capacity() {
+                        let mut buffer = std::mem::take(&mut this.spare_buffer);
+                        buffer.bytes.extend_from_slice(buf);
+                        buffer
+                    } else {
+                        SpillWriteBuffer {
+                            bytes: buf.to_vec(),
+                            _capacity_owner: None,
+                        }
+                    };
+                    this.spawn_write(buffer, None);
+                    this.position = position;
+                    return Poll::Ready(Ok(buf.len()));
+                }
             }
 
             if this.buffer.bytes.is_empty()
@@ -1262,9 +1469,7 @@ impl PendingCleanup {
         }
         self.metrics.reclaimed(self.bytes);
         if self.pending {
-            self.metrics
-                .pending_cleanup_files
-                .fetch_sub(1, Ordering::Relaxed);
+            self.metrics.dec_pending_cleanup_local();
         }
     }
 }
@@ -1353,9 +1558,7 @@ impl Drop for SpillBacking {
         };
         if !cleanup.try_cleanup() {
             cleanup.pending = true;
-            self.metrics
-                .pending_cleanup_files
-                .fetch_add(1, Ordering::Relaxed);
+            self.metrics.inc_pending_cleanup_local();
             if let Some(owner) = self.cleanup_owner.take() {
                 owner.worker.retry(Box::new(ScopedSpillCleanup {
                     file: cleanup,
@@ -1534,8 +1737,7 @@ impl SpillReadFile {
     fn record_read_time(&self, elapsed: Duration) {
         self._backing
             .metrics
-            .read_time_ns
-            .fetch_add(elapsed.as_nanos() as u64, Ordering::Relaxed);
+            .record_read_time_local(elapsed.as_nanos() as u64);
         #[cfg(feature = "metrics")]
         metrics::histogram!("lance_spill_io_duration_seconds", "operation" => "read")
             .record(elapsed.as_secs_f64());
@@ -1543,10 +1745,7 @@ impl SpillReadFile {
 
     fn record_read_bytes(&self, len: usize) {
         // Failed reads never get here, so this counts transferred bytes only.
-        self._backing
-            .metrics
-            .bytes_read
-            .fetch_add(len as u64, Ordering::Relaxed);
+        self._backing.metrics.record_bytes_read_local(len as u64);
         #[cfg(feature = "metrics")]
         metrics::counter!("lance_spill_read_bytes_total").increment(len as u64);
     }
@@ -3246,6 +3445,631 @@ mod tests {
             assert_eq!(usage.accepted_bytes, data.len() as u64);
             assert_eq!(usage.bytes_written, data.len() as u64);
             assert_eq!(usage.charged_bytes, data.len() as u64);
+        });
+    }
+
+    struct TestNoopPreparedIo;
+    impl PreparedSpillIo for TestNoopPreparedIo {
+        fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
+            Ok(Box::new(()))
+        }
+    }
+
+    #[derive(Debug)]
+    struct TestNoopResources;
+    impl SpillResources for TestNoopResources {
+        fn check_open(&self, _stage: &str) -> Result<()> {
+            Ok(())
+        }
+        fn reserve(&self, _stage: &str, _bytes: usize) -> Result<Box<dyn Send + Sync>> {
+            Ok(Box::new(()))
+        }
+        fn prepare_io(&self, _stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+            Ok(Box::new(TestNoopPreparedIo))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_scope_with_resources_composes_quota_and_mirrors_metrics() {
+        use std::sync::atomic::AtomicUsize;
+
+        #[derive(Debug)]
+        struct CountingResources {
+            opens: AtomicUsize,
+            reserves: AtomicUsize,
+            ios: AtomicUsize,
+        }
+
+        impl SpillResources for CountingResources {
+            fn check_open(&self, _stage: &str) -> Result<()> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+
+            fn reserve(&self, _stage: &str, _bytes: usize) -> Result<Box<dyn Send + Sync>> {
+                self.reserves.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(()))
+            }
+
+            fn prepare_io(&self, _stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+                self.ios.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(TestNoopPreparedIo))
+            }
+        }
+
+        let new_resources = || {
+            Arc::new(CountingResources {
+                opens: AtomicUsize::new(0),
+                reserves: AtomicUsize::new(0),
+                ios: AtomicUsize::new(0),
+            })
+        };
+
+        let is_disk_cap_exceeded = |err: &std::io::Error| {
+            matches!(
+                err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                Some(Error::DiskCapExceeded { .. })
+            )
+        };
+
+        // 1. Uncapped parent: child enforces cap, invokes resources, mirrors live
+        //    usage to parent metrics, and keeps sibling scopes isolated.
+        let parent_local = Arc::new(LocalSpillStore::new().unwrap());
+        let parent_metrics = parent_local.metrics().clone();
+        let parent: Arc<dyn SpillStore> = parent_local;
+        let res_a = new_resources();
+        let res_b = new_resources();
+        let (child_a, metrics_a) = parent
+            .scope_with_resources(Some(8 * 1024), res_a.clone())
+            .unwrap();
+        let (child_b, metrics_b) = parent
+            .scope_with_resources(Some(8 * 1024), res_b.clone())
+            .unwrap();
+
+        let (mut wa, sa) = child_a.new_spill().await.unwrap();
+        wa.write_all(&vec![0x11u8; 4096]).await.unwrap();
+        Writer::shutdown(wa.as_mut()).await.unwrap();
+        assert_eq!(metrics_a.snapshot().charged_bytes, 4096);
+        assert_eq!(metrics_a.snapshot().live_files, 1);
+        assert_eq!(metrics_b.snapshot().charged_bytes, 0);
+        assert_eq!(parent_metrics.snapshot().charged_bytes, 4096);
+        assert_eq!(parent_metrics.snapshot().live_files, 1);
+        assert!(res_a.opens.load(Ordering::Relaxed) >= 1);
+        assert!(res_a.reserves.load(Ordering::Relaxed) >= 1);
+        assert!(res_a.ios.load(Ordering::Relaxed) >= 1);
+
+        let (mut wb, sb) = child_b.new_spill().await.unwrap();
+        wb.write_all(&vec![0x22u8; 2048]).await.unwrap();
+        Writer::shutdown(wb.as_mut()).await.unwrap();
+        assert_eq!(metrics_b.snapshot().charged_bytes, 2048);
+        assert_eq!(parent_metrics.snapshot().charged_bytes, 6144);
+        assert_eq!(parent_metrics.snapshot().live_files, 2);
+
+        // Child A cannot exceed its 8 KiB cap even though parent is uncapped.
+        let (mut wa2, _sa2) = child_a.new_spill().await.unwrap();
+        let err = wa2.write_all(&vec![0x33u8; 5000]).await.unwrap_err();
+        assert!(is_disk_cap_exceeded(&err), "got {err:?}");
+        drop(wa2);
+        drop(_sa2);
+
+        drop(wa);
+        drop(sa);
+        drop(wb);
+        drop(sb);
+        assert_eq!(metrics_a.snapshot().charged_bytes, 0);
+        assert_eq!(metrics_b.snapshot().charged_bytes, 0);
+        assert_eq!(parent_metrics.snapshot().charged_bytes, 0);
+        assert_eq!(parent_metrics.snapshot().live_files, 0);
+
+        // 2. Capped parent: child composes parent cap so parent cap still wins.
+        let capped_local = Arc::new(LocalSpillStore::with_cap(4096).unwrap());
+        let capped_metrics = capped_local.metrics().clone();
+        let capped_parent: Arc<dyn SpillStore> = capped_local;
+        let (composed, composed_metrics) = capped_parent
+            .scope_with_resources(Some(64 * 1024), new_resources())
+            .unwrap();
+        let (mut wc, _sc) = composed.new_spill().await.unwrap();
+        let err = wc.write_all(&vec![0x44u8; 5000]).await.unwrap_err();
+        assert!(is_disk_cap_exceeded(&err), "got {err:?}");
+        drop(wc);
+        drop(_sc);
+        assert_eq!(composed_metrics.snapshot().charged_bytes, 0);
+        assert_eq!(capped_metrics.snapshot().charged_bytes, 0);
+    }
+
+    #[test]
+    fn test_scope_with_resources_aborted_write_retains_quota_until_io_reclaim() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cap = 256 * 1024u64;
+            let parent_local = Arc::new(LocalSpillStore::new().unwrap());
+            let parent_metrics = parent_local.metrics().clone();
+            let parent: Arc<dyn SpillStore> = parent_local;
+            let (scoped, metrics) = parent
+                .scope_with_resources(Some(cap), Arc::new(TestNoopResources))
+                .unwrap();
+            let (mut writer, spill) = scoped.new_spill().await.unwrap();
+            // Pre-create the overlapping spill handle BEFORE occupying the
+            // single blocking thread so `overlap_writer.write_all` exercises
+            // synchronous DiskQuota admission without waiting on file open.
+            let (mut overlap_writer, _overlap_spill) = scoped.new_spill().await.unwrap();
+
+            // Block the single blocking thread so the background flush task is
+            // queued holding an independent Arc<SpillBacking>.
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            // Trigger an in-flight background write of 256 KiB (fills LOCAL_SPILL_BUFFER_CAPACITY
+            // so `write_all` spawns the background I/O task holding `Arc<SpillBacking>`).
+            let payload = vec![0x7Au8; cap as usize];
+            writer.write_all(&payload).await.unwrap();
+            assert_eq!(metrics.snapshot().charged_bytes, cap);
+
+            // Drop outer handles while background write is still blocked.
+            drop(writer);
+            drop(spill);
+
+            // Backing is still held by the queued background write task, so
+            // quota and metrics MUST remain charged and an immediate overlapping
+            // allocation MUST fail with DiskCapExceeded.
+            assert_eq!(
+                metrics.snapshot().charged_bytes,
+                cap,
+                "aborted in-flight write must keep quota charged until backing reclaim"
+            );
+            let err = overlap_writer.write_all(&[0x11u8; 4096]).await.unwrap_err();
+            assert!(
+                matches!(
+                    err.get_ref().and_then(|e| e.downcast_ref::<Error>()),
+                    Some(Error::DiskCapExceeded { .. })
+                ),
+                "overlapping allocation during draining abort must hit DiskCapExceeded, got {err:?}"
+            );
+            drop(overlap_writer);
+            drop(_overlap_spill);
+
+            // Release the blocking thread so the draining write completes, drops
+            // its Arc<SpillBacking>, unlinks the file, and releases quota.
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while metrics.snapshot().charged_bytes > 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("quota should release once draining write drops backing");
+            assert_eq!(parent_metrics.snapshot().charged_bytes, 0);
+
+            // Subsequent allocation now succeeds cleanly.
+            let (mut w2, s2) = scoped.new_spill().await.unwrap();
+            w2.write_all(&[0x22u8; 4096]).await.unwrap();
+            Writer::shutdown(w2.as_mut()).await.unwrap();
+            drop(w2);
+            drop(s2);
+            assert_eq!(metrics.snapshot().charged_bytes, 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn test_scope_with_resources_large_write_passthrough_and_budget_fallback() {
+        use std::sync::atomic::AtomicUsize;
+
+        const DISPATCH_OVERHEAD_BYTES: usize = 1024;
+
+        #[derive(Debug)]
+        struct PoolLease {
+            pool: Arc<AggregateBudgetResources>,
+            bytes: usize,
+        }
+
+        impl Drop for PoolLease {
+            fn drop(&mut self) {
+                self.pool.used.fetch_sub(self.bytes, Ordering::SeqCst);
+            }
+        }
+
+        struct PoolPreparedIo {
+            lease: PoolLease,
+        }
+
+        impl PreparedSpillIo for PoolPreparedIo {
+            fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
+                Ok(Box::new(self.lease))
+            }
+        }
+
+        #[derive(Debug)]
+        struct AggregateBudgetResources {
+            limit: AtomicUsize,
+            used: AtomicUsize,
+            write_ios: AtomicUsize,
+            max_single_write_buffer: AtomicUsize,
+        }
+
+        impl AggregateBudgetResources {
+            fn new(limit: usize) -> Arc<Self> {
+                Arc::new(Self {
+                    limit: AtomicUsize::new(limit),
+                    used: AtomicUsize::new(0),
+                    write_ios: AtomicUsize::new(0),
+                    max_single_write_buffer: AtomicUsize::new(0),
+                })
+            }
+
+            fn try_charge(self: &Arc<Self>, bytes: usize) -> Result<PoolLease> {
+                let mut current = self.used.load(Ordering::SeqCst);
+                loop {
+                    let limit = self.limit.load(Ordering::SeqCst);
+                    let next = current
+                        .checked_add(bytes)
+                        .filter(|&n| n <= limit)
+                        .ok_or_else(|| {
+                            Error::execution(format!(
+                                "aggregate spill pool exhausted: {current} + {bytes} > {limit}"
+                            ))
+                        })?;
+                    match self.used.compare_exchange(
+                        current,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            return Ok(PoolLease {
+                                pool: Arc::clone(self),
+                                bytes,
+                            });
+                        }
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+        }
+
+        struct AggregateResourcesAdapter(Arc<AggregateBudgetResources>);
+
+        impl std::fmt::Debug for AggregateResourcesAdapter {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.fmt(f)
+            }
+        }
+
+        impl SpillResources for AggregateResourcesAdapter {
+            fn check_open(&self, _stage: &str) -> Result<()> {
+                Ok(())
+            }
+
+            fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+                let lease = self.0.try_charge(bytes)?;
+                if stage == "spill write buffer" {
+                    self.0
+                        .max_single_write_buffer
+                        .fetch_max(bytes, Ordering::SeqCst);
+                }
+                Ok(Box::new(lease))
+            }
+
+            fn prepare_io(&self, stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+                let lease = self.0.try_charge(DISPATCH_OVERHEAD_BYTES)?;
+                if stage == "write spill" {
+                    self.0.write_ios.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(Box::new(PoolPreparedIo { lease }))
+            }
+        }
+
+        let payload = vec![0x5Au8; 4 * LOCAL_SPILL_BUFFER_CAPACITY];
+        let parent: Arc<dyn SpillStore> = Arc::new(LocalSpillStore::new().unwrap());
+
+        // 1. Ample aggregate headroom: pass through 1 MiB in a single write I/O.
+        let ample = AggregateBudgetResources::new(2 * payload.len());
+        let (scoped_ample, _) = parent
+            .scope_with_resources(
+                Some(8 * 1024 * 1024),
+                Arc::new(AggregateResourcesAdapter(ample.clone())),
+            )
+            .unwrap();
+        let (mut writer, spill) = scoped_ample.new_spill().await.unwrap();
+        writer.write_all(&payload).await.unwrap();
+        Writer::shutdown(writer.as_mut()).await.unwrap();
+        drop(writer);
+        assert_eq!(ample.write_ios.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            ample.max_single_write_buffer.load(Ordering::SeqCst),
+            payload.len()
+        );
+        let read_back = spill.reader().await.unwrap().get_all().await.unwrap();
+        assert_eq!(read_back.as_ref(), payload.as_slice());
+
+        // 2. Exact-payload remaining budget after file creation (payload + 1 KiB
+        // dispatch overhead > remaining): prepare_io runs first, large reserve
+        // fails, and writer falls back cleanly to a 256 KiB chunk reusing the
+        // permit. Assert the first `write` directly so the check is independent
+        // of blocking-pool completion timing on subsequent `write_all` chunks.
+        let exact_boundary = AggregateBudgetResources::new(usize::MAX);
+        let (scoped_boundary, _) = parent
+            .scope_with_resources(
+                Some(8 * 1024 * 1024),
+                Arc::new(AggregateResourcesAdapter(exact_boundary.clone())),
+            )
+            .unwrap();
+        let (mut writer, spill) = scoped_boundary.new_spill().await.unwrap();
+        let used_after_open = exact_boundary.used.load(Ordering::SeqCst);
+        exact_boundary
+            .limit
+            .store(used_after_open + payload.len(), Ordering::SeqCst);
+        let first_written = writer.write(&payload).await.unwrap();
+        assert_eq!(first_written, LOCAL_SPILL_BUFFER_CAPACITY);
+        assert_eq!(exact_boundary.write_ios.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            exact_boundary
+                .max_single_write_buffer
+                .load(Ordering::SeqCst),
+            LOCAL_SPILL_BUFFER_CAPACITY
+        );
+        writer.write_all(&payload[first_written..]).await.unwrap();
+        Writer::shutdown(writer.as_mut()).await.unwrap();
+        drop(writer);
+        assert_eq!(exact_boundary.used.load(Ordering::SeqCst), used_after_open);
+        exact_boundary.limit.store(usize::MAX, Ordering::SeqCst);
+        let read_back = spill.reader().await.unwrap().get_all().await.unwrap();
+        assert_eq!(read_back.as_ref(), payload.as_slice());
+
+        // 3. Tight single-chunk + dispatch budget: completes via 256 KiB chunks
+        // reaping each pending write before reserving the next dispatch/buffer.
+        let tight = AggregateBudgetResources::new(usize::MAX);
+        let (scoped_tight, _) = parent
+            .scope_with_resources(
+                Some(8 * 1024 * 1024),
+                Arc::new(AggregateResourcesAdapter(tight.clone())),
+            )
+            .unwrap();
+        let (mut writer, spill) = scoped_tight.new_spill().await.unwrap();
+        let used_after_open = tight.used.load(Ordering::SeqCst);
+        tight.limit.store(
+            used_after_open + LOCAL_SPILL_BUFFER_CAPACITY + DISPATCH_OVERHEAD_BYTES,
+            Ordering::SeqCst,
+        );
+        writer.write_all(&payload).await.unwrap();
+        Writer::shutdown(writer.as_mut()).await.unwrap();
+        drop(writer);
+        assert_eq!(tight.used.load(Ordering::SeqCst), used_after_open);
+        assert_eq!(tight.write_ios.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            tight.max_single_write_buffer.load(Ordering::SeqCst),
+            LOCAL_SPILL_BUFFER_CAPACITY
+        );
+        // Reclaim limit before reading back.
+        tight.limit.store(usize::MAX, Ordering::SeqCst);
+        let read_back = spill.reader().await.unwrap().get_all().await.unwrap();
+        assert_eq!(read_back.as_ref(), payload.as_slice());
+    }
+
+    #[test]
+    fn test_nested_scope_preserves_parent_resources_under_exhaustion_and_cancellation() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        #[derive(Debug)]
+        struct BoundedParentState {
+            closed: AtomicBool,
+            used: AtomicUsize,
+            limit: AtomicUsize,
+            in_flight_jobs: AtomicUsize,
+            max_write_buffer: AtomicUsize,
+        }
+
+        struct ParentLease {
+            state: Arc<BoundedParentState>,
+            bytes: usize,
+        }
+        impl Drop for ParentLease {
+            fn drop(&mut self) {
+                self.state.used.fetch_sub(self.bytes, Ordering::SeqCst);
+            }
+        }
+
+        struct ParentJob {
+            state: Arc<BoundedParentState>,
+        }
+        impl Drop for ParentJob {
+            fn drop(&mut self) {
+                self.state.in_flight_jobs.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+
+        struct ParentPreparedIo {
+            state: Arc<BoundedParentState>,
+        }
+        impl PreparedSpillIo for ParentPreparedIo {
+            fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
+                if self.state.closed.load(Ordering::SeqCst) {
+                    return Err(Error::execution("parent spill resources closed"));
+                }
+                self.state.in_flight_jobs.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(ParentJob { state: self.state }))
+            }
+        }
+
+        #[derive(Debug)]
+        struct BoundedParentResources(Arc<BoundedParentState>);
+        impl SpillResources for BoundedParentResources {
+            fn check_open(&self, _stage: &str) -> Result<()> {
+                if self.0.closed.load(Ordering::SeqCst) {
+                    return Err(Error::execution("parent spill resources closed"));
+                }
+                Ok(())
+            }
+
+            fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+                self.check_open(stage)?;
+                let mut current = self.0.used.load(Ordering::SeqCst);
+                loop {
+                    let limit = self.0.limit.load(Ordering::SeqCst);
+                    let Some(next) = current.checked_add(bytes) else {
+                        return Err(Error::execution("parent memory overflow"));
+                    };
+                    if next > limit {
+                        return Err(Error::execution(format!(
+                            "parent memory exhausted ({next} > {limit})"
+                        )));
+                    }
+                    match self.0.used.compare_exchange_weak(
+                        current,
+                        next,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    ) {
+                        Ok(_) => {
+                            if stage == "spill write buffer" {
+                                self.0.max_write_buffer.fetch_max(bytes, Ordering::SeqCst);
+                            }
+                            return Ok(Box::new(ParentLease {
+                                state: Arc::clone(&self.0),
+                                bytes,
+                            }));
+                        }
+                        Err(actual) => current = actual,
+                    }
+                }
+            }
+
+            fn prepare_io(&self, stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+                self.check_open(stage)?;
+                Ok(Box::new(ParentPreparedIo {
+                    state: Arc::clone(&self.0),
+                }))
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let state = Arc::new(BoundedParentState {
+                closed: AtomicBool::new(false),
+                used: AtomicUsize::new(0),
+                limit: AtomicUsize::new(usize::MAX),
+                in_flight_jobs: AtomicUsize::new(0),
+                max_write_buffer: AtomicUsize::new(0),
+            });
+            let parent_res: Arc<dyn SpillResources> =
+                Arc::new(BoundedParentResources(Arc::clone(&state)));
+            let child_res: Arc<dyn SpillResources> = Arc::new(TestNoopResources);
+
+            let root: Arc<dyn SpillStore> = Arc::new(LocalSpillStore::new().unwrap());
+            let (bounded_parent, _) = root
+                .scope_with_resources(Some(8 * 1024 * 1024), Arc::clone(&parent_res))
+                .unwrap();
+            let (nested, nested_metrics) = bounded_parent
+                .scope_with_resources(Some(4 * 1024 * 1024), Arc::clone(&child_res))
+                .unwrap();
+            assert!(
+                nested.uses_resources(&parent_res),
+                "nested scope must retain parent resource ownership"
+            );
+            assert!(
+                nested.uses_resources(&child_res),
+                "nested scope must also recognize its child resources"
+            );
+
+            // 1. Exhausted parent memory budget: a 1 MiB write must NOT bypass
+            //    parent reservation to allocate the full write buffer.
+            let large_payload = vec![0xA5u8; 4 * LOCAL_SPILL_BUFFER_CAPACITY];
+            let (mut w_exhausted, s_exhausted) = nested.new_spill().await.unwrap();
+            let used_after_open = state.used.load(Ordering::SeqCst);
+            state.limit.store(used_after_open, Ordering::SeqCst);
+            let err = w_exhausted.write_all(&large_payload).await.unwrap_err();
+            assert!(
+                err.to_string().contains("parent memory exhausted"),
+                "expected parent memory exhaustion error, got {err:?}"
+            );
+            assert_eq!(state.max_write_buffer.load(Ordering::SeqCst), 0);
+            drop(w_exhausted);
+            drop(s_exhausted);
+            assert_eq!(state.used.load(Ordering::SeqCst), 0);
+
+            // 2. Tight single-chunk parent budget: large write falls back to
+            //    256 KiB chunks and never allocates a 1 MiB buffer.
+            let (mut w_tight, s_tight) = nested.new_spill().await.unwrap();
+            let used_after_open = state.used.load(Ordering::SeqCst);
+            state
+                .limit
+                .store(used_after_open + LOCAL_SPILL_BUFFER_CAPACITY, Ordering::SeqCst);
+            w_tight.write_all(&large_payload).await.unwrap();
+            Writer::shutdown(w_tight.as_mut()).await.unwrap();
+            drop(w_tight);
+            assert_eq!(
+                state.max_write_buffer.load(Ordering::SeqCst),
+                LOCAL_SPILL_BUFFER_CAPACITY
+            );
+            drop(s_tight);
+            assert_eq!(state.used.load(Ordering::SeqCst), 0);
+            state.limit.store(usize::MAX, Ordering::SeqCst);
+
+            // 3. Cancellation during a blocked write: parent job token and
+            //    reservation remain held until the draining worker exits, and
+            //    parent close rejects new work immediately.
+            let (mut w_cancel, s_cancel) = nested.new_spill().await.unwrap();
+            let (release, wait) = std::sync::mpsc::channel();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                wait.recv().unwrap();
+            });
+            ready.await.unwrap();
+
+            let chunk = vec![0x3Cu8; LOCAL_SPILL_BUFFER_CAPACITY];
+            w_cancel.write_all(&chunk).await.unwrap();
+            assert_eq!(
+                state.in_flight_jobs.load(Ordering::SeqCst),
+                1,
+                "parent must track the nested scope's in-flight write job"
+            );
+
+            // Cancel / close parent and drop handles while the write is blocked.
+            state.closed.store(true, Ordering::SeqCst);
+            drop(w_cancel);
+            drop(s_cancel);
+
+            assert_eq!(
+                state.in_flight_jobs.load(Ordering::SeqCst),
+                1,
+                "parent cancellation drain must observe the blocked write until it exits"
+            );
+            assert!(
+                state.used.load(Ordering::SeqCst) >= LOCAL_SPILL_BUFFER_CAPACITY,
+                "parent memory reservation must stay charged until the blocked write drops its buffer"
+            );
+            let reopen_err = nested.new_spill().await.err().expect("closed parent must reject new spill");
+            assert!(
+                reopen_err.to_string().contains("parent spill resources closed"),
+                "expected closed parent error, got {reopen_err:?}"
+            );
+
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while state.in_flight_jobs.load(Ordering::SeqCst) > 0
+                    || state.used.load(Ordering::SeqCst) > 0
+                    || nested_metrics.snapshot().charged_bytes > 0
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("parent job token, memory reservation, and disk quota must drain after release");
         });
     }
 }

@@ -1397,6 +1397,7 @@ pub(crate) async fn build_distributed_vector_index(
                         )
                     },
                     &mut BuildInput {
+                        spill_scope: None,
                         update: None,
                         ivf: Some(ivf_model),
                         quantizer: None,
@@ -1428,6 +1429,7 @@ pub(crate) async fn build_distributed_vector_index(
                         )
                     },
                     &mut BuildInput {
+                        spill_scope: None,
                         update: None,
                         ivf: Some(ivf_model),
                         quantizer: None,
@@ -1486,6 +1488,7 @@ pub(crate) async fn build_distributed_vector_index(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(global_pq),
@@ -1524,6 +1527,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: None,
                     quantizer: None,
@@ -1565,6 +1569,7 @@ pub(crate) async fn build_distributed_vector_index(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: None,
                             quantizer: None,
@@ -1596,6 +1601,7 @@ pub(crate) async fn build_distributed_vector_index(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: None,
                             quantizer: None,
@@ -1645,6 +1651,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(global_pq),
@@ -1687,6 +1694,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: None,
                     quantizer: None,
@@ -1729,6 +1737,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: None,
@@ -1769,6 +1778,7 @@ pub(crate) async fn build_distributed_vector_index(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: None,
@@ -1943,6 +1953,7 @@ async fn build_vector_index_impl(
                         )
                     },
                     &mut BuildInput {
+                        spill_scope: None,
                         update: None,
                         ivf: None,
                         quantizer: None,
@@ -1979,6 +1990,7 @@ async fn build_vector_index_impl(
                         )
                     },
                     &mut BuildInput {
+                        spill_scope: None,
                         update: None,
                         ivf: None,
                         quantizer: None,
@@ -2063,6 +2075,7 @@ async fn build_vector_index_impl(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: None,
                             quantizer: None,
@@ -2108,6 +2121,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: None,
                     quantizer: None,
@@ -2152,6 +2166,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: None,
                     quantizer: None,
@@ -2196,6 +2211,7 @@ async fn build_vector_index_impl(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: None,
                             quantizer: None,
@@ -2232,6 +2248,7 @@ async fn build_vector_index_impl(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: None,
                             quantizer: None,
@@ -2282,6 +2299,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: None,
                     quantizer: None,
@@ -2330,6 +2348,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: None,
                     quantizer: None,
@@ -2376,6 +2395,7 @@ async fn build_vector_index_impl(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: None,
                     quantizer: None,
@@ -2512,6 +2532,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
@@ -2540,6 +2561,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
@@ -2570,6 +2592,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
@@ -2599,6 +2622,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
@@ -2629,6 +2653,7 @@ pub(crate) async fn build_vector_index_incremental(
                     )
                 },
                 &mut BuildInput {
+                    spill_scope: None,
                     update: None,
                     ivf: Some(ivf_model),
                     quantizer: Some(quantizer.try_into()?),
@@ -2667,6 +2692,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
@@ -2695,6 +2721,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
@@ -2723,6 +2750,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
@@ -2751,6 +2779,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),
@@ -2779,6 +2808,7 @@ pub(crate) async fn build_vector_index_incremental(
                             )
                         },
                         &mut BuildInput {
+                            spill_scope: None,
                             update: None,
                             ivf: Some(ivf_model),
                             quantizer: Some(quantizer.try_into()?),

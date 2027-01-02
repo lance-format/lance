@@ -6,6 +6,7 @@
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use arrow_array::{Array, ListArray, RecordBatch, cast::AsArray};
 use arrow_schema::DataType;
@@ -14,10 +15,161 @@ use lance_arrow::RecordBatchExt;
 use lance_arrow::ipc::{read_ipc_stream_single, write_ipc_stream};
 use lance_core::utils::tokio::spawn_cpu;
 use lance_core::{Error, Result};
-use lance_io::spill::{Spill, SpillStore};
+use lance_io::spill::{PreparedSpillIo, Spill, SpillMetrics, SpillResources, SpillStore};
 use lance_io::stream::BatchStream;
 use lance_io::traits::Writer;
 use tokio::io::AsyncWriteExt;
+
+/// Default operation-level physical temp-disk spill cap (1200 MiB) applied
+/// proactively across shuffle, dataset replay, and PQ transpose scratch even
+/// on uncapped `Session::default()`. Sized cleanly below 1.25 GiB (1280 MiB)
+/// so pure append/merge operations up to ~1.1 GiB stay single-window (`M == 1`)
+/// with zero extra remote re-scans while still capping uncapped operations.
+pub(in crate::index::vector) const DEFAULT_OPERATION_SPILL_BUDGET_BYTES: u64 = 1200 * 1024 * 1024;
+
+/// Maximum raw vector replay size (64 MiB) cached for `RawVectorSource::Dataset`
+/// before switching to zero-spill direct snapshot fragment replay.
+pub(in crate::index::vector) const DEFAULT_DATASET_RAW_REPLAY_CAP_BYTES: u64 = 64 * 1024 * 1024;
+
+struct OptimizePreparedSpillIo;
+
+impl PreparedSpillIo for OptimizePreparedSpillIo {
+    fn start(self: Box<Self>) -> Result<Box<dyn Send + Sync>> {
+        Ok(Box::new(()))
+    }
+}
+
+/// Cap single spill write-buffer pass-through allocations at 256 KiB when
+/// running under a tight memory limit (`<= 4 GiB`). On ample-memory hosts,
+/// `None` lets `LocalSpillWriter` use its single-syscall large-write
+/// pass-through without chunking; under tight cgroups, rejecting pass-through
+/// reservations `> 256 KiB` steers `LocalSpillWriter` onto its recycled 256 KiB
+/// `spare_buffer` path so multi-MiB IPC batches do not allocate unrecycled
+/// buffers across Tokio/blocking threads and inflate glibc arenas.
+const CONSTRAINED_SPILL_WRITE_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Lightweight private `SpillResources` adapter used to construct an
+/// `OperationSpillScope` via `SpillStore::scope_with_resources` without adding
+/// any new methods to `pub trait SpillStore`.
+#[derive(Debug)]
+struct OptimizeSpillResources {
+    max_write_buffer_bytes: Option<usize>,
+}
+
+impl OptimizeSpillResources {
+    fn for_current_memory_limit() -> Self {
+        Self::with_max_write_buffer_bytes(
+            super::is_constrained_heap_limit().then_some(CONSTRAINED_SPILL_WRITE_BUFFER_BYTES),
+        )
+    }
+
+    fn with_max_write_buffer_bytes(max_write_buffer_bytes: Option<usize>) -> Self {
+        Self {
+            max_write_buffer_bytes,
+        }
+    }
+}
+
+impl SpillResources for OptimizeSpillResources {
+    fn check_open(&self, _stage: &str) -> Result<()> {
+        Ok(())
+    }
+
+    fn reserve(&self, stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+        if stage == "spill write buffer"
+            && let Some(limit) = self.max_write_buffer_bytes
+            && bytes > limit
+        {
+            return Err(Error::execution(format!(
+                "{stage}: buffer size {bytes} exceeds constrained spill write buffer limit {limit}"
+            )));
+        }
+        Ok(Box::new(()))
+    }
+
+    fn prepare_io(&self, _stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+        Ok(Box::new(OptimizePreparedSpillIo))
+    }
+}
+
+/// Single backing-bound spill scope shared across planning, shuffle, PQ
+/// transposition, and retries of one IVF index build/optimize operation.
+#[derive(Clone)]
+pub(in crate::index::vector) struct OperationSpillScope {
+    store: Arc<dyn SpillStore>,
+    metrics: Option<Arc<SpillMetrics>>,
+    effective_cap_bytes: Arc<AtomicU64>,
+}
+
+impl OperationSpillScope {
+    pub(in crate::index::vector) fn new(
+        parent: &Arc<dyn SpillStore>,
+        cap_bytes: u64,
+    ) -> Result<Self> {
+        let cap_bytes = cap_bytes.max(1);
+        let (store, metrics) = parent.scope_with_resources(
+            Some(cap_bytes),
+            Arc::new(OptimizeSpillResources::for_current_memory_limit()),
+        )?;
+        Ok(Self {
+            store,
+            metrics: Some(metrics),
+            effective_cap_bytes: Arc::new(AtomicU64::new(cap_bytes)),
+        })
+    }
+
+    pub(in crate::index::vector) fn default_for_session(
+        parent: &Arc<dyn SpillStore>,
+    ) -> Result<Self> {
+        Self::new(parent, DEFAULT_OPERATION_SPILL_BUDGET_BYTES)
+    }
+
+    /// Create an operation-level spill scope when `parent` supports
+    /// `scope_with_resources`. Custom `SpillStore` backends that only implement
+    /// `new_spill` and inherit default `Error::NotSupported` fall back to
+    /// `Ok(None)` so both fresh builds and `optimize_indices()` continue using
+    /// the caller's `SpillStore` directly; operational errors always propagate.
+    pub(in crate::index::vector) fn try_default_for_session(
+        parent: &Arc<dyn SpillStore>,
+    ) -> Result<Option<Self>> {
+        match Self::default_for_session(parent) {
+            Ok(scope) => Ok(Some(scope)),
+            Err(Error::NotSupported { .. }) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(in crate::index::vector) fn store(&self) -> &Arc<dyn SpillStore> {
+        &self.store
+    }
+
+    pub(in crate::index::vector) fn cap_bytes(&self) -> u64 {
+        self.effective_cap_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Tighten the observed cap after hitting a stricter parent `DiskQuota`.
+    pub(in crate::index::vector) fn record_disk_cap(&self, cap_bytes: u64) {
+        self.effective_cap_bytes
+            .fetch_min(cap_bytes.max(1), Ordering::Relaxed);
+    }
+
+    /// Observational live charged bytes (authoritative enforcement is `DiskQuota`).
+    pub(in crate::index::vector) fn charged_bytes(&self) -> u64 {
+        self.metrics
+            .as_ref()
+            .map_or(0, |metrics| metrics.snapshot().charged_bytes)
+    }
+
+    /// Observational remaining headroom under this scope's effective cap.
+    pub(in crate::index::vector) fn remaining_bytes(&self) -> u64 {
+        self.cap_bytes().saturating_sub(self.charged_bytes())
+    }
+
+    #[cfg(test)]
+    pub(in crate::index::vector) fn metrics(&self) -> Option<&Arc<SpillMetrics>> {
+        self.metrics.as_ref()
+    }
+}
 
 use super::{RAW_VECTOR_FETCH_BYTES, slice_evenly, split_multivector_rows};
 use crate::index::vector::utils::{get_column_from_batch, multivector_row_bytes};
@@ -368,12 +520,96 @@ pub(in crate::index::vector) enum RawVectorSource {
         fragments: Option<Vec<u32>>,
         /// See [`super::pipeline::scan_dataset_vectors`].
         address_domain: bool,
+        filter_nulls: bool,
+        replay_cap_bytes: u64,
+        replay_disabled: Arc<AtomicBool>,
+        spill_scope: Option<OperationSpillScope>,
+        multivector_scan_tuning: Arc<tokio::sync::OnceCell<(usize, usize)>>,
         replay: Arc<tokio::sync::OnceCell<RawReplay>>,
     },
     Replay(RawReplay),
 }
 
 impl RawVectorSource {
+    pub(in crate::index::vector) fn dataset(
+        dataset: Arc<crate::Dataset>,
+        column: String,
+        fragments: Option<Vec<u32>>,
+        address_domain: bool,
+        filter_nulls: bool,
+        spill_scope: Option<OperationSpillScope>,
+    ) -> Self {
+        Self::Dataset {
+            dataset,
+            column,
+            fragments,
+            address_domain,
+            filter_nulls,
+            replay_cap_bytes: DEFAULT_DATASET_RAW_REPLAY_CAP_BYTES,
+            replay_disabled: Arc::new(AtomicBool::new(false)),
+            spill_scope,
+            multivector_scan_tuning: Arc::new(tokio::sync::OnceCell::new()),
+            replay: Arc::new(tokio::sync::OnceCell::new()),
+        }
+    }
+
+    pub(in crate::index::vector) fn address_domain(&self) -> Option<bool> {
+        match self {
+            Self::Dataset { address_domain, .. } => Some(*address_domain),
+            Self::Empty | Self::Replay(_) => None,
+        }
+    }
+
+    pub(in crate::index::vector) fn is_dataset_or_empty(&self) -> bool {
+        matches!(self, Self::Dataset { .. } | Self::Empty)
+    }
+
+    pub(in crate::index::vector) fn is_dataset(&self) -> bool {
+        matches!(self, Self::Dataset { .. })
+    }
+
+    pub(super) fn disable_replay(&self) {
+        if let Self::Dataset {
+            replay_disabled, ..
+        } = self
+        {
+            replay_disabled.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(in crate::index::vector) fn with_spill_scope(mut self, scope: OperationSpillScope) -> Self {
+        if let Self::Dataset { spill_scope, .. } = &mut self {
+            *spill_scope = Some(scope);
+        }
+        self
+    }
+
+    async fn estimate_dataset_raw_bytes(
+        dataset: &crate::Dataset,
+        column: &str,
+        fragments: Option<&[u32]>,
+    ) -> Result<Option<u64>> {
+        let Ok((vector_type, _)) =
+            crate::index::vector::utils::get_vector_type(dataset.schema(), column)
+        else {
+            return Ok(None);
+        };
+        if matches!(vector_type, DataType::List(_)) {
+            // Multivector widths vary per row; let bounded recording check actual bytes.
+            return Ok(None);
+        }
+        let Ok(row_bytes) = raw_vector_element_bytes(&vector_type) else {
+            return Ok(None);
+        };
+        let num_rows = match fragments {
+            Some(ids) => dataset.count_rows_in_existing_fragments(ids).await?,
+            None => dataset.count_rows(None).await?,
+        };
+        Ok(Some(
+            (num_rows as u64).saturating_mul((row_bytes + 8) as u64),
+        ))
+    }
+
     pub(super) async fn open(&self) -> Result<BatchStream> {
         match self {
             Self::Empty => Ok(stream::empty().boxed()),
@@ -382,33 +618,111 @@ impl RawVectorSource {
                 column,
                 fragments,
                 address_domain,
+                filter_nulls,
+                replay_cap_bytes,
+                replay_disabled,
+                spill_scope,
+                multivector_scan_tuning,
                 replay,
             } => {
-                // Multivector scans sample row widths to choose batch sizes.
-                // Fix boundaries across assignment passes as well as values,
-                // while retaining dataset origin for setter invalidation.
-                replay
+                if let Some(cached) = replay.get() {
+                    return cached.open().await;
+                }
+                let constrained_budget = super::bounded_vector_scan_batch_bytes();
+                let budget = constrained_budget.unwrap_or(RAW_VECTOR_FETCH_BYTES);
+                let direct_stream = || async {
+                    let input = Box::pin(super::pipeline::scan_dataset_vectors_with_options(
+                        dataset,
+                        column,
+                        fragments.as_deref(),
+                        *address_domain,
+                        *filter_nulls,
+                        Some(multivector_scan_tuning.as_ref()),
+                    ))
+                    .await?;
+                    // On ample RAM, `scan_dataset_vectors_with_options` already
+                    // projects `[column, _rowid]` for top-level non-multivector
+                    // columns; passing it through directly avoids re-slicing
+                    // default 8192-row 1024d batches (32.06 MiB > 32.00 MiB).
+                    if constrained_budget.is_none()
+                        && dataset
+                            .schema()
+                            .field(column)
+                            .is_some_and(|f| !matches!(f.data_type(), DataType::List(_)))
+                    {
+                        return Ok::<BatchStream, Error>(input);
+                    }
+                    Ok::<BatchStream, Error>(coalesce_raw_input(
+                        bound_raw_input(input, column, budget),
+                        column,
+                        budget,
+                    ))
+                };
+
+                if replay_disabled.load(Ordering::Relaxed) || *replay_cap_bytes == 0 {
+                    return direct_stream().await;
+                }
+                if let Some(est_bytes) =
+                    Self::estimate_dataset_raw_bytes(dataset, column, fragments.as_deref()).await?
+                    && est_bytes > *replay_cap_bytes
+                {
+                    replay_disabled.store(true, Ordering::Relaxed);
+                    return direct_stream().await;
+                }
+
+                // Try small-input replay cache (<= replay_cap_bytes) so normal
+                // small-append optimizes avoid a second S3 fragment scan.
+                // Any byte-cap or DiskCapExceeded immediately disables replay
+                // and falls back to zero-spill direct fragment streaming.
+                let fallback_store = dataset.session().shared_spill_store();
+                let store_ref: &dyn SpillStore = spill_scope
+                    .as_ref()
+                    .map(|scope| scope.store().as_ref())
+                    .unwrap_or_else(|| fallback_store.as_ref());
+                enum ReplayInitError {
+                    FallbackToDirect,
+                    Fatal(Error),
+                }
+                let init = replay
                     .get_or_try_init(|| async {
-                        let input = super::pipeline::scan_dataset_vectors(
+                        let input = Box::pin(super::pipeline::scan_dataset_vectors_with_options(
                             dataset,
                             column,
                             fragments.as_deref(),
                             *address_domain,
-                        )
-                        .await?;
-                        let budget = super::constrained_vector_batch_bytes()
-                            .unwrap_or(RAW_VECTOR_FETCH_BYTES);
-                        RecordingInput::new(coalesce_raw_input(
+                            *filter_nulls,
+                            Some(multivector_scan_tuning.as_ref()),
+                        ))
+                        .await
+                        .map_err(ReplayInitError::Fatal)?;
+                        let mut recorder = RecordingInput::new(coalesce_raw_input(
                             bound_raw_input(input, column, budget),
                             column,
                             budget,
-                        ))
-                        .finish(dataset.session().spill_store())
-                        .await
+                        ));
+                        match Box::pin(recorder.finish_bounded(store_ref, Some(*replay_cap_bytes)))
+                            .await
+                        {
+                            Ok(Some(raw_replay)) => Ok(raw_replay),
+                            Ok(None) => Err(ReplayInitError::FallbackToDirect),
+                            Err(Error::DiskCapExceeded { cap_bytes, .. }) => {
+                                if let Some(scope) = spill_scope {
+                                    scope.record_disk_cap(cap_bytes);
+                                }
+                                Err(ReplayInitError::FallbackToDirect)
+                            }
+                            Err(err) => Err(ReplayInitError::Fatal(err)),
+                        }
                     })
-                    .await?
-                    .open()
-                    .await
+                    .await;
+                match init {
+                    Ok(raw_replay) => raw_replay.open().await,
+                    Err(ReplayInitError::FallbackToDirect) => {
+                        replay_disabled.store(true, Ordering::Relaxed);
+                        direct_stream().await
+                    }
+                    Err(ReplayInitError::Fatal(err)) => Err(err),
+                }
             }
             Self::Replay(replay) => replay.open().await,
         }
@@ -424,6 +738,13 @@ pub(in crate::index::vector) struct RawReplay {
 }
 
 impl RawReplay {
+    pub(super) fn empty() -> Self {
+        Self {
+            spill: None,
+            ranges: Arc::from([]),
+        }
+    }
+
     pub(super) fn select(&self, indices: &[usize]) -> Result<Self> {
         let ranges = indices
             .iter()
@@ -499,14 +820,43 @@ impl RecordingInput {
                 "IVF input replay failed; supply a new input stream before retrying: {error}"
             )));
         }
-        let result = self.finish_inner(store).await;
+        let result = self.finish_inner(store, None).await;
+        match result {
+            Ok(Some(replay)) => Ok(replay),
+            Ok(None) => Err(Error::internal(
+                "unbounded IVF input replay returned cap-exceeded",
+            )),
+            Err(error) => {
+                self.failure = Some(error.to_string());
+                Err(error)
+            }
+        }
+    }
+
+    /// Record up to `max_bytes`. Returns `Ok(None)` (dropping partial spill
+    /// handles immediately) if the serialized stream exceeds `max_bytes`.
+    pub(super) async fn finish_bounded(
+        &mut self,
+        store: &dyn SpillStore,
+        max_bytes: Option<u64>,
+    ) -> Result<Option<RawReplay>> {
+        if let Some(error) = &self.failure {
+            return Err(Error::invalid_input(format!(
+                "IVF input replay failed; supply a new input stream before retrying: {error}"
+            )));
+        }
+        let result = self.finish_inner(store, max_bytes).await;
         if let Err(error) = &result {
             self.failure = Some(error.to_string());
         }
         result
     }
 
-    async fn finish_inner(&mut self, store: &dyn SpillStore) -> Result<RawReplay> {
+    async fn finish_inner(
+        &mut self,
+        store: &dyn SpillStore,
+        max_bytes: Option<u64>,
+    ) -> Result<Option<RawReplay>> {
         loop {
             if self.pending_batch.is_none() && !self.exhausted {
                 self.pending_batch = self.input.try_next().await?;
@@ -515,11 +865,6 @@ impl RecordingInput {
             let Some(batch) = &self.pending_batch else {
                 break;
             };
-            if self.writer.is_none() {
-                let (writer, spill) = store.new_spill().await?;
-                self.writer = Some(writer);
-                self.spill = Some(spill.into());
-            }
             if self.pending_bytes.is_empty() {
                 let batch = batch.clone();
                 self.pending_bytes = spawn_cpu(move || -> Result<Vec<u8>> {
@@ -528,6 +873,21 @@ impl RecordingInput {
                     Ok(bytes)
                 })
                 .await?;
+            }
+            if let Some(cap) = max_bytes
+                && (self.position as u64).saturating_add(self.pending_bytes.len() as u64) > cap
+            {
+                self.writer = None;
+                self.spill = None;
+                self.ranges.clear();
+                self.pending_batch = None;
+                self.pending_bytes.clear();
+                return Ok(None);
+            }
+            if self.writer.is_none() {
+                let (writer, spill) = store.new_spill().await?;
+                self.writer = Some(writer);
+                self.spill = Some(spill.into());
             }
             let writer = self.writer.as_mut().ok_or_else(|| {
                 Error::internal("IVF replay writer missing for a pending input batch")
@@ -555,10 +915,10 @@ impl RecordingInput {
         if let Some(writer) = self.writer.as_mut() {
             Writer::shutdown(writer).await?;
         }
-        Ok(RawReplay {
+        Ok(Some(RawReplay {
             spill: self.spill.clone(),
             ranges: self.ranges.clone().into(),
-        })
+        }))
     }
 }
 
@@ -1135,6 +1495,218 @@ mod tests {
             }
         }
         assert_eq!(seen, ROWS);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_operation_spill_scope_propagates_operational_and_unsupported_errors() -> Result<()>
+    {
+        struct FailingScopeStore;
+
+        #[async_trait::async_trait]
+        impl SpillStore for FailingScopeStore {
+            async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
+                Err(Error::internal("should not allocate on failed scope"))
+            }
+
+            fn scope_with_resources(
+                &self,
+                _cap_bytes: Option<u64>,
+                _resources: Arc<dyn SpillResources>,
+            ) -> Result<(Arc<dyn SpillStore>, Arc<SpillMetrics>)> {
+                Err(Error::io("simulated cleanup worker spawn failure"))
+            }
+        }
+
+        struct UnsupportedScopeStore;
+
+        #[async_trait::async_trait]
+        impl SpillStore for UnsupportedScopeStore {
+            async fn new_spill(&self) -> Result<(Box<dyn Writer>, Box<dyn Spill>)> {
+                Err(Error::internal("should not fall back to uncapped parent"))
+            }
+        }
+
+        let failing: Arc<dyn SpillStore> = Arc::new(FailingScopeStore);
+        let err = OperationSpillScope::new(&failing, 1024)
+            .err()
+            .expect("operational scope construction failure must propagate");
+        assert!(
+            err.to_string()
+                .contains("simulated cleanup worker spawn failure"),
+            "unexpected error: {err}"
+        );
+
+        let unsupported: Arc<dyn SpillStore> = Arc::new(UnsupportedScopeStore);
+        let unsupported_err = OperationSpillScope::new(&unsupported, 1024)
+            .err()
+            .expect("unsupported spill store must propagate instead of redirecting to local disk");
+        assert!(
+            matches!(unsupported_err, Error::NotSupported { .. }),
+            "expected NotSupported, got: {unsupported_err}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dataset_replay_records_parent_disk_cap_on_fallback() -> Result<()> {
+        use arrow_array::{FixedSizeListArray, Float32Array, RecordBatchIterator};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let parent_cap = 256u64;
+        let parent_local = Arc::new(LocalSpillStore::with_cap(parent_cap)?);
+        let parent_metrics = parent_local.metrics();
+        let parent_store: Arc<dyn SpillStore> = parent_local;
+        let session =
+            Arc::new(crate::session::Session::default().with_spill_store(parent_store.clone()));
+
+        let dim = 16usize;
+        let rows = 64usize;
+        let vals: Vec<f32> = (0..rows * dim).map(|i| i as f32 * 0.25).collect();
+        let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(vals), dim as i32)?;
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "vec",
+            DataType::FixedSizeList(
+                Arc::new(Field::new("item", DataType::Float32, true)),
+                dim as i32,
+            ),
+            false,
+        )]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)])?;
+        let dir = lance_core::utils::tempfile::TempStrDir::default();
+        let ds = crate::Dataset::write(
+            RecordBatchIterator::new([Ok(batch)], schema),
+            dir.as_str(),
+            Some(crate::dataset::WriteParams {
+                session: Some(session),
+                ..Default::default()
+            }),
+        )
+        .await?;
+
+        let op_scope = OperationSpillScope::default_for_session(&parent_store)?;
+        assert_eq!(op_scope.cap_bytes(), DEFAULT_OPERATION_SPILL_BUDGET_BYTES);
+
+        let raw = RawVectorSource::dataset(
+            Arc::new(ds),
+            "vec".to_string(),
+            None,
+            true,
+            false,
+            Some(op_scope.clone()),
+        );
+        let replayed = raw.open().await?.try_collect::<Vec<_>>().await?;
+        let total_rows: usize = replayed.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(total_rows, rows);
+        assert_eq!(
+            op_scope.cap_bytes(),
+            parent_cap,
+            "dataset replay DiskCapExceeded must tighten shared OperationSpillScope cap_bytes"
+        );
+        assert!(
+            parent_metrics.snapshot().quota_failures >= 1,
+            "expected parent quota failure during dataset replay"
+        );
+        assert_eq!(parent_metrics.snapshot().charged_bytes, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_operation_spill_scope_preserves_bounded_parent_resources() -> Result<()> {
+        use lance_io::spill::LocalSpillStore;
+        use std::sync::atomic::AtomicBool;
+
+        #[derive(Debug)]
+        struct ExhaustibleParentResources {
+            exhausted: AtomicBool,
+        }
+        impl SpillResources for ExhaustibleParentResources {
+            fn check_open(&self, _stage: &str) -> Result<()> {
+                Ok(())
+            }
+            fn reserve(&self, _stage: &str, bytes: usize) -> Result<Box<dyn Send + Sync>> {
+                if self.exhausted.load(Ordering::SeqCst) {
+                    return Err(Error::execution(format!(
+                        "parent memory exhausted for {bytes} bytes"
+                    )));
+                }
+                Ok(Box::new(()))
+            }
+            fn prepare_io(&self, _stage: &'static str) -> Result<Box<dyn PreparedSpillIo>> {
+                Ok(Box::new(OptimizePreparedSpillIo))
+            }
+        }
+
+        use tokio::io::AsyncWriteExt;
+
+        let parent_state = Arc::new(ExhaustibleParentResources {
+            exhausted: AtomicBool::new(false),
+        });
+        let parent_res: Arc<dyn SpillResources> = parent_state.clone();
+        let raw_parent: Arc<dyn SpillStore> = Arc::new(LocalSpillStore::new()?);
+        let (bounded_parent, _) =
+            raw_parent.scope_with_resources(Some(8 * 1024 * 1024), Arc::clone(&parent_res))?;
+        let op_scope = OperationSpillScope::new(&bounded_parent, 4 * 1024 * 1024)?;
+
+        assert!(
+            op_scope.store().uses_resources(&parent_res),
+            "OperationSpillScope must preserve the caller's bounded SpillResources owner"
+        );
+
+        let (mut writer, _spill) = op_scope.store().new_spill().await?;
+        parent_state.exhausted.store(true, Ordering::SeqCst);
+        let err = writer
+            .write_all(&vec![0x5Au8; 1024 * 1024])
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("parent memory exhausted"),
+            "expected parent memory exhaustion error on large write, got {err:?}"
+        );
+        drop(writer);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_optimize_spill_resources_constrained_write_buffer_cap_falls_back_to_chunked_writes()
+    -> Result<()> {
+        use lance_io::spill::LocalSpillStore;
+        use tokio::io::AsyncWriteExt;
+
+        let constrained = Arc::new(OptimizeSpillResources::with_max_write_buffer_bytes(Some(
+            CONSTRAINED_SPILL_WRITE_BUFFER_BYTES,
+        )));
+        assert!(
+            constrained
+                .reserve("spill write buffer", CONSTRAINED_SPILL_WRITE_BUFFER_BYTES)
+                .is_ok()
+        );
+        assert!(
+            constrained
+                .reserve(
+                    "spill write buffer",
+                    CONSTRAINED_SPILL_WRITE_BUFFER_BYTES + 1
+                )
+                .is_err()
+        );
+        // Large spill reads must never be rejected by the write-buffer cap.
+        assert!(
+            constrained
+                .reserve("spill read buffer", 2 * 1024 * 1024)
+                .is_ok()
+        );
+
+        let raw_parent: Arc<dyn SpillStore> = Arc::new(LocalSpillStore::new()?);
+        let (scoped, _) = raw_parent.scope_with_resources(Some(4 * 1024 * 1024), constrained)?;
+        let (mut writer, spill) = scoped.new_spill().await?;
+        let payload = vec![0x3Cu8; 1024 * 1024];
+        writer.write_all(&payload).await?;
+        AsyncWriteExt::shutdown(&mut writer).await?;
+        drop(writer);
+
+        let reader = spill.reader().await?;
+        let read_back = reader.get_range_u64(0..payload.len() as u64).await?;
+        assert_eq!(read_back.as_ref(), payload.as_slice());
         Ok(())
     }
 }

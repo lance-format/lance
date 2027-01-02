@@ -103,7 +103,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view).await.unwrap();
     optimize_vector_indices_v2(
         &dataset,
-        Some(VectorIndexInput {
+        Some(VectorIndexInput::Stream {
             data: new_data(unindexed.clone()).await,
             fragments: unindexed_bitmap.clone(),
         }),
@@ -123,7 +123,7 @@ async fn test_optimize_builds_merge_filters_only_when_merging(
     let sources = existing_index_sources(&dataset, &ivf_view).await.unwrap();
     optimize_vector_indices_v2(
         &dataset,
-        Some(VectorIndexInput {
+        Some(VectorIndexInput::Stream {
             data: new_data(unindexed).await,
             fragments: unindexed_bitmap,
         }),
@@ -938,6 +938,87 @@ async fn test_steady_state_splits_v3_segment_beside_legacy_segment() {
     assert!(
         rebuilt.ivf_model().num_partitions() > 2,
         "the oversized partition must be split"
+    );
+}
+
+/// An unsuccessful steady-state rebalance (e.g. two shared-model segments whose
+/// combined `3T + 3T` oversized partition contains identical vectors that
+/// cannot produce distinct centroids) must short-circuit before creating output
+/// writers so zero unreferenced index files are leaked on storage.
+#[tokio::test]
+async fn test_unsuccessful_rebalance_writes_no_unreferenced_index_files() {
+    let dir = lance_core::utils::tempfile::TempStrDir::default();
+    let schema = Arc::new(Schema::new(vec![Field::new(
+        "vector",
+        DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 4),
+        false,
+    )]));
+    let make_identical_batch = |rows: usize| {
+        let mut vals = Vec::with_capacity(rows * 4);
+        for _ in 0..rows {
+            vals.extend_from_slice(&[1.0f32, 2.0, 3.0, 4.0]);
+        }
+        let fsl = FixedSizeListArray::try_new_from_values(Float32Array::from(vals), 4).unwrap();
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(fsl)]).unwrap()
+    };
+
+    let mut dataset = Dataset::write(
+        RecordBatchIterator::new(vec![Ok(make_identical_batch(30))], schema.clone()),
+        dir.as_str(),
+        None,
+    )
+    .await
+    .unwrap();
+    let mut ivf = IvfBuildParams::new(1);
+    ivf.target_partition_size = Some(10);
+    let params = VectorIndexParams::with_ivf_flat_params(MetricType::L2, ivf);
+    dataset
+        .create_index(
+            &["vector"],
+            IndexType::Vector,
+            Some("vector_idx".into()),
+            &params,
+            false,
+        )
+        .await
+        .unwrap();
+
+    // Append a second `3T` fragment of identical vectors as a second shared-model segment.
+    dataset
+        .append(
+            RecordBatchIterator::new(vec![Ok(make_identical_batch(30))], schema.clone()),
+            None,
+        )
+        .await
+        .unwrap();
+    dataset
+        .optimize_indices(&OptimizeOptions::append())
+        .await
+        .unwrap();
+    let indices_before = dataset.load_indices_by_name("vector_idx").await.unwrap();
+    assert_eq!(indices_before.len(), 2);
+
+    let list_index_entries = || -> Vec<String> {
+        let idx_root = std::path::Path::new(dir.as_str()).join("_indices");
+        let mut entries: Vec<String> = std::fs::read_dir(&idx_root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        entries
+    };
+    let entries_before = list_index_entries();
+
+    // Combined-split sees 3T + 3T = 6T > 4T, attempts split, finds identical
+    // vectors unsplittable, and must short-circuit without writing new files.
+    dataset
+        .optimize_indices(&OptimizeOptions::default())
+        .await
+        .unwrap();
+    let entries_after = list_index_entries();
+    assert_eq!(
+        entries_after, entries_before,
+        "unsuccessful rebalance must not leak unreferenced index files under _indices"
     );
 }
 
