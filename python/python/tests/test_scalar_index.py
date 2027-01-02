@@ -5050,14 +5050,18 @@ def test_use_multi_index(tmp_path):
     dataset.create_scalar_index("ints", index_type="BTREE")
     dataset.create_scalar_index("ints", index_type="BITMAP", name="ints_bitmap_idx")
 
-    # Test that we can use the index.  Multiple indices can be applied here.
-    # One of them will be chosen (it is not deterministic which one is chosen)
+    # Multiple indices cover `ints`: point lookups deterministically prefer
+    # Bitmap over BTree, while range queries continue using BTree.
     results = dataset.to_table(filter="ints = 0", prefilter=True)
     assert results.num_rows == 1
 
     assert (
-        "ScalarIndexQuery: query=[ints = 0]@ints_idx"
+        "ScalarIndexQuery: query=[ints = 0]@ints_bitmap_idx"
         in dataset.scanner(filter="ints = 0", prefilter=True).explain_plan()
+    )
+    assert (
+        "ScalarIndexQuery: query=[ints > 0]@ints_idx"
+        in dataset.scanner(filter="ints > 0", prefilter=True).explain_plan()
     )
 
 
