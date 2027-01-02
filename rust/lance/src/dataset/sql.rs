@@ -20,6 +20,7 @@ use datafusion::logical_expr::{
     logical_plan::{Projection, TableScan, TableScanBuilder},
 };
 use datafusion::optimizer::Optimizer;
+use datafusion::physical_optimizer::optimizer::PhysicalOptimizer;
 use datafusion::physical_plan::execute_stream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::sql::{
@@ -34,6 +35,7 @@ use datafusion::sql::{
 use futures::TryStreamExt;
 use lance_arrow::dictionary::trim_batch_dictionaries;
 use lance_core::{ROW_ADDR, ROW_ID, datatypes::BlobHandling};
+use lance_datafusion::filter_pushdown::guard_filter_pushdown_rules;
 use lance_datafusion::simplify_expressions::replace_simplify_expressions_rule;
 use lance_datafusion::udf::register_functions;
 use std::{convert::Infallible, ops::ControlFlow, sync::Arc};
@@ -293,6 +295,9 @@ impl SqlQueryBuilder {
             .with_runtime_env(Arc::new(RuntimeEnv::default()))
             .with_default_features()
             .with_optimizer_rules(replace_simplify_expressions_rule(Optimizer::new().rules))
+            .with_physical_optimizer_rules(guard_filter_pushdown_rules(
+                PhysicalOptimizer::new().rules,
+            ))
             .build();
         let ctx = SessionContext::new_with_state(state);
         let columns = [(self.with_row_id, ROW_ID), (self.with_row_addr, ROW_ADDR)];

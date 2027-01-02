@@ -184,3 +184,24 @@ async fn test_sql_preserves_combined_in_lists() {
     let q_in_sc = "SELECT id FROM dataset WHERE false AND big IN (1, 2) AND big IN (3, CAST(COALESCE('abc', 'x') AS BIGINT))";
     assert!(ids(&ds, q_in_sc).await.is_empty());
 }
+
+#[tokio::test]
+async fn test_sql_joins_filter_the_right_column() {
+    let ds = test_dataset("memory://sqlwire_join_filters").await;
+    let max_id = "(SELECT max(id) AS m FROM dataset WHERE x = 5)";
+    let max_x = "(SELECT max(x) AS m FROM dataset WHERE id = 2)";
+
+    // Both sides of the first join have an `id`.
+    let q_same_name = format!(
+        "SELECT a.id FROM dataset a JOIN dataset b ON a.x % 2 = b.x % 2 \
+         JOIN {max_id} k ON b.id = k.m ORDER BY a.id"
+    );
+    assert_eq!(ids(&ds, &q_same_name).await, [0, 2, 3]);
+
+    // The semi join key is `b` on one side and `id` on the other.
+    let q_semi = format!(
+        "SELECT s.b FROM (SELECT * FROM dataset p WHERE p.b IN \
+         (SELECT q.id FROM dataset q WHERE q.b <> p.a)) s JOIN {max_x} k ON s.b = k.m"
+    );
+    assert_eq!(ids(&ds, &q_semi).await, [3]);
+}
