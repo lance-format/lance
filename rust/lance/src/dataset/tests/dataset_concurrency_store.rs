@@ -256,6 +256,128 @@ async fn test_add_bases() {
     );
 }
 
+/// A malformed URI is not a relative local path: registering it must fail,
+/// instead of recording a directory under the working directory that later
+/// writes to the base would silently use.
+#[tokio::test]
+async fn test_add_bases_rejects_a_malformed_uri() {
+    let test_dir = TempStrDir::default();
+    let uri = format!("{}/primary", test_dir.as_str());
+    let data = record_batch!(("id", Int32, [0, 1])).unwrap();
+    let dataset = Dataset::write(
+        RecordBatchIterator::new([Ok(data.clone())], data.schema()),
+        &uri,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let malformed = BasePath::new(0, "s3://[invalid".to_string(), Some("cold".into()), true);
+    let result = Arc::new(dataset).add_bases(vec![malformed], None).await;
+    let Err(error) = result else {
+        let registered = result.unwrap().manifest().base_paths.clone();
+        panic!("expected the malformed URI to be rejected, registered {registered:?}");
+    };
+    assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+    assert!(error.to_string().contains("Invalid storage URI"), "{error}");
+
+    let reopened = Dataset::open(&uri).await.unwrap();
+    assert!(reopened.manifest().base_paths.is_empty());
+}
+
+/// A base registered through a relative path must stay readable from another
+/// working directory. The child process writes with relative paths; this process
+/// has a different working directory and opens the results by absolute path.
+#[tokio::test]
+async fn test_relative_base_paths_do_not_depend_on_the_working_directory() {
+    const CHILD_ENV: &str = "LANCE_RELATIVE_BASE_CHILD";
+    let data = record_batch!(("id", Int32, [0, 1, 2])).unwrap();
+    let write = |uri: &'static str, params: WriteParams| {
+        let reader = RecordBatchIterator::new([Ok(data.clone())], data.schema());
+        Dataset::write(reader, uri, Some(params))
+    };
+    let base = |path: &str| BasePath::new(0, path.to_string(), None, false);
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let mut source = write("source", WriteParams::default()).await.unwrap();
+        let version = source.version().version;
+        source.create_branch("dev", version, None).await.unwrap();
+        source.shallow_clone("clone", version, None).await.unwrap();
+
+        write(
+            "initial",
+            WriteParams {
+                initial_bases: Some(vec![base("initial base")]),
+                target_base_names_or_paths: Some(vec!["initial base".to_string()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let added = write("added", WriteParams::default()).await.unwrap();
+        Arc::new(added)
+            .add_bases(vec![base("./added base")], None)
+            .await
+            .unwrap();
+        // The path given at registration still selects the base.
+        for (uri, target) in [("initial", "initial base"), ("added", "./added base")] {
+            write(
+                uri,
+                WriteParams {
+                    mode: WriteMode::Append,
+                    target_base_names_or_paths: Some(vec![target.to_string()]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        }
+        return;
+    }
+
+    let root = TempStrDir::default();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("dataset::tests::dataset_concurrency_store::test_relative_base_paths_do_not_depend_on_the_working_directory")
+        .arg("--exact")
+        .current_dir(root.as_str())
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "stdout:\n{stdout}\nstderr:\n{stderr}",
+    );
+
+    let open = async |name: &str| Dataset::open(&format!("{root}/{name}")).await.unwrap();
+    let branch = open("source").await.checkout_branch("dev").await.unwrap();
+    let mut failures = Vec::new();
+    for (name, dataset, copies) in [
+        ("branch", branch, 1),
+        ("clone", open("clone").await, 1),
+        ("initial_bases", open("initial").await, 2),
+        ("add_bases", open("added").await, 2),
+    ] {
+        match dataset.scan().try_into_batch().await {
+            Ok(batch) => {
+                let mut ids = batch["id"]
+                    .as_any()
+                    .downcast_ref::<Int32Array>()
+                    .unwrap()
+                    .values()
+                    .to_vec();
+                ids.sort_unstable();
+                let mut expected = [0, 1, 2].repeat(copies);
+                expected.sort_unstable();
+                assert_eq!(ids, expected, "{name}");
+            }
+            Err(error) => failures.push(format!("{name}: {error}")),
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 /// Files refer to their base by ID, so binding an ID already in use to another
 /// location would redirect every file stored through it.
 #[tokio::test]

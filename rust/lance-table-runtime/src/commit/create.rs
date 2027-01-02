@@ -8,7 +8,7 @@ use futures::StreamExt;
 use lance_core::datatypes::Schema;
 use lance_core::{Error, Result};
 use lance_io::storage::Path;
-use lance_io::storage::{Storage, StorageParams};
+use lance_io::storage::{Storage, StorageParams, absolute_uri};
 use lance_table::feature_flags::{CoveringContract, FLAG_TABLE_UUID, ensure_can_write_manifest};
 use lance_table::format::{
     IndexMetadata, Manifest, ManifestBuildConfig, operation_may_change_schema, pb,
@@ -359,7 +359,7 @@ pub(super) async fn commit_new_dataset_with_publication(
             if *is_shallow {
                 let new_manifest = source_manifest.shallow_clone(
                     ref_name.clone(),
-                    ref_path.clone(),
+                    absolute_uri(ref_path)?.into_owned(),
                     new_base_id,
                     branch_name.clone(),
                     transaction_file.clone(),
