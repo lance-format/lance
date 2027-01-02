@@ -13,16 +13,30 @@
  */
 package org.lance;
 
+import org.lance.namespace.CustomNamespace;
+import org.lance.namespace.DirectoryNamespace;
+import org.lance.namespace.model.CreateTableVersionRequest;
+import org.lance.namespace.model.CreateTableVersionResponse;
 import org.lance.operation.Append;
 import org.lance.operation.OperationTestBase;
+import org.lance.operation.UpdateConfig;
+import org.lance.operation.UpdateMap;
 
 import org.apache.arrow.memory.RootAllocator;
+import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.arrow.vector.types.pojo.Field;
+import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -81,6 +95,132 @@ public class CommitBuilderTimeoutTest extends OperationTestBase {
         try (Dataset committed =
             new CommitBuilder(dataset).commitTimeout(Duration.ofMinutes(5)).execute(txn)) {
           assertEquals(2, committed.version());
+        }
+      }
+    }
+  }
+
+  @Test
+  void testMaxRetriesZeroDisablesConflictRetriesAndRejectsNegative(@TempDir Path tempDir)
+      throws Exception {
+    List<String> tableId = Collections.singletonList("max_retries_zero");
+    Schema schema =
+        new Schema(Collections.singletonList(Field.nullable("id", new ArrowType.Int(32, true))));
+
+    Map<String, String> dirProps = new HashMap<>();
+    dirProps.put("root", tempDir.resolve("ns").toString());
+    dirProps.put("table_version_tracking_enabled", "true");
+    dirProps.put("manifest_enabled", "true");
+
+    try (RootAllocator allocator = new RootAllocator(Long.MAX_VALUE);
+        DirectoryNamespace inner = new DirectoryNamespace()) {
+      inner.initialize(dirProps, allocator);
+
+      AtomicBoolean injectConflict = new AtomicBoolean(false);
+      AtomicInteger attempts = new AtomicInteger(0);
+      CustomNamespace conflictOnFirstAttempt =
+          new CustomNamespace(inner) {
+            @Override
+            public CreateTableVersionResponse createTableVersion(
+                CreateTableVersionRequest request) {
+              if (injectConflict.get() && attempts.incrementAndGet() == 1) {
+                try (Dataset rival =
+                    Dataset.open()
+                        .allocator(allocator)
+                        .namespaceClient(inner)
+                        .tableId(tableId)
+                        .build()) {
+                  rival.updateConfig(
+                      Collections.singletonMap("rival", String.valueOf(rival.version())));
+                }
+              }
+              return super.createTableVersion(request);
+            }
+          };
+
+      try (Dataset initial =
+          Dataset.write()
+              .allocator(allocator)
+              .schema(schema)
+              .namespaceClient(inner)
+              .tableId(tableId)
+              .mode(WriteParams.WriteMode.CREATE)
+              .execute()) {
+        assertEquals(1, initial.version());
+      }
+
+      try (Dataset created =
+          Dataset.open()
+              .allocator(allocator)
+              .namespaceClient(conflictOnFirstAttempt)
+              .tableId(tableId)
+              .build()) {
+        assertThrows(
+            IllegalArgumentException.class, () -> new CommitBuilder(created).maxRetries(-1));
+        assertThrows(
+            IllegalArgumentException.class,
+            () -> new CommitBuilder(created.uri(), allocator).maxRetries(-1));
+
+        injectConflict.set(true);
+        UpdateMap configMap =
+            UpdateMap.builder().updates(Collections.singletonMap("writer", "candidate")).build();
+
+        // 1. Dataset-based CommitBuilder with explicit maxRetries(0) must stop after 1 attempt.
+        try (Transaction tx1 =
+            new Transaction.Builder()
+                .readVersion(created.version())
+                .operation(UpdateConfig.builder().configUpdates(configMap).build())
+                .build()) {
+          RuntimeException ex =
+              assertThrows(
+                  RuntimeException.class,
+                  () ->
+                      new CommitBuilder(created)
+                          .namespaceClient(conflictOnFirstAttempt)
+                          .tableId(tableId)
+                          .namespaceClientManagedVersioning(true)
+                          .maxRetries(0)
+                          .execute(tx1));
+          assertEquals(1, attempts.get(), ex::toString);
+        }
+
+        // 2. URI-based CommitBuilder with explicit maxRetries(0) must also stop after 1 attempt.
+        attempts.set(0);
+        created.checkoutLatest();
+        try (Transaction tx2 =
+            new Transaction.Builder()
+                .readVersion(created.version())
+                .operation(UpdateConfig.builder().configUpdates(configMap).build())
+                .build()) {
+          RuntimeException ex =
+              assertThrows(
+                  RuntimeException.class,
+                  () ->
+                      new CommitBuilder(created.uri(), allocator)
+                          .namespaceClient(conflictOnFirstAttempt)
+                          .tableId(tableId)
+                          .namespaceClientManagedVersioning(true)
+                          .maxRetries(0)
+                          .execute(tx2));
+          assertEquals(1, attempts.get(), ex::toString);
+        }
+
+        // 3. Unset maxRetries keeps the native default retry budget and succeeds on attempt 2.
+        attempts.set(0);
+        created.checkoutLatest();
+        try (Transaction tx3 =
+                new Transaction.Builder()
+                    .readVersion(created.version())
+                    .operation(UpdateConfig.builder().configUpdates(configMap).build())
+                    .build();
+            Dataset committed =
+                new CommitBuilder(created)
+                    .namespaceClient(conflictOnFirstAttempt)
+                    .tableId(tableId)
+                    .namespaceClientManagedVersioning(true)
+                    .execute(tx3)) {
+          assertEquals(2, attempts.get());
+          assertEquals("candidate", committed.getConfig().get("writer"));
         }
       }
     }

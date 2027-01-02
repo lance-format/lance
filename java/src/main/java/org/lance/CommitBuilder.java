@@ -74,7 +74,8 @@ public class CommitBuilder {
   private boolean detached = false;
   private Boolean useStableRowIds;
   private String storageFormat;
-  private int maxRetries = 0;
+  // -1 uses the native default retry budget (20); 0 disables retries.
+  private int maxRetries = -1;
   private boolean skipAutoCleanup = false;
   private List<ClusteringDefinition> clusteringDefinitions;
   // -1 disables the timeout; any positive value is the timeout in nanoseconds.
@@ -229,13 +230,17 @@ public class CommitBuilder {
   /**
    * Set the maximum number of retries for commit operations.
    *
-   * <p>If a commit operation fails, it will be retried up to {@code maxRetries} times. Default is
-   * 0.
+   * <p>If a commit operation fails due to a retryable conflict, it will be retried up to {@code
+   * maxRetries} times. Pass {@code 0} to disable retries. If unset, uses the native default (20
+   * retries).
    *
-   * @param maxRetries the maximum number of retries
+   * @param maxRetries the maximum number of retries (must be non-negative)
    * @return this builder instance
+   * @throws IllegalArgumentException if {@code maxRetries} is negative
    */
   public CommitBuilder maxRetries(int maxRetries) {
+    Preconditions.checkArgument(
+        maxRetries >= 0, "maxRetries must be non-negative, got %s", maxRetries);
     this.maxRetries = maxRetries;
     return this;
   }

@@ -34,7 +34,7 @@ impl BlockingDataset {
         enable_v2_manifest_paths: bool,
         use_stable_row_ids: Option<bool>,
         storage_format: Option<LanceFileVersion>,
-        max_retries: u32,
+        max_retries: Option<u32>,
         skip_auto_cleanup: bool,
         commit_handler: Option<Arc<dyn CommitHandler>>,
         commit_timeout: Option<std::time::Duration>,
@@ -53,8 +53,8 @@ impl BlockingDataset {
         if let Some(format) = storage_format {
             builder = builder.with_storage_format(format);
         }
-        if max_retries > 0 {
-            builder = builder.with_max_retries(max_retries);
+        if let Some(retries) = max_retries {
+            builder = builder.with_max_retries(retries);
         }
         if skip_auto_cleanup {
             builder = builder.with_skip_auto_cleanup(true);
