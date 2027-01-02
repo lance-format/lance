@@ -335,7 +335,6 @@ class ImageURIArray(ImageArray):
         <lance.arrow.EncodedImageArray object at 0x...>
         ...
         """
-        from urllib.error import URLError
         from urllib.parse import urlparse
         from urllib.request import Request, urlopen
 
@@ -343,16 +342,8 @@ class ImageURIArray(ImageArray):
 
         def download(url):
             req = Request(url)
-            try:
-                return urlopen(req).read()
-            except URLError as e:
-                if hasattr(e, "reason"):
-                    print("Failed to reach the server: ", e.reason)
-                elif hasattr(e, "code"):
-                    print(
-                        "The server could not fulfill the request. Error code: ",
-                        getattr(e, "code"),
-                    )
+            with urlopen(req) as response:
+                return response.read()
 
         images = []
         for uri in self.storage.to_pylist():
@@ -384,8 +375,8 @@ class EncodedImageArray(ImageArray):
         if len(self) == 0:
             return f"{prefix}\n[]"
         first_image = self.storage[0].as_py()
+        suffix = ", .." if len(self) > 1 else ""
         if first_image is None:
-            suffix = ", .." if len(self) > 1 else ""
             return f"{prefix}\n[None{suffix}]"
 
         def pillow_metadata_decoder(image):
@@ -393,7 +384,8 @@ class EncodedImageArray(ImageArray):
 
             from PIL import Image
 
-            return Image.open(io.BytesIO(image))
+            with Image.open(io.BytesIO(image)) as img:
+                return repr(img)
 
         decoders = (("PIL", pillow_metadata_decoder),)
         decoder = None
@@ -406,7 +398,12 @@ class EncodedImageArray(ImageArray):
             except ImportError:
                 pass
 
-        metadata = f"\n[{decoder(first_image)!r}, ..]" if decoder else None
+        metadata = ""
+        if decoder is not None:
+            try:
+                metadata = f"\n[{decoder(first_image)}{suffix}]"
+            except Exception:
+                metadata = ""
         return f"{prefix}{metadata}\n{first_image[:30]!r}"
 
     def to_tensor(
