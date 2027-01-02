@@ -100,43 +100,12 @@ public class Overwrite extends SchemaOperation {
     Overwrite that = (Overwrite) o;
     return Objects.equals(fragments, that.fragments)
         && Objects.equals(configUpsertValues, that.configUpsertValues)
-        && initialBasesEqual(initialBases, that.initialBases);
+        && Objects.equals(initialBases, that.initialBases);
   }
 
   @Override
   public int hashCode() {
-    return Objects.hash(
-        super.hashCode(), fragments, configUpsertValues, initialBasesHashCode(initialBases));
-  }
-
-  private static int initialBasesHashCode(Optional<List<BasePath>> bases) {
-    if (bases.isEmpty()) return 0;
-    int result = 1;
-    for (BasePath base : bases.orElseThrow()) {
-      result =
-          31 * result
-              + Objects.hash(base.getId(), base.getName(), base.getPath(), base.isDatasetRoot());
-    }
-    return result;
-  }
-
-  private static boolean initialBasesEqual(
-      Optional<List<BasePath>> left, Optional<List<BasePath>> right) {
-    if (left.isEmpty() || right.isEmpty()) return left.isEmpty() && right.isEmpty();
-    List<BasePath> leftBases = left.orElseThrow();
-    List<BasePath> rightBases = right.orElseThrow();
-    if (leftBases.size() != rightBases.size()) return false;
-    for (int i = 0; i < leftBases.size(); i++) {
-      BasePath a = leftBases.get(i);
-      BasePath b = rightBases.get(i);
-      if (a.getId() != b.getId()
-          || a.isDatasetRoot() != b.isDatasetRoot()
-          || !Objects.equals(a.getName(), b.getName())
-          || !Objects.equals(a.getPath(), b.getPath())) {
-        return false;
-      }
-    }
-    return true;
+    return Objects.hash(super.hashCode(), fragments, configUpsertValues, initialBases);
   }
 
   public static class Builder {
