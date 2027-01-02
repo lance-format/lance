@@ -1569,43 +1569,81 @@ impl<'a> RabitDistCalculator<'a> {
             };
             let is_wide = code_len > simd::dist_table::SAFE_U16_CODE_LEN;
             let mut max_dist = res.peek().map(|node| node.dist);
-            let mut push_fast = |id: usize, binary_ip: f32| {
-                let Some(rid) = resolve_row_id(id) else {
-                    return;
-                };
-                if mask.is_some_and(|m| !m.selected(rid)) {
-                    return;
-                }
-                let dist = self.raw_query_binary_distance(id, binary_ip);
-                if dist < query_lower || dist >= query_upper {
-                    return;
-                }
-                let dist = OrderedFloat(dist);
-                if res.len() < k {
-                    res.push(OrderedNode::new(rid, dist));
-                    if res.len() == k {
-                        max_dist = res.peek().map(|node| node.dist);
-                        if let Some(md) = max_dist {
-                            publish_shared_bound(md.0);
+            let mut shared_bound = load_shared_bound().map(OrderedFloat);
+            let mut push_fast =
+                |id: usize, binary_ip: f32, shared_bound: &mut Option<OrderedFloat>| {
+                    let is_heap_full = res.len() >= k;
+                    if !is_heap_full && shared_bound.is_none() {
+                        // No distance threshold yet: check row validity/mask before
+                        // loading add_factors/scale_factors so 0-hit partitions and
+                        // large-k scans that never fill the heap pay no extra work.
+                        let Some(rid) = resolve_row_id(id) else {
+                            return;
+                        };
+                        if mask.is_some_and(|m| !m.selected(rid)) {
+                            return;
                         }
+                        let dist = self.raw_query_binary_distance(id, binary_ip);
+                        if dist < query_lower || dist >= query_upper {
+                            return;
+                        }
+                        res.push(OrderedNode::new(rid, OrderedFloat(dist)));
+                        if res.len() < k {
+                            return;
+                        }
+                        max_dist = res.peek().map(|node| node.dist);
+                        if shared_max_dist.is_some()
+                            && let Some(md) = max_dist
+                            && md.0.is_finite()
+                        {
+                            publish_shared_bound(md.0);
+                            *shared_bound = Some(md);
+                        }
+                        return;
                     }
-                } else if max_dist.is_some_and(|md| md > dist) {
-                    if let Some(mut top) = res.peek_mut() {
+                    let dist = self.raw_query_binary_distance(id, binary_ip);
+                    if dist < query_lower || dist >= query_upper {
+                        return;
+                    }
+                    let dist = OrderedFloat(dist);
+                    if is_heap_full && !max_dist.is_some_and(|md| md > dist) {
+                        return;
+                    }
+                    if shared_bound.is_some_and(|sb| dist > sb) {
+                        return;
+                    }
+                    let Some(rid) = resolve_row_id(id) else {
+                        return;
+                    };
+                    if mask.is_some_and(|m| !m.selected(rid)) {
+                        return;
+                    }
+                    if !is_heap_full {
+                        res.push(OrderedNode::new(rid, dist));
+                        if res.len() < k {
+                            return;
+                        }
+                    } else if let Some(mut top) = res.peek_mut() {
                         top.id = rid;
                         top.dist = dist;
                     }
                     max_dist = res.peek().map(|node| node.dist);
-                    if let Some(md) = max_dist {
+                    if shared_max_dist.is_some()
+                        && let Some(md) = max_dist
+                        && md.0.is_finite()
+                        && shared_bound.is_none_or(|sb| md < sb)
+                    {
                         publish_shared_bound(md.0);
+                        *shared_bound = Some(md);
                     }
-                }
-            };
+                };
             if let Some((range, sum_min)) = affine {
                 const TILE_ROWS: usize = 256;
                 let mut tile_u16 = [std::mem::MaybeUninit::<u16>::uninit(); TILE_ROWS];
                 let mut tile_u32 = [std::mem::MaybeUninit::<u32>::uninit(); TILE_ROWS];
                 let mut tile_start = range_start;
                 while tile_start < simd_end {
+                    shared_bound = load_shared_bound().map(OrderedFloat);
                     let tile_len = (simd_end - tile_start).min(TILE_ROWS);
                     let tile_codes =
                         &self.codes[tile_start * code_len..(tile_start + tile_len) * code_len];
@@ -1630,7 +1668,7 @@ impl<'a> RabitDistCalculator<'a> {
                             } else {
                                 self.binary_ip(id, code_len)
                             };
-                            push_fast(id, bip);
+                            push_fast(id, bip, &mut shared_bound);
                         }
                     } else {
                         simd::dist_table::sum_4bit_dist_table_uninit(
@@ -1653,22 +1691,26 @@ impl<'a> RabitDistCalculator<'a> {
                             } else {
                                 self.binary_ip(id, code_len)
                             };
-                            push_fast(id, bip);
+                            push_fast(id, bip, &mut shared_bound);
                         }
                     }
                     tile_start += tile_len;
                 }
+                shared_bound = load_shared_bound().map(OrderedFloat);
                 for id in simd_end..range_end {
                     let bip = if id < simd_cutoff {
                         normal_quantized_ip(self.codes, id, n, code_len, dist_table, range, sum_min)
                     } else {
                         self.binary_ip(id, code_len)
                     };
-                    push_fast(id, bip);
+                    push_fast(id, bip, &mut shared_bound);
                 }
             } else {
                 for id in range_start..range_end {
-                    push_fast(id, self.binary_ip(id, code_len));
+                    if (id - range_start) & 255 == 0 {
+                        shared_bound = load_shared_bound().map(OrderedFloat);
+                    }
+                    push_fast(id, self.binary_ip(id, code_len), &mut shared_bound);
                 }
             }
             return;
@@ -4934,8 +4976,9 @@ mod tests {
     use std::collections::{BinaryHeap, HashMap};
 
     use arrow_array::{ArrayRef, Float32Array, Float64Array, UInt64Array};
-    use lance_core::ROW_ID;
+    use lance_core::{ROW_ID, ROW_ID_FIELD};
     use lance_linalg::distance::DistanceType;
+    use lance_select::RowAddrTreeMap;
     use rand::rngs::SmallRng;
     use rand::{Rng, SeedableRng};
 
@@ -4945,7 +4988,7 @@ mod tests {
     use crate::vector::bq::{RQRotationType, builder::RabitQuantizer};
     use crate::vector::hnsw::HNSW;
     use crate::vector::hnsw::builder::{HnswBuildParams, HnswQueryParams};
-    use crate::vector::quantizer::{Quantization, QuantizerStorage};
+    use crate::vector::quantizer::{Quantization, Quantizer, QuantizerStorage};
     use crate::vector::storage::QueryScratch;
     use crate::vector::transform::Transformer;
     use crate::vector::v3::subindex::IvfSubIndex;
@@ -8422,5 +8465,287 @@ mod tests {
             &mut dense_u32,
         );
         assert_heap_matches("dense", dense_heap);
+    }
+
+    #[rstest]
+    #[case::one_bit_normal(1, ApproxMode::Normal)]
+    #[case::four_bit_fast(4, ApproxMode::Fast)]
+    fn test_accumulate_topk_range_push_fast_with_mask_tombstones_and_shared_bound(
+        #[case] num_bits: u8,
+        #[case] approx_mode: ApproxMode,
+    ) {
+        const DIM: usize = 64;
+        const ROWS: usize = 650; // spans multiple 256-row tiles + non-multiple-of-32 tail
+        const K: usize = 8;
+
+        let identity = Float32Array::from_iter_values(
+            (0..DIM * DIM).map(|i| if i / DIM == i % DIM { 1.0 } else { 0.0 }),
+        );
+        let metadata = RabitQuantizationMetadata {
+            rotate_mat: Some(
+                FixedSizeListArray::try_new_from_values(identity, DIM as i32).unwrap(),
+            ),
+            rotate_mat_position: None,
+            fast_rotation_signs: None,
+            rotation_type: RQRotationType::Matrix,
+            code_dim: DIM as u32,
+            num_bits,
+            packed: true,
+            query_estimator: RabitQueryEstimator::RawQuery,
+        };
+        let metric = DistanceType::L2;
+        let Quantizer::Rabit(rq) = RabitQuantizer::from_metadata(&metadata, metric).unwrap() else {
+            unreachable!()
+        };
+        let centroids =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(vec![0.0; DIM]), DIM as i32)
+                .unwrap();
+
+        let query_vec: Vec<f32> = (0..DIM)
+            .map(|d| ((d * 13) % 29) as f32 / 14.0 - 1.0)
+            .collect();
+        let mut values = Vec::with_capacity(ROWS * DIM);
+        let mut row_ids = Vec::with_capacity(ROWS);
+        for r in 0..ROWS {
+            // Place tombstones at rows 5 and ROWS - 2 with exact query vectors (near-zero distance)
+            // so SIMD tiles (before simd_cutoff) and tail rows both encounter tombstones, and any
+            // bug letting tombstones enter the heap or tighten shared_max_dist fails immediately.
+            let is_tombstone = r == 5 || r == ROWS - 2;
+            row_ids.push(if is_tombstone {
+                RowAddress::TOMBSTONE_ROW
+            } else {
+                u64::from(RowAddress::new_from_parts((r % 32) as u32, (r / 32) as u32))
+            });
+            for (d, &qv) in query_vec.iter().enumerate() {
+                if is_tombstone {
+                    values.push(qv);
+                } else {
+                    values.push(((r * 37 + d * 17) % 101) as f32 / 50.0 - 1.0);
+                }
+            }
+        }
+        let vectors =
+            FixedSizeListArray::try_new_from_values(Float32Array::from(values), DIM as i32)
+                .unwrap();
+        let batch = RecordBatch::try_from_iter([
+            ("vector", Arc::new(vectors) as ArrayRef),
+            (
+                PART_ID_COLUMN,
+                Arc::new(UInt32Array::from(vec![0; ROWS])) as ArrayRef,
+            ),
+            (
+                CENTROID_DIST_COLUMN,
+                Arc::new(Float32Array::from(vec![0.5; ROWS])) as ArrayRef,
+            ),
+            (
+                ROW_ID_FIELD.name().as_str(),
+                Arc::new(UInt64Array::from(row_ids.clone())) as ArrayRef,
+            ),
+        ])
+        .unwrap();
+        let batch = RQTransformer::new(rq, metric, centroids, "vector")
+            .unwrap()
+            .transform(&batch)
+            .unwrap();
+        let storage =
+            RabitQuantizationStorage::try_from_batch(batch, &metadata, metric, None).unwrap();
+        let query = Arc::new(Float32Array::from(query_vec)) as ArrayRef;
+        let raw_ctx = metadata.prepare_raw_query_context(query.as_ref()).unwrap();
+        let mut query_f32 = Vec::new();
+        let calc = storage
+            .dist_calculator_with_scratch(
+                query.clone(),
+                0.5,
+                None,
+                &mut query_f32,
+                DistanceCalculatorOptions { approx_mode },
+            )
+            .with_raw_query_context(Some(&raw_ctx));
+
+        let mut u8_scratch = Vec::new();
+        // Collect every live row's exact (row_id, dist) from the unmasked tombstone-aware path
+        // so reference distances match the same SIMD/tail scoring kernel bit-for-bit.
+        let mut all_live_heap = BinaryHeap::new();
+        calc.accumulate_topk_range_with_scratch(
+            0..ROWS,
+            ROWS,
+            None,
+            None,
+            &row_ids,
+            None,
+            true,
+            None,
+            &mut all_live_heap,
+            &mut u8_scratch,
+        );
+        assert_eq!(all_live_heap.len(), ROWS - 2);
+        let all_live: Vec<(u64, u32)> = all_live_heap
+            .into_iter()
+            .map(|n| (n.id, n.dist.0.to_bits()))
+            .collect();
+        let sort_hits = |hits: &mut Vec<(u64, u32)>| {
+            hits.sort_by(|a, b| {
+                f32::from_bits(a.1)
+                    .total_cmp(&f32::from_bits(b.1))
+                    .then_with(|| a.0.cmp(&b.0))
+            });
+        };
+
+        // 1. k == 0 early return must leave heap and shared bound untouched.
+        let shared_k0 = AtomicU32::new(f32_to_ordered_u32(f32::INFINITY));
+        let mut heap_k0 = BinaryHeap::new();
+        calc.accumulate_topk_range_with_scratch(
+            0..ROWS,
+            0,
+            None,
+            None,
+            &row_ids,
+            None,
+            true,
+            Some(&shared_k0),
+            &mut heap_k0,
+            &mut u8_scratch,
+        );
+        assert!(heap_k0.is_empty());
+        assert_eq!(
+            shared_k0.load(Ordering::Relaxed),
+            f32_to_ordered_u32(f32::INFINITY)
+        );
+
+        // 2. Compare against exact reference across 0%, 5%, and 50% selectivities + range bounds.
+        let masks: Vec<(&str, RowAddrMask)> = vec![
+            ("empty", RowAddrMask::from_allowed(RowAddrTreeMap::new())),
+            (
+                "5pct",
+                RowAddrMask::from_allowed(
+                    row_ids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &rid)| {
+                            (rid != RowAddress::TOMBSTONE_ROW && i % 20 == 1).then_some(rid)
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "50pct",
+                RowAddrMask::from_allowed(
+                    row_ids
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &rid)| {
+                            (rid != RowAddress::TOMBSTONE_ROW && i % 2 == 1).then_some(rid)
+                        })
+                        .collect(),
+                ),
+            ),
+        ];
+
+        for (label, mask) in &masks {
+            let mut valid_all: Vec<(u64, u32)> = all_live
+                .iter()
+                .copied()
+                .filter(|&(rid, _)| mask.selected(rid))
+                .collect();
+            sort_hits(&mut valid_all);
+
+            let range_bounds = if valid_all.len() > 4 {
+                let lo = f32::from_bits(valid_all[1].1);
+                let hi = f32::from_bits(valid_all[valid_all.len().min(K + 3) - 1].1);
+                (Some(lo), Some(hi))
+            } else {
+                (None, None)
+            };
+
+            for (lower_bound, upper_bound) in [(None, None), range_bounds] {
+                let shared = AtomicU32::new(f32_to_ordered_u32(f32::INFINITY));
+                let mut heap = BinaryHeap::new();
+                calc.accumulate_topk_range_with_scratch(
+                    0..ROWS,
+                    K,
+                    lower_bound,
+                    upper_bound,
+                    &row_ids,
+                    Some(mask),
+                    true,
+                    Some(&shared),
+                    &mut heap,
+                    &mut u8_scratch,
+                );
+
+                let mut expected: Vec<(u64, u32)> = valid_all
+                    .iter()
+                    .copied()
+                    .filter(|&(_, bits)| {
+                        let d = f32::from_bits(bits);
+                        lower_bound.is_none_or(|lo| d >= lo) && upper_bound.is_none_or(|hi| d < hi)
+                    })
+                    .collect();
+                expected.truncate(K);
+
+                let mut actual: Vec<(u64, u32)> = heap
+                    .into_iter()
+                    .map(|n| (n.id, n.dist.0.to_bits()))
+                    .collect();
+                sort_hits(&mut actual);
+                assert_eq!(
+                    actual, expected,
+                    "mismatch for {label} bounds=({lower_bound:?}, {upper_bound:?})"
+                );
+
+                // Empty mask must never let tombstones or masked-out rows tighten shared_max_dist.
+                if expected.len() < K {
+                    assert_eq!(
+                        shared.load(Ordering::Relaxed),
+                        f32_to_ordered_u32(f32::INFINITY),
+                        "partial heap must not publish shared_max_dist for {label}"
+                    );
+                } else {
+                    assert_eq!(
+                        ordered_u32_to_f32(shared.load(Ordering::Relaxed)).to_bits(),
+                        expected[K - 1].1,
+                        "shared_max_dist must equal k-th valid distance for {label}"
+                    );
+                }
+            }
+        }
+
+        // 3. Tight shared_max_dist bound prunes dist > sb while preserving dist == sb ties.
+        let mask_50 = &masks[2].1;
+        let mut valid_50: Vec<(u64, u32)> = all_live
+            .iter()
+            .copied()
+            .filter(|&(rid, _)| mask_50.selected(rid))
+            .collect();
+        sort_hits(&mut valid_50);
+        let tight_sb = f32::from_bits(valid_50[3].1);
+        let shared_tight = AtomicU32::new(f32_to_ordered_u32(tight_sb));
+        let mut heap_tight = BinaryHeap::new();
+        calc.accumulate_topk_range_with_scratch(
+            0..ROWS,
+            K,
+            None,
+            None,
+            &row_ids,
+            Some(mask_50),
+            true,
+            Some(&shared_tight),
+            &mut heap_tight,
+            &mut u8_scratch,
+        );
+        let expected_le_sb: Vec<(u64, u32)> = valid_50
+            .iter()
+            .copied()
+            .filter(|&(_, bits)| f32::from_bits(bits).total_cmp(&tight_sb).is_le())
+            .take(K)
+            .collect();
+        let mut actual_tight: Vec<(u64, u32)> = heap_tight
+            .into_iter()
+            .map(|n| (n.id, n.dist.0.to_bits()))
+            .collect();
+        sort_hits(&mut actual_tight);
+        assert_eq!(actual_tight, expected_le_sb);
+        // Must not have overwritten tighter bound with anything looser.
+        assert!(ordered_u32_to_f32(shared_tight.load(Ordering::Relaxed)) <= tight_sb);
     }
 }

@@ -3,20 +3,25 @@
 
 //! RaBitQ build and search benchmarks.
 
+use std::collections::BinaryHeap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow::datatypes::UInt64Type;
 use arrow_array::types::Float32Type;
-use arrow_array::{ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array};
+use arrow_array::{
+    ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array, UInt64Array,
+};
 use arrow_schema::DataType;
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use lance_arrow::{FixedSizeListArrayExt, fixed_size_list_type};
 use lance_core::ROW_ID;
+use lance_core::utils::address::RowAddress;
 use lance_datagen::array::rand_type;
 use lance_datagen::{BatchGeneratorBuilder, RowCount};
+use lance_index::vector::ApproxMode;
 use lance_index::vector::bq::RQRotationType;
 use lance_index::vector::bq::builder::RabitQuantizer;
 use lance_index::vector::bq::ex_dot::{
@@ -25,10 +30,11 @@ use lance_index::vector::bq::ex_dot::{
 use lance_index::vector::bq::storage::*;
 use lance_index::vector::bq::transform::{ADD_FACTORS_COLUMN, RQTransformer, SCALE_FACTORS_COLUMN};
 use lance_index::vector::quantizer::{Quantization, QuantizerStorage};
-use lance_index::vector::storage::{DistCalculator, VectorStore};
+use lance_index::vector::storage::{DistCalculator, DistanceCalculatorOptions, VectorStore};
 use lance_index::vector::transform::Transformer;
 use lance_index::vector::{CENTROID_DIST_COLUMN, PART_ID_COLUMN};
 use lance_linalg::distance::{DistanceType, try_norm_squared_fsl};
+use lance_select::{RowAddrMask, RowAddrTreeMap};
 use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use rand_distr::StandardNormal;
@@ -722,9 +728,142 @@ fn build_transform(c: &mut Criterion) {
     group.finish();
 }
 
+fn masked_1bit_topk(c: &mut Criterion) {
+    const BENCH_DIM: usize = 1024;
+    const BENCH_ROWS: usize = 65_536;
+    const BENCH_FRAGS: usize = 512;
+
+    let mut rng = SmallRng::seed_from_u64(4242);
+    let mut signs = vec![0u8; 4 * BENCH_DIM.div_ceil(8)];
+    rng.fill(signs.as_mut_slice());
+    let metadata = RabitQuantizationMetadata {
+        rotate_mat: None,
+        rotate_mat_position: None,
+        fast_rotation_signs: Some(signs),
+        rotation_type: RQRotationType::Fast,
+        code_dim: BENCH_DIM as u32,
+        num_bits: 1,
+        packed: true,
+        query_estimator: RabitQueryEstimator::RawQuery,
+    };
+
+    let code_len = BENCH_DIM / 8;
+    let binary_codes: Vec<u8> = (0..BENCH_ROWS * code_len).map(|_| rng.random()).collect();
+    let row_ids: Vec<u64> = (0..BENCH_ROWS)
+        .map(|i| {
+            u64::from(RowAddress::new_from_parts(
+                (i % BENCH_FRAGS) as u32,
+                (i / BENCH_FRAGS) as u32,
+            ))
+        })
+        .collect();
+    let add_factors: Vec<f32> = (0..BENCH_ROWS)
+        .map(|_| rng.random_range(0.0f32..1.0))
+        .collect();
+    let scale_factors: Vec<f32> = (0..BENCH_ROWS)
+        .map(|_| rng.random_range(0.0005f32..0.0015))
+        .collect();
+
+    let batch = RecordBatch::try_from_iter([
+        (
+            ROW_ID,
+            Arc::new(UInt64Array::from(row_ids.clone())) as ArrayRef,
+        ),
+        (
+            RABIT_CODE_COLUMN,
+            Arc::new(
+                FixedSizeListArray::try_new_from_values(
+                    arrow_array::UInt8Array::from(binary_codes),
+                    code_len as i32,
+                )
+                .unwrap(),
+            ) as ArrayRef,
+        ),
+        (
+            ADD_FACTORS_COLUMN,
+            Arc::new(Float32Array::from(add_factors)) as ArrayRef,
+        ),
+        (
+            SCALE_FACTORS_COLUMN,
+            Arc::new(Float32Array::from(scale_factors)) as ArrayRef,
+        ),
+    ])
+    .unwrap();
+    let storage =
+        RabitQuantizationStorage::try_from_batch(batch, &metadata, DistanceType::L2, None).unwrap();
+    let query: ArrayRef = Arc::new(Float32Array::from(
+        (0..BENCH_DIM)
+            .map(|_| rng.random_range(-1.0f32..1.0))
+            .collect::<Vec<_>>(),
+    ));
+    let raw_ctx = metadata.prepare_raw_query_context(query.as_ref()).unwrap();
+    let mut query_f32 = Vec::new();
+    let calc = storage
+        .dist_calculator_with_scratch(
+            query,
+            1.0,
+            None,
+            &mut query_f32,
+            DistanceCalculatorOptions {
+                approx_mode: ApproxMode::Normal,
+            },
+        )
+        .with_raw_query_context(Some(&raw_ctx));
+
+    let mut group = c.benchmark_group("RQ1 masked topk");
+    group
+        .sample_size(20)
+        .warm_up_time(Duration::from_secs(1))
+        .measurement_time(Duration::from_secs(3));
+
+    let cases: [(&str, Option<usize>, usize); 5] = [
+        ("0pct_k50", None, 50),
+        ("5pct_k50", Some(20), 50),
+        ("20pct_k50", Some(5), 50),
+        ("50pct_k50", Some(2), 50),
+        ("5pct_k5000", Some(20), 5000),
+    ];
+
+    for (label, stride, k) in cases {
+        let allowed: RowAddrTreeMap = match stride {
+            None => [u64::from(RowAddress::new_from_parts(9999, 0))]
+                .into_iter()
+                .collect(),
+            Some(s) => row_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &rid)| (i % s == 0).then_some(rid))
+                .collect(),
+        };
+        let mask = RowAddrMask::from_allowed(allowed);
+
+        let mut heap = BinaryHeap::with_capacity(k + 1);
+        let mut u8_scratch = Vec::new();
+        group.bench_function(BenchmarkId::new("range_push_fast", label), |b| {
+            b.iter(|| {
+                heap.clear();
+                calc.accumulate_topk_range_with_scratch(
+                    0..BENCH_ROWS,
+                    k,
+                    None,
+                    None,
+                    &row_ids,
+                    Some(&mask),
+                    false,
+                    None,
+                    &mut heap,
+                    &mut u8_scratch,
+                );
+                black_box(heap.len())
+            })
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     name=benches;
     config = Criterion::default().measurement_time(Duration::from_secs(10));
-    targets = construct_dist_table, compute_distances, ex_dot_kernels, ex_code_storage_load, ex_bulk_paths, heap_topk, build_transform);
+    targets = construct_dist_table, compute_distances, ex_dot_kernels, ex_code_storage_load, ex_bulk_paths, heap_topk, masked_1bit_topk, build_transform);
 
 criterion_main!(benches);
