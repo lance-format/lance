@@ -3096,3 +3096,65 @@ async fn test_merge_with_transaction_properties() {
     let txn = ds.read_transaction().await.unwrap().unwrap();
     assert_eq!(txn.transaction_properties.as_deref(), Some(&props));
 }
+
+/// A keyed merge joins its new columns onto the committed rows only, so it is
+/// refused like a computed column, on the dataset and on one fragment.
+#[tokio::test]
+async fn merge_on_a_mem_wal_table_is_refused() {
+    use crate::dataset::mem_wal::DatasetMemWalExt;
+
+    let right = || {
+        let schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("added", DataType::Int64, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![1i64])),
+                Arc::new(Int64Array::from(vec![Some(7i64)])),
+            ],
+        )
+        .unwrap();
+        RecordBatchIterator::new([Ok(batch)], schema)
+    };
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int64,
+        false,
+    )]));
+    let batch =
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(vec![1i64]))]).unwrap();
+    let uri = format!("memory://mem_wal_merge_guard_{}", uuid::Uuid::new_v4());
+    let batches = RecordBatchIterator::new([Ok(batch)], schema);
+    let mut dataset = Dataset::write(batches, &uri, Some(WriteParams::default()))
+        .await
+        .unwrap();
+    dataset
+        .initialize_mem_wal()
+        .unsharded()
+        .execute()
+        .await
+        .unwrap();
+    let version = dataset.manifest.version;
+
+    let mut fragment = dataset.get_fragments().remove(0);
+    let fragment_err = fragment
+        .merge_columns(right(), "id", "id")
+        .await
+        .map(|_| ())
+        .expect_err("a fragment merge must be refused");
+    let dataset_err = dataset
+        .merge(right(), "id", "id")
+        .await
+        .expect_err("a dataset merge must be refused");
+    for err in [fragment_err, dataset_err] {
+        assert!(
+            matches!(err, Error::InvalidInput { .. })
+                && err.to_string().contains("cannot add a computed column"),
+            "unexpected error: {err}"
+        );
+    }
+    assert_eq!(dataset.manifest.version, version);
+    assert!(dataset.schema().field("added").is_none());
+}

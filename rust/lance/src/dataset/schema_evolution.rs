@@ -875,8 +875,8 @@ fn adds_only_nulls(dataset: &Dataset, transforms: &NewColumnTransform) -> Result
     }
 }
 
-/// Refuse an `add_columns` that would leave the MemWAL's rows behind, whether it
-/// names the dataset or one fragment.
+/// Refuse an `add_columns` or a keyed merge that would leave the MemWAL's rows
+/// behind, whether it names the dataset or one fragment.
 ///
 /// A table without a MemWAL is unaffected: its presence is the only thing this
 /// looks at. Having drained the WAL first is not an exemption, because nothing
@@ -885,7 +885,10 @@ fn adds_only_nulls(dataset: &Dataset, transforms: &NewColumnTransform) -> Result
 ///
 /// Takes the decision already made rather than the transform: a reference to it
 /// held across the await would have to be `Sync`, which its boxed reader is not.
-async fn reject_partial_add_on_mem_wal(dataset: &Dataset, only_nulls: bool) -> Result<()> {
+pub(super) async fn reject_partial_add_on_mem_wal(
+    dataset: &Dataset,
+    only_nulls: bool,
+) -> Result<()> {
     if only_nulls {
         return Ok(());
     }
