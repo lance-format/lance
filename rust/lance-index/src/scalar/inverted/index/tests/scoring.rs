@@ -888,7 +888,9 @@ fn rescore_folds_positions_in_term_index_order() {
         "fixture must distinguish folding positions from summing expansions first"
     );
 
-    let freqs = (0..4).map(|term_index| (term_index, 1)).collect::<Vec<_>>();
+    let freqs = (0..4)
+        .map(|term_index| (term_index, 1))
+        .collect::<crate::scalar::inverted::wand::CandidateFreqs>();
     let scored = rescore_partition_candidates(
         PartitionCandidates {
             idf_by_position,
@@ -1628,4 +1630,278 @@ async fn test_score_tie_far_larger_than_the_limit_still_pages() {
     let wide = search_reversed_address_tie(200, 8).await;
     assert_eq!(narrow, vec![1000, 999, 998, 997]);
     assert_eq!(wide[..4], narrow[..]);
+}
+
+#[test]
+fn test_rescore_inline_zero_shrink_and_reused_spilled_exact_shrink() {
+    use crate::scalar::inverted::index::search_candidates::{
+        GroupedExpansionTerms, rescore_candidates_slice_with_memory,
+    };
+    use crate::scalar::inverted::index::tests::PeakTrackingPool;
+    use crate::scalar::inverted::search_memory::FtsSearchMemory;
+    use crate::scalar::inverted::wand::{CandidateFreqs, DocCandidate};
+    use datafusion_execution::memory_pool::MemoryPool;
+
+    const NUM_DOCS: usize = 4096;
+    let scorer = MemBM25Scorer::new(NUM_DOCS as u64, 4, Default::default());
+    let idf_by_position = vec![1.0_f32; 16];
+    let grouped_cases: [(&str, Vec<GroupedExpansionTerms>); 2] = [
+        ("ungrouped", Vec::new()),
+        (
+            "grouped",
+            vec![GroupedExpansionTerms {
+                position: 0,
+                first_term_index: 16,
+                query_weights: vec![1.5_f32].into(),
+                _terms_memory: None,
+            }],
+        ),
+    ];
+
+    for (label, grouped) in &grouped_cases {
+        // (a) Inline 1-term and 2-term candidates incur 0 candidate_memory shrink() calls during rescore.
+        for num_terms in [1usize, 2usize] {
+            let output_pool: Arc<dyn MemoryPool> = Arc::new(
+                datafusion_execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+            );
+            let cand_pool = Arc::new(PeakTrackingPool::new(16 * 1024 * 1024));
+            let cand_pool_dyn: Arc<dyn MemoryPool> = cand_pool.clone();
+            let output_mem = FtsSearchMemory::for_pool(&output_pool).unwrap();
+            let cand_mem = FtsSearchMemory::for_pool(&cand_pool_dyn).unwrap();
+            let cand_res = cand_mem.reservation();
+            let mut candidates: Vec<DocCandidate<DocId>> = Vec::with_capacity(NUM_DOCS);
+            let outer_bytes = candidates.capacity() * std::mem::size_of::<DocCandidate<DocId>>();
+            cand_res.try_grow(outer_bytes).unwrap();
+            for doc in 0..NUM_DOCS {
+                let mut freqs = CandidateFreqs::new();
+                for t in 0..num_terms {
+                    freqs.push((t as u32, 1));
+                }
+                assert!(!freqs.spilled());
+                candidates.push(DocCandidate {
+                    document: DocId::new(doc as u32),
+                    freqs,
+                    doc_length: num_terms as u32,
+                    score: 0.0,
+                });
+            }
+            cand_pool.reset_op_counts();
+            let scored = rescore_candidates_slice_with_memory(
+                &idf_by_position,
+                grouped,
+                candidates,
+                &scorer,
+                Some(&output_mem),
+                Some(&cand_res),
+            )
+            .unwrap();
+            assert_eq!(scored.len(), NUM_DOCS);
+            assert_eq!(
+                cand_pool.shrink_calls(),
+                0,
+                "{label} inline {num_terms}-term rescore must make 0 candidate pool.shrink() calls"
+            );
+            assert_eq!(
+                cand_res.size(),
+                outer_bytes,
+                "{label} outer candidate vector reservation remains until dropped"
+            );
+            drop(scored);
+            drop(cand_res);
+            assert_eq!(output_pool.reserved(), 0);
+            assert_eq!(cand_pool_dyn.reserved(), 0);
+        }
+
+        // (b) Reused spilled slots holding only 1 pair (`spilled() == true`) must
+        // shrink their full retained heap capacity back to 0 frequency bytes.
+        let output_pool: Arc<dyn MemoryPool> = Arc::new(
+            datafusion_execution::memory_pool::GreedyMemoryPool::new(16 * 1024 * 1024),
+        );
+        let cand_pool = Arc::new(PeakTrackingPool::new(16 * 1024 * 1024));
+        let cand_pool_dyn: Arc<dyn MemoryPool> = cand_pool.clone();
+        let output_mem = FtsSearchMemory::for_pool(&output_pool).unwrap();
+        let cand_mem = FtsSearchMemory::for_pool(&cand_pool_dyn).unwrap();
+        let cand_res = cand_mem.reservation();
+        let mut candidates: Vec<DocCandidate<DocId>> = Vec::with_capacity(8);
+        let outer_bytes = candidates.capacity() * std::mem::size_of::<DocCandidate<DocId>>();
+        cand_res.try_grow(outer_bytes).unwrap();
+        let mut total_spilled_bytes = 0usize;
+        for doc in 0..8u32 {
+            // Simulate a slot that spilled to 16 pairs then was cleared and refilled with 1 pair.
+            let mut freqs = CandidateFreqs::new();
+            freqs.reserve_exact(16);
+            freqs.extend((0..16u32).map(|t| (t, 1)));
+            freqs.clear();
+            freqs.push((0, 1));
+            assert!(freqs.spilled());
+            assert_eq!(freqs.len(), 1);
+            assert!(freqs.capacity() >= 16);
+            let heap_bytes = freqs.capacity() * std::mem::size_of::<(u32, u32)>();
+            cand_res.try_grow(heap_bytes).unwrap();
+            total_spilled_bytes += heap_bytes;
+            candidates.push(DocCandidate {
+                document: DocId::new(doc),
+                freqs,
+                doc_length: 1,
+                score: 0.0,
+            });
+        }
+        assert_eq!(cand_res.size(), outer_bytes + total_spilled_bytes);
+        cand_pool.reset_op_counts();
+        let scored = rescore_candidates_slice_with_memory(
+            &idf_by_position,
+            grouped,
+            candidates,
+            &scorer,
+            Some(&output_mem),
+            Some(&cand_res),
+        )
+        .unwrap();
+        assert_eq!(scored.len(), 8);
+        assert_eq!(
+            cand_pool.shrink_calls(),
+            8,
+            "{label} reused spilled slots must each shrink their retained heap bytes"
+        );
+        assert_eq!(
+            cand_res.size(),
+            outer_bytes,
+            "{label} frequency charges must reach 0 while outer candidate reservation remains"
+        );
+        drop(scored);
+        drop(cand_res);
+        assert_eq!(output_pool.reserved(), 0);
+        assert_eq!(cand_pool_dyn.reserved(), 0);
+    }
+
+    // (c) Deterministic mid-rescore immediate-shrink check under a tight shared pool:
+    // Pause synchronously inside `MemoryPool::shrink` on the 1,024th rescored
+    // 4-term candidate (32,768 B freed so far) and verify a concurrent peer can
+    // immediately reserve all 32,768 B mid-rescore (would fail if shrinks were
+    // batched or delayed until end-of-rescore).
+    #[derive(Debug)]
+    struct MidRescorePeerCheckPool {
+        inner: datafusion_execution::memory_pool::GreedyMemoryPool,
+        shrink_count: std::sync::atomic::AtomicUsize,
+        trigger_at: usize,
+        peer_request_bytes: usize,
+        peer_checked: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for MidRescorePeerCheckPool {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            std::fmt::Display::fmt(&self.inner, f)
+        }
+    }
+
+    impl MemoryPool for MidRescorePeerCheckPool {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+
+        fn grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) {
+            self.inner.grow(reservation, additional);
+        }
+
+        fn shrink(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            shrink: usize,
+        ) {
+            self.inner.shrink(reservation, shrink);
+            let n = self.shrink_count.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == self.trigger_at {
+                // Attempt an exact peer allocation mid-rescore using the bytes
+                // freed by the first `trigger_at` rescored candidates.
+                self.inner
+                    .try_grow(reservation, self.peer_request_bytes)
+                    .expect("peer must be able to claim freed bytes mid-rescore");
+                self.inner.shrink(reservation, self.peer_request_bytes);
+                self.peer_checked.store(true, Ordering::SeqCst);
+            }
+        }
+
+        fn try_grow(
+            &self,
+            reservation: &datafusion_execution::memory_pool::MemoryReservation,
+            additional: usize,
+        ) -> datafusion_common::Result<()> {
+            self.inner.try_grow(reservation, additional)
+        }
+
+        fn reserved(&self) -> usize {
+            self.inner.reserved()
+        }
+
+        fn memory_limit(&self) -> datafusion_execution::memory_pool::MemoryLimit {
+            self.inner.memory_limit()
+        }
+
+        fn register(&self, consumer: &datafusion_execution::memory_pool::MemoryConsumer) {
+            self.inner.register(consumer);
+        }
+
+        fn unregister(&self, consumer: &datafusion_execution::memory_pool::MemoryConsumer) {
+            self.inner.unregister(consumer);
+        }
+    }
+
+    const MID_RESCORE_HITS: usize = 1024;
+    let cand_outer_bytes = NUM_DOCS * std::mem::size_of::<DocCandidate<DocId>>();
+    let freq_bytes = NUM_DOCS * 4 * std::mem::size_of::<(u32, u32)>();
+    let output_bytes = NUM_DOCS * std::mem::size_of::<(DocId, f32)>();
+    let mid_freed_bytes = MID_RESCORE_HITS * 4 * std::mem::size_of::<(u32, u32)>();
+    let tight_limit = cand_outer_bytes + freq_bytes + output_bytes;
+    let mid_pool = Arc::new(MidRescorePeerCheckPool {
+        inner: datafusion_execution::memory_pool::GreedyMemoryPool::new(tight_limit),
+        shrink_count: std::sync::atomic::AtomicUsize::new(0),
+        trigger_at: MID_RESCORE_HITS,
+        peer_request_bytes: mid_freed_bytes,
+        peer_checked: std::sync::atomic::AtomicBool::new(false),
+    });
+    let pool: Arc<dyn MemoryPool> = mid_pool.clone();
+    let mem = FtsSearchMemory::for_pool(&pool).unwrap();
+    let cand_res = mem.reservation();
+    let mut candidates: Vec<DocCandidate<DocId>> = Vec::with_capacity(NUM_DOCS);
+    assert_eq!(candidates.capacity(), NUM_DOCS);
+    cand_res.try_grow(cand_outer_bytes + freq_bytes).unwrap();
+    for doc in 0..NUM_DOCS {
+        let mut freqs = CandidateFreqs::new();
+        freqs.reserve_exact(4);
+        freqs.extend((0..4u32).map(|t| (t, 1)));
+        assert!(freqs.spilled());
+        assert_eq!(freqs.capacity(), 4);
+        candidates.push(DocCandidate {
+            document: DocId::new(doc as u32),
+            freqs,
+            doc_length: 4,
+            score: 0.0,
+        });
+    }
+    let scored = rescore_candidates_slice_with_memory(
+        &idf_by_position,
+        &[],
+        candidates,
+        &scorer,
+        Some(&mem),
+        Some(&cand_res),
+    )
+    .unwrap();
+    assert!(
+        mid_pool.peer_checked.load(Ordering::SeqCst),
+        "mid-rescore peer allocation check must have executed at candidate #{MID_RESCORE_HITS}"
+    );
+    assert_eq!(
+        mid_pool.shrink_count.load(Ordering::SeqCst),
+        NUM_DOCS,
+        "every spilled candidate must shrink immediately during rescore"
+    );
+    assert_eq!(cand_res.size(), cand_outer_bytes);
+    drop(scored);
+    drop(cand_res);
+    assert_eq!(pool.reserved(), 0);
 }

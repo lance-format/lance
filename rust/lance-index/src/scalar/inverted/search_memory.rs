@@ -519,19 +519,78 @@ pub fn reserve_vec<T>(
     Ok(())
 }
 
+/// Release bytes from a stage reservation, skipping zero-byte shrinks because
+/// DataFusion's `MemoryReservation::shrink(0)` still calls `pool.shrink()`.
+#[inline]
+pub(super) fn shrink_bytes(reservation: Option<&MemoryReservation>, bytes: usize) {
+    if let Some(reservation) = reservation
+        && bytes != 0
+    {
+        reservation.shrink(bytes);
+    }
+}
+
+/// Release bytes from a stage reservation, clamped to its current size and
+/// skipping zero-byte shrinks.
+#[inline]
+pub(super) fn shrink_bytes_clamped(reservation: Option<&MemoryReservation>, bytes: usize) {
+    if let Some(reservation) = reservation
+        && bytes != 0
+    {
+        let actual = bytes.min(reservation.size());
+        if actual != 0 {
+            reservation.shrink(actual);
+        }
+    }
+}
+
+/// Heap-allocated bytes currently retained by a [`smallvec::SmallVec`].
+///
+/// Checks `spilled()` rather than `len()` so a spilled buffer that was cleared
+/// and refilled with inline-count items still reports its retained heap bytes.
+#[inline]
+pub(super) fn smallvec_heap_bytes<A: smallvec::Array>(items: &smallvec::SmallVec<A>) -> usize {
+    if items.spilled() {
+        items.capacity().saturating_mul(size_of::<A::Item>())
+    } else {
+        0
+    }
+}
+
+/// Next retained buffer capacity used by `reserve_smallvec` and frequency-slot
+/// capacity prediction (single source of truth).
+#[inline]
+pub(super) fn next_smallvec_capacity(len: usize, capacity: usize, additional: usize) -> usize {
+    let required = len.saturating_add(additional);
+    if required <= capacity {
+        capacity
+    } else {
+        required.max(capacity.saturating_mul(2))
+    }
+}
+
 pub(super) fn reserve_smallvec<A: smallvec::Array>(
     items: &mut smallvec::SmallVec<A>,
     additional: usize,
     reservation: Option<&MemoryReservation>,
 ) -> Result<()> {
     if let Some(reservation) = reservation {
-        let required = items.len().saturating_add(additional);
+        let len = items.len();
         let capacity = items.capacity();
-        if required > capacity {
-            let next = required.max(capacity.saturating_mul(2));
+        let next = next_smallvec_capacity(len, capacity, additional);
+        if next > capacity {
             let retained = if items.spilled() { capacity } else { 0 };
-            reserve_bytes(Some(reservation), (next - retained) * size_of::<A::Item>())?;
-            items.reserve_exact(next - items.len());
+            reserve_bytes(
+                Some(reservation),
+                (next - retained).saturating_mul(size_of::<A::Item>()),
+            )?;
+            items.reserve_exact(next - len);
+            if items.capacity() > next {
+                reserve_bytes(
+                    Some(reservation),
+                    (items.capacity() - next).saturating_mul(size_of::<A::Item>()),
+                )?;
+            }
         }
     }
     Ok(())

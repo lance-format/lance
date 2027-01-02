@@ -23,10 +23,14 @@ use smallvec::SmallVec;
 use crate::scalar::inverted::FtsSearchMemory;
 use crate::scalar::inverted::builder::ScoredDoc;
 use crate::scalar::inverted::query::{FtsSearchAfter, normalize_fts_score};
-use crate::scalar::inverted::search_memory::{next_reserved_capacity, reserve_heap, reserve_vec};
+use crate::scalar::inverted::search_memory::{
+    next_reserved_capacity, next_smallvec_capacity, reserve_heap, reserve_smallvec, reserve_vec,
+    shrink_bytes, shrink_bytes_clamped, smallvec_heap_bytes,
+};
 
+use super::CandidateFreqs;
 use super::bounds::CompetitiveFloorMode;
-use super::doc_source::DocCandidate;
+use super::doc_source::{CANDIDATE_FREQS_INLINE, DocCandidate};
 
 /// Maximum cutoff-tier tie entries buffered in [`DeferredTieSidecar`] before
 /// transitioning the local WAND search into Overflow-to-Exclusive mode.
@@ -199,6 +203,9 @@ struct HeapCandidate {
     frequency_slot: u32,
 }
 
+#[cfg(test)]
+pub(super) const HEAP_CANDIDATE_SIZE: usize = std::mem::size_of::<Reverse<HeapCandidate>>();
+
 impl Ord for HeapCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
         self.document
@@ -227,10 +234,10 @@ impl PartialEq for HeapCandidate {
 impl Eq for HeapCandidate {}
 
 /// Reusable (term, freq) storage for live heap candidates. Replacing the k-th
-/// result reuses its slot and retained `Vec` capacity, so memory stays bounded
+/// result reuses its slot and retained heap capacity, so memory stays bounded
 /// by the live top-k rather than every historical heap admission.
 struct FrequencySlots {
-    slots: Vec<Vec<(u32, u32)>>,
+    slots: Vec<CandidateFreqs>,
 }
 
 impl FrequencySlots {
@@ -238,6 +245,16 @@ impl FrequencySlots {
         Self {
             slots: Vec::with_capacity(capacity),
         }
+    }
+
+    fn collect_exact_uncharged(pairs: impl Iterator<Item = (u32, u32)>) -> CandidateFreqs {
+        let mut slot = CandidateFreqs::new();
+        let (lower, upper) = pairs.size_hint();
+        if upper == Some(lower) && lower > slot.inline_size() {
+            slot.reserve_exact(lower);
+        }
+        slot.extend(pairs);
+        slot
     }
 
     fn push(
@@ -254,11 +271,16 @@ impl FrequencySlots {
         })?;
         reserve_vec(&mut self.slots, 1, slots)?;
         let slot_frequencies = if frequencies.is_some() {
-            let mut slot_frequencies = Vec::new();
-            Self::fill(&mut slot_frequencies, pairs, frequencies)?;
+            let mut slot_frequencies = CandidateFreqs::new();
+            if let Err(err) = Self::fill(&mut slot_frequencies, pairs, frequencies) {
+                let charged = smallvec_heap_bytes(&slot_frequencies);
+                drop(slot_frequencies);
+                shrink_bytes(frequencies, charged);
+                return Err(err);
+            }
             slot_frequencies
         } else {
-            pairs.collect()
+            Self::collect_exact_uncharged(pairs)
         };
         self.slots.push(slot_frequencies);
         Ok(slot)
@@ -277,11 +299,11 @@ impl FrequencySlots {
             ))
         })?;
         reserve_vec(&mut self.slots, 1, slots)?;
-        let mut slot_frequencies = Vec::new();
+        let mut slot_frequencies = CandidateFreqs::new();
         if !pairs.is_empty() {
             if frequencies.is_some() {
-                reserve_vec(&mut slot_frequencies, pairs.len(), frequencies)?;
-            } else {
+                reserve_smallvec(&mut slot_frequencies, pairs.len(), frequencies)?;
+            } else if pairs.len() > slot_frequencies.inline_size() {
                 slot_frequencies.reserve_exact(pairs.len());
             }
             slot_frequencies.extend_from_slice(pairs);
@@ -296,11 +318,9 @@ impl FrequencySlots {
         if self.slots.len() == expected_slot as usize + 1
             && let Some(popped) = self.slots.pop()
         {
-            let freed_freq_bytes = popped.capacity().saturating_mul(size_of::<(u32, u32)>());
+            let freed_freq_bytes = smallvec_heap_bytes(&popped);
             drop(popped);
-            if let Some(reservation) = frequencies {
-                reservation.shrink(freed_freq_bytes.min(reservation.size()));
-            }
+            shrink_bytes_clamped(frequencies, freed_freq_bytes);
         }
     }
 
@@ -317,7 +337,14 @@ impl FrequencySlots {
             ))
         })?;
         slot.clear();
-        Self::fill(slot, pairs, reservation)
+        if let Err(err) = Self::fill(slot, pairs, reservation) {
+            let old = std::mem::take(slot);
+            let freed = smallvec_heap_bytes(&old);
+            drop(old);
+            shrink_bytes_clamped(reservation, freed);
+            return Err(err);
+        }
+        Ok(())
     }
 
     fn replace_slice(
@@ -332,26 +359,25 @@ impl FrequencySlots {
                 "FTS top-k frequency slot {slot} is out of bounds for {num_slots} slots"
             ))
         })?;
-        let target_cap = fresh_vec_capacity(pairs.len(), reservation.is_some());
-        if slot.capacity() == target_cap {
+        let target_heap_cap = fresh_slot_heap_capacity(pairs.len(), reservation.is_some());
+        let current_heap_cap = if slot.spilled() { slot.capacity() } else { 0 };
+        if current_heap_cap == target_heap_cap {
             slot.clear();
             slot.extend_from_slice(pairs);
             return Ok(());
         }
-        // Normalize retained capacity to match a freshly allocated slot for
-        // `pairs.len()`, eliminating mixed-width capacity hysteresis across
+        // Normalize retained heap capacity to match a freshly allocated slot
+        // for `pairs.len()`, eliminating mixed-width capacity hysteresis across
         // obsolete-tier recycling (Case 3a) and subsequent sidecar eviction
         // (Case 3b).
         let old = std::mem::take(slot);
-        let old_bytes = old.capacity().saturating_mul(size_of::<(u32, u32)>());
+        let old_bytes = smallvec_heap_bytes(&old);
         drop(old);
-        if let Some(reservation) = reservation {
-            reservation.shrink(old_bytes.min(reservation.size()));
-        }
+        shrink_bytes_clamped(reservation, old_bytes);
         if !pairs.is_empty() {
             if reservation.is_some() {
-                reserve_vec(slot, pairs.len(), reservation)?;
-            } else {
+                reserve_smallvec(slot, pairs.len(), reservation)?;
+            } else if pairs.len() > slot.inline_size() {
                 slot.reserve_exact(pairs.len());
             }
             slot.extend_from_slice(pairs);
@@ -360,22 +386,26 @@ impl FrequencySlots {
     }
 
     fn fill(
-        slot: &mut Vec<(u32, u32)>,
+        slot: &mut CandidateFreqs,
         pairs: impl Iterator<Item = (u32, u32)>,
         reservation: Option<&MemoryReservation>,
     ) -> Result<()> {
         if reservation.is_none() {
+            let (lower, upper) = pairs.size_hint();
+            if upper == Some(lower) && lower > slot.capacity() {
+                slot.reserve_exact(lower - slot.len());
+            }
             slot.extend(pairs);
         } else {
             for pair in pairs {
-                reserve_vec(slot, 1, reservation)?;
+                reserve_smallvec(slot, 1, reservation)?;
                 slot.push(pair);
             }
         }
         Ok(())
     }
 
-    fn take(&mut self, slot: u32) -> Result<Vec<(u32, u32)>> {
+    fn take(&mut self, slot: u32) -> Result<CandidateFreqs> {
         let num_slots = self.slots.len();
         self.slots
             .get_mut(slot as usize)
@@ -403,6 +433,17 @@ fn fresh_vec_capacity(len: usize, charged: bool) -> usize {
         0
     } else if charged {
         next_reserved_capacity(0, 0, len)
+    } else {
+        len
+    }
+}
+
+#[inline]
+fn fresh_slot_heap_capacity(len: usize, charged: bool) -> usize {
+    if len <= CANDIDATE_FREQS_INLINE {
+        0
+    } else if charged {
+        next_smallvec_capacity(0, CANDIDATE_FREQS_INLINE, len)
     } else {
         len
     }
@@ -499,7 +540,7 @@ impl<'a> TopKCollector<'a> {
             .slots
             .capacity()
             .saturating_sub(self.limit)
-            .saturating_mul(size_of::<Vec<(u32, u32)>>());
+            .saturating_mul(size_of::<CandidateFreqs>());
         entries_bytes
             .saturating_add(extra_outer_slots)
             .saturating_add(sidecar.per_entry_bytes)
@@ -533,7 +574,7 @@ impl<'a> TopKCollector<'a> {
         let next_extra = next_slots_cap.saturating_sub(self.limit);
         let outer_slots_growth = next_extra
             .saturating_sub(cur_extra)
-            .saturating_mul(size_of::<Vec<(u32, u32)>>());
+            .saturating_mul(size_of::<CandidateFreqs>());
 
         let projected = current_bytes
             .saturating_add(entries_growth)
@@ -578,8 +619,7 @@ impl<'a> TopKCollector<'a> {
             let slot = entry.frequency_slot;
             if let Some(slot_vec) = self.frequency_slots.slots.get_mut(slot as usize) {
                 let freed = std::mem::take(slot_vec);
-                freed_freq_bytes = freed_freq_bytes
-                    .saturating_add(freed.capacity().saturating_mul(size_of::<(u32, u32)>()));
+                freed_freq_bytes = freed_freq_bytes.saturating_add(smallvec_heap_bytes(&freed));
                 drop(freed);
             }
         }
@@ -627,17 +667,13 @@ impl<'a> TopKCollector<'a> {
         let new_slots_cap = self.frequency_slots.slots.capacity();
         let freed_outer_bytes = old_slots_cap
             .saturating_sub(new_slots_cap)
-            .saturating_mul(size_of::<Vec<(u32, u32)>>());
+            .saturating_mul(size_of::<CandidateFreqs>());
 
-        if let Some(results) = self.results {
-            results.shrink(freed_freq_bytes.min(results.size()));
-        }
-        if let Some(scratch) = self.scratch.as_ref() {
-            let freed_scratch = entries_cap_bytes
-                .saturating_add(freed_coord_bytes)
-                .saturating_add(freed_outer_bytes);
-            scratch.shrink(freed_scratch.min(scratch.size()));
-        }
+        shrink_bytes_clamped(self.results, freed_freq_bytes);
+        let freed_scratch = entries_cap_bytes
+            .saturating_add(freed_coord_bytes)
+            .saturating_add(freed_outer_bytes);
+        shrink_bytes_clamped(self.scratch.as_ref(), freed_scratch);
     }
 
     fn fill_doc_coordinates(&self, doc_index: &mut Vec<u32>, posting_doc_id: u64) -> Result<()> {
@@ -727,13 +763,13 @@ impl<'a> TopKCollector<'a> {
         // Case 0: heap not yet full.
         if self.heap.len() < self.limit {
             reserve_heap(&mut self.heap, self.scratch.as_ref())?;
+            self.fill_doc_coordinates(&mut doc.doc_index, posting_doc_id)?;
             let collected_pairs: SmallVec<[(u32, u32); 16]> = pairs.collect();
             let frequency_slot = self.frequency_slots.push_slice(
                 &collected_pairs,
                 self.scratch.as_ref(),
                 self.results,
             )?;
-            self.fill_doc_coordinates(&mut doc.doc_index, posting_doc_id)?;
             self.heap.push(Reverse(HeapCandidate {
                 document: doc,
                 tie_key,
@@ -771,7 +807,7 @@ impl<'a> TopKCollector<'a> {
                 }
                 let collected_pairs: SmallVec<[(u32, u32); 16]> = pairs.collect();
                 let added_entry_bytes =
-                    fresh_vec_capacity(collected_pairs.len(), self.results.is_some())
+                    fresh_slot_heap_capacity(collected_pairs.len(), self.results.is_some())
                         .saturating_mul(size_of::<(u32, u32)>())
                         .saturating_add(
                             fresh_vec_capacity(coord_len, self.scratch.is_some())
@@ -805,8 +841,7 @@ impl<'a> TopKCollector<'a> {
                     .frequency_slots
                     .slots
                     .get(frequency_slot as usize)
-                    .map_or(0, Vec::capacity)
-                    .saturating_mul(size_of::<(u32, u32)>())
+                    .map_or(0, smallvec_heap_bytes)
                     .saturating_add(doc.doc_index.capacity().saturating_mul(size_of::<u32>()));
                 {
                     let sidecar = self.deferred_tie.as_mut().unwrap();
@@ -903,8 +938,7 @@ impl<'a> TopKCollector<'a> {
                         .frequency_slots
                         .slots
                         .get(evicted.frequency_slot as usize)
-                        .map_or(0, Vec::capacity)
-                        .saturating_mul(size_of::<(u32, u32)>())
+                        .map_or(0, smallvec_heap_bytes)
                         .saturating_add(
                             evicted
                                 .document
@@ -1056,25 +1090,19 @@ impl<'a> TopKCollector<'a> {
                     "FTS top-k heap entry disappeared during replacement",
                 ));
             };
-            self.frequency_slots
-                .replace(evicted.frequency_slot, pairs, self.results)?;
             doc.doc_index = evicted.document.doc_index;
             doc.doc_index.clear();
+            self.fill_doc_coordinates(&mut doc.doc_index, posting_doc_id)?;
+            self.frequency_slots
+                .replace(evicted.frequency_slot, pairs, self.results)?;
             evicted.frequency_slot
         } else {
             reserve_heap(&mut self.heap, self.scratch.as_ref())?;
+            self.fill_doc_coordinates(&mut doc.doc_index, posting_doc_id)?;
             self.frequency_slots
                 .push(pairs, self.scratch.as_ref(), self.results)?
         };
 
-        if !self.tiebreak_coordinates.is_empty() {
-            reserve_vec(
-                &mut doc.doc_index,
-                self.tiebreak_coordinates.len(),
-                self.scratch.as_ref(),
-            )?;
-            doc.doc_index.extend(coordinates());
-        }
         self.heap.push(Reverse(HeapCandidate {
             document: doc,
             tie_key,
@@ -1340,11 +1368,9 @@ impl<'a> TopKCollector<'a> {
                 && entry.document.score.0.total_cmp(&overflow_tier) != Ordering::Greater
             {
                 let skipped = frequency_slots.take(entry.frequency_slot)?;
-                let skipped_bytes = skipped.capacity().saturating_mul(size_of::<(u32, u32)>());
+                let skipped_bytes = smallvec_heap_bytes(&skipped);
                 drop(skipped);
-                if let Some(results) = results {
-                    results.shrink(skipped_bytes.min(results.size()));
-                }
+                shrink_bytes_clamped(results, skipped_bytes);
                 continue;
             }
             candidates.push(DocCandidate {

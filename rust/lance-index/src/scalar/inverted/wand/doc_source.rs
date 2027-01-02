@@ -12,11 +12,25 @@ use lance_select::RowAddrMask;
 use crate::scalar::inverted::documents::{DocId, DocLengths, DocVisibility};
 use crate::scalar::inverted::{DocInfo, DocSet};
 
+/// Number of `(term_index, freq)` pairs stored inline in [`CandidateFreqs`].
+///
+/// With `smallvec`'s `union` feature enabled, two `(u32, u32)` pairs occupy
+/// 24 bytes — identical to `Vec<(u32, u32)>` — eliminating per-document heap
+/// allocations and memory-pool reservations for 1–2 matched terms while
+/// spilling seamlessly for 3+ matched terms.
+pub(in crate::scalar::inverted) const CANDIDATE_FREQS_INLINE: usize = 2;
+
+/// Inline storage for a candidate's `(term_index, freq)` pairs.
+pub type CandidateFreqs = smallvec::SmallVec<[(u32, u32); CANDIDATE_FREQS_INLINE]>;
+
+const _: () =
+    assert!(std::mem::size_of::<CandidateFreqs>() == std::mem::size_of::<Vec<(u32, u32)>>());
+
 #[derive(Debug)]
 pub struct DocCandidate<C> {
     pub document: C,
     /// (term_index, freq)
-    pub freqs: Vec<(u32, u32)>,
+    pub freqs: CandidateFreqs,
     pub doc_length: u32,
     /// The score that ranked the document, so tests can compare paths bit
     /// for bit.
