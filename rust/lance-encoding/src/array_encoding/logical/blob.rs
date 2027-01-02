@@ -28,7 +28,7 @@ use crate::{
         DecodeArrayTask, FilterExpression, MessageType, NextDecodeTask, PriorityRange,
         ScheduledScanLine, SchedulerContext,
     },
-    decoder::{DecoderReady, FieldScheduler, LogicalPageDecoder, SchedulingJob},
+    decoder::{DecoderReady, DrainLimit, FieldScheduler, LogicalPageDecoder, SchedulingJob},
     encoder::{EncodeTask, FieldEncoder, OutOfLineBuffers},
     format::pb::{Blob, ColumnEncoding, column_encoding},
     repdef::RepDefBuilder,
@@ -156,6 +156,164 @@ impl FieldScheduler for BlobFieldScheduler {
     ) -> BoxFuture<'a, Result<()>> {
         self.descriptions_scheduler.initialize(filter, context)
     }
+}
+
+/// A field scheduler for the descriptions of a 2.0 blob column
+///
+/// The 2.0 blob encoder stores a null value as the description `(1, 0)` and writes
+/// no validity for the descriptions struct.  Later file versions return a null
+/// description for a null value.  This scheduler marks those descriptions as null
+/// so that readers (and filters such as `IS NULL`) see the same nulls in every
+/// file version.
+#[derive(Debug)]
+pub struct BlobDescriptionsFieldScheduler {
+    inner: Arc<dyn FieldScheduler>,
+}
+
+impl BlobDescriptionsFieldScheduler {
+    pub fn new(inner: Arc<dyn FieldScheduler>) -> Self {
+        Self { inner }
+    }
+}
+
+#[derive(Debug)]
+struct BlobDescriptionsSchedulingJob<'a> {
+    inner: Box<dyn SchedulingJob + 'a>,
+}
+
+impl SchedulingJob for BlobDescriptionsSchedulingJob<'_> {
+    fn schedule_next(
+        &mut self,
+        context: &mut SchedulerContext,
+        priority: &dyn PriorityRange,
+    ) -> Result<ScheduledScanLine> {
+        let inner_scan = self.inner.schedule_next(context, priority)?;
+        let decoders = inner_scan
+            .decoders
+            .into_iter()
+            .map(|message| {
+                let decoder = message.into_array();
+                MessageType::DecoderReady(DecoderReady {
+                    path: decoder.path,
+                    decoder: Box::new(BlobDescriptionsDecoder {
+                        inner: decoder.decoder,
+                    }),
+                })
+            })
+            .collect();
+        Ok(ScheduledScanLine {
+            decoders,
+            rows_scheduled: inner_scan.rows_scheduled,
+        })
+    }
+
+    fn num_rows(&self) -> u64 {
+        self.inner.num_rows()
+    }
+}
+
+impl FieldScheduler for BlobDescriptionsFieldScheduler {
+    fn schedule_ranges<'a>(
+        &'a self,
+        ranges: &[std::ops::Range<u64>],
+        filter: &FilterExpression,
+    ) -> Result<Box<dyn SchedulingJob + 'a>> {
+        let inner = self.inner.schedule_ranges(ranges, filter)?;
+        Ok(Box::new(BlobDescriptionsSchedulingJob { inner }))
+    }
+
+    fn num_rows(&self) -> u64 {
+        self.inner.num_rows()
+    }
+
+    fn initialize<'a>(
+        &'a self,
+        filter: &'a FilterExpression,
+        context: &'a SchedulerContext,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.inner.initialize(filter, context)
+    }
+}
+
+#[derive(Debug)]
+struct BlobDescriptionsDecoder {
+    inner: Box<dyn LogicalPageDecoder>,
+}
+
+impl LogicalPageDecoder for BlobDescriptionsDecoder {
+    fn wait_for_loaded(&mut self, loaded_need: u64) -> BoxFuture<'_, Result<()>> {
+        self.inner.wait_for_loaded(loaded_need)
+    }
+
+    fn rows_loaded(&self) -> u64 {
+        self.inner.rows_loaded()
+    }
+
+    fn num_rows(&self) -> u64 {
+        self.inner.num_rows()
+    }
+
+    fn rows_drained(&self) -> u64 {
+        self.inner.rows_drained()
+    }
+
+    fn drain(&mut self, num_rows: u64) -> Result<NextDecodeTask> {
+        let inner = self.inner.drain(num_rows)?;
+        Ok(NextDecodeTask {
+            num_rows: inner.num_rows,
+            task: Box::new(BlobDescriptionsDecodeTask { inner: inner.task }),
+        })
+    }
+
+    fn max_rows_to_drain(&self, num_rows: u64, byte_budget: u64) -> Result<DrainLimit> {
+        self.inner.max_rows_to_drain(num_rows, byte_budget)
+    }
+
+    fn data_type(&self) -> &DataType {
+        self.inner.data_type()
+    }
+}
+
+struct BlobDescriptionsDecodeTask {
+    inner: Box<dyn DecodeArrayTask>,
+}
+
+impl DecodeArrayTask for BlobDescriptionsDecodeTask {
+    fn decode(self: Box<Self>) -> Result<(ArrayRef, u64)> {
+        let (array, data_size) = self.inner.decode()?;
+        Ok((null_blob_descriptions(array)?, data_size))
+    }
+}
+
+/// Marks the `(1, 0)` descriptions that the 2.0 blob encoder writes for nulls as null
+fn null_blob_descriptions(array: ArrayRef) -> Result<ArrayRef> {
+    let Some(descriptions) = array.as_struct_opt() else {
+        return Err(Error::internal(format!(
+            "Expected blob descriptions to be a struct but got {}",
+            array.data_type()
+        )));
+    };
+    let (Some(positions), Some(sizes)) = (
+        descriptions.column(0).as_primitive_opt::<UInt64Type>(),
+        descriptions.column(1).as_primitive_opt::<UInt64Type>(),
+    ) else {
+        return Err(Error::internal(format!(
+            "Expected blob descriptions of two u64 columns but got {}",
+            array.data_type()
+        )));
+    };
+    let valid = positions
+        .values()
+        .iter()
+        .zip(sizes.values().iter())
+        .map(|(position, size)| *position != 1 || *size != 0)
+        .collect::<BooleanBuffer>();
+    if valid.count_set_bits() == valid.len() {
+        return Ok(array);
+    }
+    let nulls = NullBuffer::union(descriptions.nulls(), Some(&NullBuffer::new(valid)));
+    let (fields, columns, _) = descriptions.clone().into_parts();
+    Ok(Arc::new(StructArray::try_new(fields, columns, nulls)?))
 }
 
 struct DeferredBlobDescriptions {
