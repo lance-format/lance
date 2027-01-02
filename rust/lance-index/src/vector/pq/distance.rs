@@ -9,7 +9,7 @@ use lance_linalg::distance::{
     Dot, L2, dot::DotPrepared, dot_distance_batch_into, l2::L2Prepared, l2_distance_batch_into,
 };
 use lance_linalg::simd::dist_table::{
-    sum_4bit_dist_table_f32_row, sum_4bit_dist_table_f32_rows, sum_4bit_dist_table_f32_transposed,
+    sum_4bit_dist_table_f32_row, sum_4bit_dist_table_f32_transposed,
 };
 
 /// Build a Distance Table from the query to each PQ centroid
@@ -347,26 +347,6 @@ pub(super) fn compute_pq_distance_8bit_rows(
 pub(super) fn compute_pq_distance_4bit_row(distance_table: &[f32], code: &[u8], id: usize) -> f32 {
     let code_len = distance_table.len() / 32;
     sum_4bit_dist_table_f32_row(code.len() / code_len, code_len, code, distance_table, id)
-}
-
-/// Exact 4-bit PQ distances of rows `ids` over column-major codes, writing the
-/// distance of `ids[i]` to `distances[i]`, bit-identical to
-/// [`compute_pq_distance_4bit_row`].
-pub(super) fn compute_pq_distance_4bit_rows(
-    distance_table: &[f32],
-    code: &[u8],
-    ids: &[u32],
-    distances: &mut [f32],
-) {
-    let code_len = distance_table.len() / 32;
-    sum_4bit_dist_table_f32_rows(
-        code.len() / code_len,
-        code_len,
-        code,
-        distance_table,
-        ids,
-        distances,
-    );
 }
 
 /// A 4-bit PQ distance table quantized to `u8` lookup entries.
