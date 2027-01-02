@@ -30,6 +30,23 @@ fn table_version(version: u64, meta: ObjectMeta) -> TableVersion {
     }
 }
 
+/// Reject duplicate logical versions in an ordered page, including its lookahead.
+fn validate_version_page(versions: &[TableVersion]) -> Result<()> {
+    if let Some(pair) = versions
+        .windows(2)
+        .find(|pair| pair[0].version == pair[1].version)
+    {
+        return Err(NamespaceError::Internal {
+            message: format!(
+                "Multiple manifests for version {}: '{}' and '{}'",
+                pair[0].version, pair[0].manifest_path, pair[1].manifest_path
+            ),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 /// Inputs for resolving an already-published `create_table_version` target.
 pub(super) struct ExistingTableVersionResolve<'a> {
     pub(super) staging_path: &'a Path,
@@ -513,18 +530,7 @@ impl DirectoryNamespace {
         if let Some(keep) = keep {
             versions.truncate(keep);
         }
-        if let Some(pair) = versions
-            .windows(2)
-            .find(|pair| pair[0].version == pair[1].version)
-        {
-            return Err(NamespaceError::Internal {
-                message: format!(
-                    "Multiple manifests for version {}: '{}' and '{}'",
-                    pair[0].version, pair[0].manifest_path, pair[1].manifest_path
-                ),
-            }
-            .into());
-        }
+        validate_version_page(&versions)?;
         let page_token = if let Some(limit) = limit
             && versions.len() > limit
         {
@@ -593,6 +599,7 @@ impl DirectoryNamespace {
                 before.map(|v| v as u64),
             )
             .await?;
+        validate_version_page(&versions)?;
         let page_token = if let Some(limit) = limit
             && versions.len() > limit
         {
@@ -870,6 +877,49 @@ fn parse_version_page_token(page_token: Option<&str>) -> Result<Option<i64>> {
 mod tests {
     use super::*;
     use rstest::rstest;
+
+    #[rstest]
+    #[case::empty(&[], None)]
+    #[case::single(&[1], None)]
+    #[case::ascending(&[1, 2, 3], None)]
+    #[case::descending(&[3, 2, 1], None)]
+    #[case::duplicate_ascending(&[1, 2, 2, 3], Some(2))]
+    #[case::duplicate_descending(&[3, 2, 2, 1], Some(2))]
+    #[case::duplicate_only(&[2, 2], Some(2))]
+    fn test_validate_version_page(
+        #[case] version_numbers: &[u64],
+        #[case] duplicate_version: Option<u64>,
+    ) {
+        let table = Path::from("table.lance");
+        let versions: Vec<_> = version_numbers
+            .iter()
+            .enumerate()
+            .map(|(index, &version)| {
+                let scheme = [ManifestNamingScheme::V1, ManifestNamingScheme::V2][index % 2];
+                TableVersion {
+                    version: version as i64,
+                    manifest_path: scheme.manifest_path(&table, version).to_string(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let result = validate_version_page(&versions);
+        if let Some(version) = duplicate_version {
+            let err = result.unwrap_err();
+            let lance_core::Error::Namespace { source, .. } = err else {
+                panic!("expected Namespace error, got: {err:?}");
+            };
+            let err = source.downcast_ref::<NamespaceError>().unwrap();
+            assert!(matches!(err, NamespaceError::Internal { .. }));
+            let message = err.to_string();
+            assert!(message.contains(&format!("Multiple manifests for version {version}")));
+            for scheme in [ManifestNamingScheme::V1, ManifestNamingScheme::V2] {
+                assert!(message.contains(scheme.manifest_path(&table, version).as_ref()));
+            }
+        } else {
+            result.unwrap();
+        }
+    }
 
     #[rstest]
     #[case::already_absent("v1.manifest", Some("v2.manifest"), None)]

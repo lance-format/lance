@@ -370,6 +370,50 @@ async fn test_descending_pages_across_manifest_layouts(
     }
 }
 
+#[rstest]
+#[case::unordered_unbounded(false, &[1, 2, 3], None, None)]
+#[case::ordered_unbounded(true, &[1, 2, 3], None, None)]
+#[case::unordered_large_page(false, &[1, 2, 3], Some(10), None)]
+#[case::ordered_large_page(true, &[1, 2, 3], Some(10), None)]
+#[case::unordered_page_boundary(false, &[1, 2, 3], Some(2), None)]
+#[case::unordered_continuation(false, &[1, 2, 3], Some(1), Some("3"))]
+#[case::unordered_duplicate_only(false, &[2], Some(1), None)]
+#[case::ordered_duplicate_only(true, &[2], Some(1), None)]
+#[tokio::test]
+async fn test_descending_pages_reject_duplicate_manifests(
+    #[case] is_ordered: bool,
+    #[case] versions: &[u64],
+    #[case] limit: Option<i32>,
+    #[case] page_token: Option<&str>,
+) {
+    let mut ns = DirectoryNamespaceBuilder::new("memory://")
+        .manifest_enabled(false)
+        .build()
+        .await
+        .unwrap();
+    Arc::make_mut(&mut ns.storage).list_is_lexically_ordered = is_ordered;
+    let table = ns.table_path("events");
+    for &version in versions {
+        ns.storage
+            .put(&V2.manifest_path(&table, version), b"m")
+            .await
+            .unwrap();
+    }
+    let v1_path = V1.manifest_path(&table, 2);
+    let v2_path = V2.manifest_path(&table, 2);
+    ns.storage.put(&v1_path, b"m").await.unwrap();
+
+    let err = ns
+        .list_descending_version_page(&ns.table_open_uri("events"), limit, page_token)
+        .await
+        .unwrap_err();
+    let message = err.to_string();
+    assert!(message.contains("Multiple manifests for version 2"));
+    assert!(message.contains(v1_path.as_ref()));
+    assert!(message.contains(v2_path.as_ref()));
+    assert_eq!(mutation_error_code(err), ErrorCode::Internal);
+}
+
 #[tokio::test]
 async fn test_list_table_versions_pagination_mixed_manifests_and_cleanup() {
     use lance_namespace::models::VersionRange;
@@ -1157,7 +1201,7 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
         0
     );
 
-    // V1+V2 duplicate version inside the sought window triggers fallback.
+    // V1+V2 duplicate version inside the sought window triggers fallback and an error.
     let dup = ns.table_path("dup");
     for v in 1..=200u64 {
         ns.storage
@@ -1171,7 +1215,7 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
         .unwrap();
     let list_before = list_calls.load(Ordering::SeqCst);
     let offset_before = offset_calls.load(Ordering::SeqCst);
-    let dup_page = ns
+    let err = ns
         .list_table_versions(ListTableVersionsRequest {
             id: Some(vec!["dup".into()]),
             descending: Some(true),
@@ -1180,15 +1224,12 @@ async fn test_descending_s3_pagination_parity_and_fallbacks() {
             ..Default::default()
         })
         .await
-        .unwrap();
-    assert_eq!(
-        dup_page
-            .versions
-            .iter()
-            .filter(|v| v.version == 140)
-            .count(),
-        2
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Multiple manifests for version 140")
     );
+    assert_eq!(mutation_error_code(err), ErrorCode::Internal);
     assert_eq!(list_calls.load(Ordering::SeqCst) - list_before, 1);
     assert_eq!(offset_calls.load(Ordering::SeqCst) - offset_before, 1);
 
