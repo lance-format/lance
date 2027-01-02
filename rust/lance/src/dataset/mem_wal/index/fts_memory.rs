@@ -337,6 +337,7 @@ pub struct TokenizerMemoryProfile {
     pub(super) max_ngram_length: usize,
     pub(super) jieba_max_word_chars: Option<usize>,
     pub(super) jieba_dict_disk_bytes: Option<usize>,
+    pub(super) config_bytes: Option<usize>,
 }
 
 #[derive(Deserialize, Default)]
@@ -347,6 +348,7 @@ struct JiebaConfigPeek {
 
 impl TokenizerMemoryProfile {
     pub fn from_params(params: &InvertedIndexParams) -> Self {
+        let config_bytes = params.build_configuration_bytes().ok();
         let json = serde_json::to_value(params).ok();
         let is_json = json
             .as_ref()
@@ -401,6 +403,7 @@ impl TokenizerMemoryProfile {
             max_ngram_length,
             jieba_max_word_chars,
             jieba_dict_disk_bytes,
+            config_bytes,
         }
     }
 
@@ -408,29 +411,41 @@ impl TokenizerMemoryProfile {
         self.base_tokenizer == "jieba" || self.base_tokenizer.starts_with("jieba/")
     }
 
-    /// Conservative upper bound on heap bytes retained by constructing and
-    /// holding a query-local `FtsMemIndex` analyzer (e.g., Jieba/Lindera/ICU
-    /// dictionaries plus tokenizer template and pool state).
-    pub fn analyzer_build_bytes(&self) -> Result<usize> {
-        let base = 16 * 1024usize;
-        let dict_bytes = if self.base_tokenizer == "jieba" {
+    /// Conservative upper bound on heap bytes retained by dictionary-backed
+    /// tokenizers (`jieba`, `lindera`, `icu`), excluding base configuration
+    /// and custom stop-word storage covered by
+    /// `InvertedIndexParams::build_configuration_bytes`.
+    fn analyzer_dict_bytes(&self) -> Result<usize> {
+        if self.base_tokenizer == "jieba" {
             // Built-in `jieba-rs` default dictionary (~4.9 MB text -> ~24 MiB trie + HMM).
-            24 * 1024 * 1024
+            Ok(24 * 1024 * 1024)
         } else if self.base_tokenizer.starts_with("jieba/") {
             match self.jieba_dict_disk_bytes {
                 Some(disk) => {
-                    checked_mul_bytes(disk, 6, "custom jieba dictionary")?.max(1024 * 1024)
+                    Ok(checked_mul_bytes(disk, 6, "custom jieba dictionary")?.max(1024 * 1024))
                 }
-                None => 24 * 1024 * 1024,
+                None => Ok(24 * 1024 * 1024),
             }
         } else if self.base_tokenizer.starts_with("lindera") {
-            32 * 1024 * 1024
+            Ok(32 * 1024 * 1024)
         } else if self.base_tokenizer.starts_with("icu") {
-            4 * 1024 * 1024
+            Ok(4 * 1024 * 1024)
         } else {
-            0
-        };
-        checked_add_bytes(base, dict_bytes, "FTS analyzer build bytes")
+            Ok(0)
+        }
+    }
+
+    /// Conservative upper bound on heap bytes required to copy configuration,
+    /// construct, and retain a query-local `FtsMemIndex` analyzer (configuration
+    /// and custom stop-word storage via
+    /// `InvertedIndexParams::build_configuration_bytes`, plus dictionary-backed
+    /// tokenizer state).
+    pub fn analyzer_build_bytes(&self) -> Result<usize> {
+        let config_bytes = self
+            .config_bytes
+            .ok_or_else(|| fts_oom("FTS analyzer configuration size overflow"))?;
+        let dict_bytes = self.analyzer_dict_bytes()?;
+        checked_add_bytes(config_bytes, dict_bytes, "FTS analyzer build bytes")
     }
 
     /// Conservative upper bound on transient tokenizer scratch bytes for a plain

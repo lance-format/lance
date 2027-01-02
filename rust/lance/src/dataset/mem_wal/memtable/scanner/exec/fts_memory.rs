@@ -502,7 +502,7 @@ pub(super) fn validate_predicate_admitted(
     predicate: &PhysicalExprRef,
 ) -> DataFusionResult<()> {
     let empty = RecordBatch::new_empty(std::sync::Arc::new(schema.clone()));
-    eval_expr_footprint(&empty, predicate).map(|_| ())
+    eval_expr_footprint(&empty, predicate, 0).map(|_| ())
 }
 
 /// Conservative upper-bound scratch + filtered-output bytes required to evaluate
@@ -521,16 +521,17 @@ pub(super) fn estimate_predicate_scratch_bytes(
         return Ok(0);
     }
 
-    let fp = eval_expr_footprint(batch, predicate)?;
-    let mask_bytes = bool_array_bytes(rows)?;
-    // `arrow_select::filter::filter` builds a `FilterPredicate` (slice ranges)
-    // and copies surviving rows of every column in `batch`.
-    let filter_slices = checked_mul(rows, 16, "prefilter slices workspace")?;
     let mut batch_copy_bytes = 0usize;
     for col in batch.columns() {
         let col_bytes = column_materialized_bytes(col.as_ref())?;
         batch_copy_bytes = checked_add(batch_copy_bytes, col_bytes, "prefilter batch copy")?;
     }
+
+    let fp = eval_expr_footprint(batch, predicate, batch_copy_bytes)?;
+    let mask_bytes = bool_array_bytes(rows)?;
+    // `arrow_select::filter::filter` builds a `FilterPredicate` (slice ranges)
+    // and copies surviving rows of every column in `batch`.
+    let filter_slices = checked_mul(rows, 16, "prefilter slices workspace")?;
     // Filtered score + row_position + doc_index metadata vectors.
     let meta_bytes = checked_mul(
         rows,
@@ -661,9 +662,50 @@ fn is_bounded_cast_source_to_string(dt: &DataType) -> bool {
         || matches!(dt, DataType::Dictionary(_, v) if is_bounded_cast_source_to_string(v.as_ref()))
 }
 
+fn contains_like_wildcard_or_escape(s: &str) -> bool {
+    s.bytes().any(|b| matches!(b, b'%' | b'_' | b'\\'))
+}
+
+/// Returns `true` iff `arrow-string::predicate::Predicate::like` evaluates
+/// `pattern` purely via non-regex string matching (`Eq`, `StartsWith`,
+/// `EndsWith`, or `Contains(memmem::Finder)`), never compiling a `regex::Regex`.
+fn is_non_regex_like_literal(pattern: &str) -> bool {
+    if !contains_like_wildcard_or_escape(pattern) {
+        return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix('%')
+        && !contains_like_wildcard_or_escape(prefix)
+    {
+        return true;
+    }
+    if let Some(suffix) = pattern.strip_prefix('%')
+        && !contains_like_wildcard_or_escape(suffix)
+    {
+        return true;
+    }
+    if let Some(inner) = pattern.strip_prefix('%').and_then(|p| p.strip_suffix('%'))
+        && !contains_like_wildcard_or_escape(inner)
+    {
+        return true;
+    }
+    false
+}
+
+fn literal_like_pattern(expr: &PhysicalExprRef) -> Option<Option<&str>> {
+    let lit = (expr.as_ref() as &dyn std::any::Any).downcast_ref::<Literal>()?;
+    match lit.value() {
+        datafusion::scalar::ScalarValue::Null => Some(None),
+        datafusion::scalar::ScalarValue::Utf8(v)
+        | datafusion::scalar::ScalarValue::LargeUtf8(v)
+        | datafusion::scalar::ScalarValue::Utf8View(v) => Some(v.as_deref()),
+        _ => None,
+    }
+}
+
 fn eval_expr_footprint(
     batch: &RecordBatch,
     expr: &PhysicalExprRef,
+    batch_bytes: usize,
 ) -> DataFusionResult<ExprFootprint> {
     let rows = batch.num_rows();
     let any = expr.as_ref() as &dyn std::any::Any;
@@ -686,15 +728,19 @@ fn eval_expr_footprint(
 
     if let Some(lit) = any.downcast_ref::<Literal>() {
         let bytes = lit.value().size();
+        // DataFusion clones `ScalarValue` during `Literal::evaluate`, may clone
+        // again during `normalize_cmp_input`, and materializes an Arrow buffer
+        // via `to_scalar()`, so up to 4 copies can coexist during evaluation.
+        let total_scratch = checked_mul(bytes, 4, "literal evaluation copies")?;
         return Ok(ExprFootprint {
             cardinality: Cardinality::Scalar,
             bytes,
-            total_scratch: bytes,
+            total_scratch,
         });
     }
 
     if let Some(e) = any.downcast_ref::<IsNullExpr>() {
-        let child = eval_expr_footprint(batch, e.arg())?;
+        let child = eval_expr_footprint(batch, e.arg(), batch_bytes)?;
         let out = match child.cardinality {
             Cardinality::Scalar => 16,
             Cardinality::Array => bool_array_bytes(rows)?,
@@ -707,7 +753,7 @@ fn eval_expr_footprint(
     }
 
     if let Some(e) = any.downcast_ref::<IsNotNullExpr>() {
-        let child = eval_expr_footprint(batch, e.arg())?;
+        let child = eval_expr_footprint(batch, e.arg(), batch_bytes)?;
         let out = match child.cardinality {
             Cardinality::Scalar => 16,
             Cardinality::Array => bool_array_bytes(rows)?,
@@ -720,7 +766,7 @@ fn eval_expr_footprint(
     }
 
     if let Some(e) = any.downcast_ref::<NotExpr>() {
-        let child = eval_expr_footprint(batch, e.arg())?;
+        let child = eval_expr_footprint(batch, e.arg(), batch_bytes)?;
         let out = match child.cardinality {
             Cardinality::Scalar => 16,
             Cardinality::Array => bool_array_bytes(rows)?,
@@ -733,7 +779,7 @@ fn eval_expr_footprint(
     }
 
     if let Some(e) = any.downcast_ref::<NegativeExpr>() {
-        let child = eval_expr_footprint(batch, e.arg())?;
+        let child = eval_expr_footprint(batch, e.arg(), batch_bytes)?;
         let out = child.bytes;
         return Ok(ExprFootprint {
             cardinality: child.cardinality,
@@ -743,12 +789,12 @@ fn eval_expr_footprint(
     }
 
     if let Some(e) = any.downcast_ref::<InListExpr>() {
-        let probe = eval_expr_footprint(batch, e.expr())?;
+        let probe = eval_expr_footprint(batch, e.expr(), batch_bytes)?;
         let mut scratch = probe.total_scratch;
         let mut has_array_item = false;
         let mut item_footprints = Vec::with_capacity(e.list().len());
         for item in e.list() {
-            let fp = eval_expr_footprint(batch, item)?;
+            let fp = eval_expr_footprint(batch, item, batch_bytes)?;
             scratch = checked_add(scratch, fp.total_scratch, "in_list item scratch")?;
             if fp.cardinality == Cardinality::Array {
                 has_array_item = true;
@@ -794,35 +840,59 @@ fn eval_expr_footprint(
     }
 
     if let Some(e) = any.downcast_ref::<LikeExpr>() {
-        let lhs = eval_expr_footprint(batch, e.expr())?;
-        let pat = eval_expr_footprint(batch, e.pattern())?;
+        let lhs = eval_expr_footprint(batch, e.expr(), batch_bytes)?;
+        let pat = eval_expr_footprint(batch, e.pattern(), batch_bytes)?;
         if pat.cardinality == Cardinality::Array {
             return Err(DataFusionError::ResourcesExhausted(
                 "FTS prefilter rejects non-literal LIKE/ILIKE pattern under finite MemoryPool"
                     .to_string(),
             ));
         }
-        // Cap compiled regex/LIKE DFA scratch on huge literal patterns.
-        if pat.bytes > 4096 {
+        // `arrow_string::predicate::Predicate::ilike` falls back to `regex::Regex`
+        // for any non-ASCII haystack or `%contains%` pattern, and `Predicate::like`
+        // compiles a `regex::Regex` (with a 2 MiB lazy-DFA cache and unbudgeted
+        // compiler workspace) for any pattern containing `_`, `\`, or interior `%`
+        // (e.g. `LIKE 'X%1______________'`). Under a finite `MemoryPool`, only admit
+        // literal case-sensitive `LIKE` patterns guaranteed to hit the non-regex
+        // fast paths (`Eq`, `StartsWith`, `EndsWith`, `Contains`) or NULL literals.
+        if e.case_insensitive() {
             return Err(DataFusionError::ResourcesExhausted(
-                "FTS prefilter rejects oversized LIKE/ILIKE pattern under finite MemoryPool"
+                "FTS prefilter rejects regex-backed ILIKE pattern under finite MemoryPool"
                     .to_string(),
             ));
+        }
+        let Some(opt_pat) = literal_like_pattern(e.pattern()) else {
+            return Err(DataFusionError::ResourcesExhausted(
+                "FTS prefilter rejects non-literal LIKE pattern under finite MemoryPool"
+                    .to_string(),
+            ));
+        };
+        if let Some(pat_str) = opt_pat {
+            if pat_str.len() > 4096 {
+                return Err(DataFusionError::ResourcesExhausted(
+                    "FTS prefilter rejects oversized LIKE pattern under finite MemoryPool"
+                        .to_string(),
+                ));
+            }
+            if !is_non_regex_like_literal(pat_str) {
+                return Err(DataFusionError::ResourcesExhausted(
+                    "FTS prefilter rejects regex-backed LIKE pattern under finite MemoryPool"
+                        .to_string(),
+                ));
+            }
         }
         let out_bytes = match lhs.cardinality {
             Cardinality::Scalar => 16,
             Cardinality::Array => bool_array_bytes(rows)?,
         };
-        let dfa_est = checked_add(
-            checked_mul(pat.bytes, 64, "like pattern dfa")?,
-            16 * 1024,
-            "like dfa overhead",
-        )?;
+        // `StringViewArray` StartsWith/EndsWith collects `Vec<bool>` (`rows` bytes)
+        // before packing `BooleanBuffer`; `memmem::Finder` uses O(1) stack state.
+        let fast_scratch = match lhs.cardinality {
+            Cardinality::Scalar => 64,
+            Cardinality::Array => checked_add(rows, 256, "like fast-path scratch")?,
+        };
         let mut scratch = checked_add(lhs.total_scratch, pat.total_scratch, "like children")?;
-        scratch = checked_add(scratch, dfa_est, "like dfa")?;
-        if e.case_insensitive() {
-            scratch = checked_add(scratch, lhs.bytes, "ilike lowercase scratch")?;
-        }
+        scratch = checked_add(scratch, fast_scratch, "like fast scratch")?;
         scratch = checked_add(scratch, out_bytes, "like output")?;
         return Ok(ExprFootprint {
             cardinality: lhs.cardinality,
@@ -832,8 +902,8 @@ fn eval_expr_footprint(
     }
 
     if let Some(e) = any.downcast_ref::<BinaryExpr>() {
-        let lhs = eval_expr_footprint(batch, e.left())?;
-        let rhs = eval_expr_footprint(batch, e.right())?;
+        let lhs = eval_expr_footprint(batch, e.left(), batch_bytes)?;
+        let rhs = eval_expr_footprint(batch, e.right(), batch_bytes)?;
         let out_card =
             if lhs.cardinality == Cardinality::Array || rhs.cardinality == Cardinality::Array {
                 Cardinality::Array
@@ -850,14 +920,34 @@ fn eval_expr_footprint(
             | Operator::Gt
             | Operator::GtEq
             | Operator::IsDistinctFrom
-            | Operator::IsNotDistinctFrom
-            | Operator::And
-            | Operator::Or => {
+            | Operator::IsNotDistinctFrom => {
                 let out_bytes = match out_card {
                     Cardinality::Scalar => 16,
                     Cardinality::Array => bool_array_bytes(rows)?,
                 };
                 scratch = checked_add(scratch, out_bytes, "binary comparison output")?;
+                return Ok(ExprFootprint {
+                    cardinality: out_card,
+                    bytes: out_bytes,
+                    total_scratch: scratch,
+                });
+            }
+            Operator::And | Operator::Or => {
+                // DataFusion `BinaryExpr` `ShortCircuitStrategy::PreSelection`
+                // calls `filter_record_batch(batch, &mask)` before evaluating
+                // the RHS, so nested `AND`/`OR` nodes can hold overlapping
+                // filtered batch copies simultaneously on the call stack.
+                let out_bytes = match out_card {
+                    Cardinality::Scalar => 16,
+                    Cardinality::Array => bool_array_bytes(rows)?,
+                };
+                let preselect_work = if rows > 0 && lhs.cardinality == Cardinality::Array {
+                    checked_add(batch_bytes, bool_array_bytes(rows)?, "and/or preselection")?
+                } else {
+                    0
+                };
+                scratch = checked_add(scratch, preselect_work, "and/or preselection batch")?;
+                scratch = checked_add(scratch, out_bytes, "and/or output")?;
                 return Ok(ExprFootprint {
                     cardinality: out_card,
                     bytes: out_bytes,
@@ -875,7 +965,22 @@ fn eval_expr_footprint(
             | Operator::BitwiseShiftLeft
             | Operator::BitwiseShiftRight => {
                 let out_dt = expr.data_type(batch.schema_ref())?;
-                let out_bytes = match out_card {
+                // Bitwise operators fall through to `into_array(rows)` even for
+                // scalar-scalar inputs in DataFusion `BinaryExpr::evaluate`.
+                let eff_card = if rows > 0
+                    && matches!(
+                        e.op(),
+                        Operator::BitwiseAnd
+                            | Operator::BitwiseOr
+                            | Operator::BitwiseXor
+                            | Operator::BitwiseShiftLeft
+                            | Operator::BitwiseShiftRight
+                    ) {
+                    Cardinality::Array
+                } else {
+                    out_card
+                };
+                let out_bytes = match eff_card {
                     Cardinality::Scalar => 32,
                     Cardinality::Array => fixed_width_type_bytes(&out_dt, rows).ok_or_else(
                         || {
@@ -885,28 +990,47 @@ fn eval_expr_footprint(
                         },
                     )??,
                 };
-                let work = checked_mul(out_bytes, 2, "binary arithmetic workspace")?;
+                let work = checked_mul(out_bytes, 3, "binary arithmetic workspace")?;
                 scratch = checked_add(scratch, work, "binary arithmetic scratch")?;
                 return Ok(ExprFootprint {
-                    cardinality: out_card,
+                    cardinality: eff_card,
                     bytes: out_bytes,
                     total_scratch: scratch,
                 });
             }
             Operator::StringConcat => {
-                let out_bytes = match out_card {
+                // DataFusion `BinaryExpr::evaluate` falls through to
+                // `lhs.into_array(rows)` + `rhs.into_array(rows)` for
+                // `StringConcat` even when both operands are scalar literals,
+                // broadcasting both and returning a `rows`-element array.
+                let eff_card = if rows > 0 {
+                    Cardinality::Array
+                } else {
+                    Cardinality::Scalar
+                };
+                let offsets = checked_mul(rows + 1, 8, "concat offsets")?;
+                let l = lhs.expanded_bytes(rows)?;
+                let r = rhs.expanded_bytes(rows)?;
+                let out_bytes = match eff_card {
                     Cardinality::Scalar => checked_add(lhs.bytes, rhs.bytes, "concat scalar")?,
                     Cardinality::Array => {
-                        let l = lhs.expanded_bytes(rows)?;
-                        let r = rhs.expanded_bytes(rows)?;
-                        let offsets = checked_mul(rows + 1, 8, "concat offsets")?;
                         checked_add(checked_add(l, r, "concat data")?, offsets, "concat total")?
                     }
                 };
+                if eff_card == Cardinality::Array {
+                    if lhs.cardinality == Cardinality::Scalar {
+                        let lb = checked_add(l, offsets, "concat lhs broadcast")?;
+                        scratch = checked_add(scratch, lb, "concat lhs broadcast")?;
+                    }
+                    if rhs.cardinality == Cardinality::Scalar {
+                        let rb = checked_add(r, offsets, "concat rhs broadcast")?;
+                        scratch = checked_add(scratch, rb, "concat rhs broadcast")?;
+                    }
+                }
                 let work = checked_mul(out_bytes, 2, "string concat workspace")?;
                 scratch = checked_add(scratch, work, "string concat scratch")?;
                 return Ok(ExprFootprint {
-                    cardinality: out_card,
+                    cardinality: eff_card,
                     bytes: out_bytes,
                     total_scratch: scratch,
                 });
@@ -915,28 +1039,15 @@ fn eval_expr_footprint(
             | Operator::RegexIMatch
             | Operator::RegexNotMatch
             | Operator::RegexNotIMatch => {
-                if rhs.cardinality == Cardinality::Array || rhs.bytes > 4096 {
-                    return Err(DataFusionError::ResourcesExhausted(
-                        "FTS prefilter rejects dynamic or oversized regex pattern under finite MemoryPool"
-                            .to_string(),
-                    ));
-                }
-                let out_bytes = match lhs.cardinality {
-                    Cardinality::Scalar => 16,
-                    Cardinality::Array => bool_array_bytes(rows)?,
-                };
-                let regex_dfa = checked_add(
-                    checked_mul(rhs.bytes, 64, "regex dfa")?,
-                    64 * 1024,
-                    "regex dfa base",
-                )?;
-                scratch = checked_add(scratch, regex_dfa, "regex dfa scratch")?;
-                scratch = checked_add(scratch, out_bytes, "regex output")?;
-                return Ok(ExprFootprint {
-                    cardinality: lhs.cardinality,
-                    bytes: out_bytes,
-                    total_scratch: scratch,
-                });
+                // Pattern length does not bound counted repetitions (e.g. `\w{100}`,
+                // `a{100000}`), Unicode character-class expansion, or regex compiler
+                // workspace inside `arrow_string::regexp` / `regex::Regex::new`.
+                // Fail closed under finite `MemoryPool`, matching `regexp_match` /
+                // `regexp_replace` (unbounded pools remain unrestricted).
+                return Err(DataFusionError::ResourcesExhausted(format!(
+                    "FTS prefilter rejects unbounded regex operator '{}' under finite MemoryPool",
+                    e.op()
+                )));
             }
             other => {
                 return Err(DataFusionError::ResourcesExhausted(format!(
@@ -947,27 +1058,45 @@ fn eval_expr_footprint(
     }
 
     if let Some(e) = any.downcast_ref::<CastExpr>() {
-        return eval_cast_footprint(batch, e.expr(), e.cast_type());
+        return eval_cast_footprint(batch, e.expr(), e.cast_type(), batch_bytes);
     }
 
     if let Some(e) = any.downcast_ref::<TryCastExpr>() {
-        return eval_cast_footprint(batch, e.expr(), e.cast_type());
+        return eval_cast_footprint(batch, e.expr(), e.cast_type(), batch_bytes);
     }
 
     if let Some(e) = any.downcast_ref::<CaseExpr>() {
         let mut scratch = 0usize;
-        let mut out_card = Cardinality::Scalar;
+        // Both `case_when_with_expr` (`ResultBuilder`) and scalar-only searched
+        // `CASE` (`zip(&when_value, &then_value, &else_)` in `case.rs`) return
+        // a `rows`-element `ColumnarValue::Array` whenever `rows > 0`.
+        let mut out_card = if rows > 0 {
+            Cardinality::Array
+        } else {
+            Cardinality::Scalar
+        };
         if let Some(base) = e.expr() {
-            let fp = eval_expr_footprint(batch, base)?;
+            let fp = eval_expr_footprint(batch, base, batch_bytes)?;
             scratch = checked_add(scratch, fp.total_scratch, "case base scratch")?;
+            // `CaseExpr::case_when_with_expr` unconditionally broadcasts `base`
+            // via `into_array(rows)` and may copy it again via `filter_array`
+            // across partial branch matches (`datafusion-physical-expr::case`).
+            let base_offsets = checked_mul(rows + 1, 8, "case base broadcast offsets")?;
+            let base_array = checked_add(
+                fp.expanded_bytes(rows)?,
+                base_offsets,
+                "case base broadcast array",
+            )?;
+            let base_work = checked_mul(base_array, 2, "case base broadcast + filter")?;
+            scratch = checked_add(scratch, base_work, "case base workspace")?;
             if fp.cardinality == Cardinality::Array {
                 out_card = Cardinality::Array;
             }
         }
         let mut branch_fps = Vec::with_capacity(e.when_then_expr().len() + 1);
         for (when, then) in e.when_then_expr() {
-            let w = eval_expr_footprint(batch, when)?;
-            let t = eval_expr_footprint(batch, then)?;
+            let w = eval_expr_footprint(batch, when, batch_bytes)?;
+            let t = eval_expr_footprint(batch, then, batch_bytes)?;
             scratch = checked_add(scratch, w.total_scratch, "case when scratch")?;
             scratch = checked_add(scratch, t.total_scratch, "case then scratch")?;
             if w.cardinality == Cardinality::Array || t.cardinality == Cardinality::Array {
@@ -976,7 +1105,7 @@ fn eval_expr_footprint(
             branch_fps.push(t);
         }
         if let Some(else_expr) = e.else_expr() {
-            let el = eval_expr_footprint(batch, else_expr)?;
+            let el = eval_expr_footprint(batch, else_expr, batch_bytes)?;
             scratch = checked_add(scratch, el.total_scratch, "case else scratch")?;
             if el.cardinality == Cardinality::Array {
                 out_card = Cardinality::Array;
@@ -984,11 +1113,28 @@ fn eval_expr_footprint(
             branch_fps.push(el);
         }
 
+        // Partial branch matches in `CaseExpr` filter `remainder_batch` into
+        // `then_batch` and the next `remainder_batch` (up to 2x batch bytes)
+        // plus `remainder_rows` / `then_rows` (`UInt32Array`).
+        if rows > 0 && !e.when_then_expr().is_empty() {
+            let batch_filter_work = checked_mul(batch_bytes, 2, "case filter_record_batch")?;
+            let row_indices_work = checked_mul(rows, 8, "case remainder/then row indices")?;
+            scratch = checked_add(scratch, batch_filter_work, "case batch filter work")?;
+            scratch = checked_add(scratch, row_indices_work, "case row index work")?;
+        }
+
         let mut max_out = 0usize;
+        let out_offsets = if out_card == Cardinality::Array {
+            checked_mul(rows + 1, 8, "case output offsets")?
+        } else {
+            0
+        };
         for fp in &branch_fps {
             let b = match out_card {
                 Cardinality::Scalar => fp.bytes,
-                Cardinality::Array => fp.expanded_bytes(rows)?,
+                Cardinality::Array => {
+                    checked_add(fp.expanded_bytes(rows)?, out_offsets, "case branch output")?
+                }
             };
             max_out = max_out.max(b);
         }
@@ -1008,7 +1154,7 @@ fn eval_expr_footprint(
     }
 
     if let Some(func) = any.downcast_ref::<ScalarFunctionExpr>() {
-        return eval_scalar_udf_footprint(batch, func);
+        return eval_scalar_udf_footprint(batch, func, batch_bytes);
     }
 
     Err(DataFusionError::ResourcesExhausted(format!(
@@ -1020,9 +1166,10 @@ fn eval_cast_footprint(
     batch: &RecordBatch,
     inner: &PhysicalExprRef,
     target_dt: &DataType,
+    batch_bytes: usize,
 ) -> DataFusionResult<ExprFootprint> {
     let rows = batch.num_rows();
-    let child = eval_expr_footprint(batch, inner)?;
+    let child = eval_expr_footprint(batch, inner, batch_bytes)?;
     let source_dt = inner.data_type(batch.schema_ref())?;
 
     let out_bytes = if let Some(fixed) = fixed_width_type_bytes(target_dt, rows) {
@@ -1082,6 +1229,7 @@ fn eval_cast_footprint(
 fn eval_scalar_udf_footprint(
     batch: &RecordBatch,
     func: &ScalarFunctionExpr,
+    batch_bytes: usize,
 ) -> DataFusionResult<ExprFootprint> {
     let rows = batch.num_rows();
     let udf_type_id = (func.fun().inner().as_ref() as &dyn std::any::Any).type_id();
@@ -1105,7 +1253,7 @@ fn eval_scalar_udf_footprint(
         Cardinality::Scalar
     };
     for arg in func.args() {
-        let fp = eval_expr_footprint(batch, arg)?;
+        let fp = eval_expr_footprint(batch, arg, batch_bytes)?;
         children_scratch = checked_add(children_scratch, fp.total_scratch, "udf arg scratch")?;
         if fp.cardinality == Cardinality::Array {
             out_card = Cardinality::Array;

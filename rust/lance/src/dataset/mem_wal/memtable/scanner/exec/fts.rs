@@ -355,15 +355,28 @@ impl FtsIndexExec {
         let mut retained_analyzer_bytes = 0usize;
         for (column, resolved_field, params) in &spec.columns {
             if let Some(res) = transient_res.as_ref() {
+                // Pre-admit configuration copying & stop-word filter construction
+                // with zero heap allocation BEFORE `TokenizerMemoryProfile::from_params`
+                // (which serializes `params`) or `params.clone()`.
+                let config_bytes = params
+                    .build_configuration_bytes()
+                    .map_err(|e| DataFusionError::ResourcesExhausted(e.to_string()))?;
+                res.try_grow(config_bytes)?;
+
                 let analyzer_bytes = TokenizerMemoryProfile::from_params(params)
                     .analyzer_build_bytes()
                     .map_err(native_search_error)?;
+                let extra_bytes = analyzer_bytes.saturating_sub(config_bytes);
+                if extra_bytes > 0 {
+                    res.try_grow(extra_bytes)?;
+                }
+
+                let total_analyzer_bytes = analyzer_bytes.max(config_bytes);
                 retained_analyzer_bytes = checked_add(
                     retained_analyzer_bytes,
-                    analyzer_bytes,
+                    total_analyzer_bytes,
                     "FTS deferred analyzer reservation",
                 )?;
-                res.try_grow(analyzer_bytes)?;
             }
             store
                 .add_query_local_fts_with_resolved_field(
@@ -2754,5 +2767,506 @@ mod tests {
         let total_rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
         assert!(total_rows > 0, "expected ICU deferred FTS matches");
         assert_eq!(ok_pool.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_finite_pool_rejects_regex_prefilter_before_compilation() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let schema = create_test_schema();
+        let batch = create_test_batch(&schema, 0);
+        let batch_store = Arc::new(BatchStore::with_capacity(10));
+        let mut registry = IndexStore::new();
+        registry.add_fts("text_idx".into(), 1, "text".into());
+        registry.insert(&batch, 0).unwrap();
+        batch_store.append(batch.clone()).unwrap();
+        let registry = Arc::new(registry);
+        let session = datafusion::prelude::SessionContext::new();
+
+        for (sql_filter, expected_unbounded_rows) in [
+            (r"text ~ '\w{100}'", 0usize),
+            (r"text ~ 'a{100000}'", 0usize),
+            (r"text ~* 'hello'", 2usize),
+            (r"text LIKE 'X%1______________'", 0usize),
+            (r"text ILIKE 'hello%'", 2usize),
+        ] {
+            let predicate = compile_sql_filter(&session, &schema, sql_filter);
+            assert!(
+                matches!(
+                    validate_predicate_admitted(&schema, &predicate),
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ),
+                "validate_predicate_admitted must reject `{sql_filter}` under finite MemoryPool"
+            );
+            assert!(
+                matches!(
+                    estimate_predicate_scratch_bytes(&batch, &predicate),
+                    Err(DataFusionError::ResourcesExhausted(_))
+                ),
+                "estimate_predicate_scratch_bytes must reject `{sql_filter}` under finite MemoryPool"
+            );
+
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024));
+            let exec = FtsIndexExec::new(
+                batch_store.clone(),
+                registry.clone(),
+                FtsQuery::match_query("text", "hello").with_limit(None),
+                1,
+                None,
+                schema.clone(),
+                false,
+            )
+            .unwrap()
+            .with_filter(Some(predicate.clone()));
+            let err = match exec.execute(0, task_ctx_with_pool(pool.clone())) {
+                Err(e) => e,
+                Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+            };
+            assert!(
+                matches!(err, DataFusionError::ResourcesExhausted(_)),
+                "expected ResourcesExhausted for `{sql_filter}` under 128 KiB pool, got {err:?}"
+            );
+            assert_eq!(pool.reserved(), 0);
+
+            // Unbounded pool remains unrestricted.
+            let unbounded_exec = FtsIndexExec::new(
+                batch_store.clone(),
+                registry.clone(),
+                FtsQuery::match_query("text", "hello").with_limit(None),
+                1,
+                None,
+                schema.clone(),
+                false,
+            )
+            .unwrap()
+            .with_filter(Some(predicate));
+            let batches: Vec<RecordBatch> = unbounded_exec
+                .execute(0, Arc::new(TaskContext::default()))
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(
+                rows, expected_unbounded_rows,
+                "unbounded row count mismatch for `{sql_filter}`"
+            );
+        }
+
+        // Non-regex LIKE fast paths (`Eq`, `StartsWith`, `EndsWith`, `Contains`)
+        // remain admitted and succeed under a tight 128 KiB finite pool.
+        for (fast_like, expected_rows) in [
+            (r"text LIKE 'hello%'", 2usize),
+            (r"text LIKE '%world'", 1usize),
+            (r"text LIKE '%hello%'", 2usize),
+            (r"text LIKE 'hello world'", 1usize),
+        ] {
+            let predicate = compile_sql_filter(&session, &schema, fast_like);
+            validate_predicate_admitted(&schema, &predicate).unwrap();
+            let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024));
+            let exec = FtsIndexExec::new(
+                batch_store.clone(),
+                registry.clone(),
+                FtsQuery::match_query("text", "hello").with_limit(None),
+                1,
+                None,
+                schema.clone(),
+                false,
+            )
+            .unwrap()
+            .with_filter(Some(predicate));
+            let batches: Vec<RecordBatch> = exec
+                .execute(0, task_ctx_with_pool(pool.clone()))
+                .unwrap()
+                .try_collect()
+                .await
+                .unwrap();
+            let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(
+                rows, expected_rows,
+                "fast-path LIKE row count mismatch for `{fast_like}`"
+            );
+            assert_eq!(pool.reserved(), 0);
+        }
+
+        // Oversized non-regex LIKE literal (> 4 KiB) is rejected, and large
+        // string literals in comparisons charge all simultaneous DataFusion
+        // evaluation copies (4x literal size) so tight pools reject them.
+        let big_like = format!("text LIKE '{}%'", "a".repeat(8 * 1024));
+        let big_like_pred = compile_sql_filter(&session, &schema, &big_like);
+        assert!(
+            matches!(
+                validate_predicate_admitted(&schema, &big_like_pred),
+                Err(DataFusionError::ResourcesExhausted(_))
+            ),
+            "oversized LIKE literal must be rejected under finite MemoryPool"
+        );
+
+        let big_eq = format!("text = '{}'", "b".repeat(4 * 1024 * 1024));
+        let big_eq_pred = compile_sql_filter(&session, &schema, &big_eq);
+        let eq_est = estimate_predicate_scratch_bytes(&batch, &big_eq_pred).unwrap();
+        assert!(
+            eq_est >= 16 * 1024 * 1024,
+            "4 MiB literal comparison must reserve all simultaneous copies (>= 16 MiB), got {eq_est}"
+        );
+        let tight_8m: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(8 * 1024 * 1024));
+        let eq_exec = FtsIndexExec::new(
+            batch_store,
+            registry,
+            FtsQuery::match_query("text", "hello").with_limit(None),
+            1,
+            None,
+            schema.clone(),
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(big_eq_pred));
+        let err = match eq_exec.execute(0, task_ctx_with_pool(tight_8m.clone())) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted for 4 MiB literal under 8 MiB pool, got {err:?}"
+        );
+        assert_eq!(tight_8m.reserved(), 0);
+
+        // Scalar-base `CASE` broadcasts its base across `rows` via `into_array(rows)`
+        // and may copy it during partial-match filtering; verify 1,024 rows x 64 KiB
+        // literal base charges >= 128 MiB and fails closed under a 16 MiB pool.
+        let n_case_rows = 1024usize;
+        let case_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..n_case_rows as i32)),
+                Arc::new(StringArray::from(vec!["hello world"; n_case_rows])),
+            ],
+        )
+        .unwrap();
+        let case_sql = format!(
+            "CASE '{}' WHEN text THEN true ELSE false END",
+            "c".repeat(64 * 1024)
+        );
+        let case_pred = compile_sql_filter(&session, &schema, &case_sql);
+        let case_est = estimate_predicate_scratch_bytes(&case_batch, &case_pred).unwrap();
+        assert!(
+            case_est >= 128 * 1024 * 1024,
+            "scalar-base CASE over 1,024 rows must reserve >= 128 MiB, got {case_est}"
+        );
+        let case_store = Arc::new(BatchStore::with_capacity(4));
+        let mut case_idx = IndexStore::new();
+        case_idx.add_fts("text_idx".into(), 1, "text".into());
+        case_idx.insert(&case_batch, 0).unwrap();
+        case_store.append(case_batch).unwrap();
+        let tight_256k: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let case_exec = FtsIndexExec::new(
+            case_store,
+            Arc::new(case_idx),
+            FtsQuery::match_query("text", "hello").with_limit(None),
+            1,
+            None,
+            schema,
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(case_pred));
+        let err = match case_exec.execute(0, task_ctx_with_pool(tight_256k.clone())) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted for scalar-base CASE under 256 KiB pool, got {err:?}"
+        );
+        assert_eq!(tight_256k.reserved(), 0);
+
+        // Under a 4 MiB pool, adaptive chunk halving shrinks chunks so each
+        // chunk's broadcast stays within budget and completes cleanly.
+        let bounded_4m: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let batches: Vec<RecordBatch> = case_exec
+            .execute(0, task_ctx_with_pool(bounded_4m.clone()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(bounded_4m.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_direct_physical_expr_broadcast_and_preselection_accounting() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+        use datafusion::logical_expr::Operator;
+        use datafusion::scalar::ScalarValue;
+        use datafusion_physical_expr::expressions::{BinaryExpr, CaseExpr, Column, Literal};
+
+        let schema = create_test_schema();
+        let n_rows = 1024usize;
+        let big_str = "d".repeat(64 * 1024);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..n_rows as i32)),
+                Arc::new(StringArray::from(vec!["hello world"; n_rows])),
+            ],
+        )
+        .unwrap();
+        let store = Arc::new(BatchStore::with_capacity(4));
+        let mut idx = IndexStore::new();
+        idx.add_fts("text_idx".into(), 1, "text".into());
+        idx.insert(&batch, 0).unwrap();
+        store.append(batch.clone()).unwrap();
+        let idx = Arc::new(idx);
+
+        // 1) Scalar-only searched CASE (no optimizer folding):
+        //    `CASE WHEN true THEN '<64 KiB>' ELSE '' END = text`
+        let searched_case: PhysicalExprRef = Arc::new(
+            CaseExpr::try_new(
+                None,
+                vec![(
+                    Arc::new(Literal::new(ScalarValue::Boolean(Some(true)))),
+                    Arc::new(Literal::new(ScalarValue::Utf8(Some(big_str.clone())))),
+                )],
+                Some(Arc::new(Literal::new(ScalarValue::Utf8(Some(
+                    String::new(),
+                ))))),
+            )
+            .unwrap(),
+        );
+        let searched_case_pred: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            searched_case,
+            Operator::Eq,
+            Arc::new(Column::new("text", 1)),
+        ));
+        let sc_est = estimate_predicate_scratch_bytes(&batch, &searched_case_pred).unwrap();
+        assert!(
+            sc_est >= 128 * 1024 * 1024,
+            "scalar-only searched CASE over 1,024 rows must reserve >= 128 MiB, got {sc_est}"
+        );
+        let sc_exec = FtsIndexExec::new(
+            store.clone(),
+            idx.clone(),
+            FtsQuery::match_query("text", "hello").with_limit(None),
+            1,
+            None,
+            schema.clone(),
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(searched_case_pred));
+        let tight_256k: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let err = match sc_exec.execute(0, task_ctx_with_pool(tight_256k.clone())) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(tight_256k.reserved(), 0);
+        let bounded_4m: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let batches: Vec<RecordBatch> = sc_exec
+            .execute(0, task_ctx_with_pool(bounded_4m.clone()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(bounded_4m.reserved(), 0);
+
+        // 2) Scalar string concatenation (no optimizer folding):
+        //    `('<64 KiB>' || 'x') = text`
+        let scalar_concat: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            Arc::new(Literal::new(ScalarValue::Utf8(Some(big_str)))),
+            Operator::StringConcat,
+            Arc::new(Literal::new(ScalarValue::Utf8(Some("x".to_string())))),
+        ));
+        let concat_pred: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            scalar_concat,
+            Operator::Eq,
+            Arc::new(Column::new("text", 1)),
+        ));
+        let cc_est = estimate_predicate_scratch_bytes(&batch, &concat_pred).unwrap();
+        assert!(
+            cc_est >= 192 * 1024 * 1024,
+            "scalar StringConcat over 1,024 rows must reserve broadcast + output (>= 192 MiB), got {cc_est}"
+        );
+        let cc_exec = FtsIndexExec::new(
+            store,
+            idx,
+            FtsQuery::match_query("text", "hello").with_limit(None),
+            1,
+            None,
+            schema.clone(),
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(concat_pred));
+        let tight_256k: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let err = match cc_exec.execute(0, task_ctx_with_pool(tight_256k.clone())) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(tight_256k.reserved(), 0);
+        let bounded_4m: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let batches: Vec<RecordBatch> = cc_exec
+            .execute(0, task_ctx_with_pool(bounded_4m.clone()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
+        assert_eq!(bounded_4m.reserved(), 0);
+
+        // 3) Nested AND preselection over wide payload rows:
+        //    `id >= 0 AND (id >= 1 AND id >= 2)` retains overlapping
+        //    `selection_batch` copies in `BinaryExpr::evaluate`.
+        let wide_rows = 64usize;
+        let wide_payload = format!("hello {}", "w".repeat(64 * 1024));
+        let wide_batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from_iter_values(0..wide_rows as i32)),
+                Arc::new(StringArray::from(vec![wide_payload.as_str(); wide_rows])),
+            ],
+        )
+        .unwrap();
+        let wide_store = Arc::new(BatchStore::with_capacity(4));
+        let mut wide_idx = IndexStore::new();
+        wide_idx.add_fts("text_idx".into(), 1, "text".into());
+        wide_idx.insert(&wide_batch, 0).unwrap();
+        wide_store.append(wide_batch.clone()).unwrap();
+
+        let cmp = |n: i32| -> PhysicalExprRef {
+            Arc::new(BinaryExpr::new(
+                Arc::new(Column::new("id", 0)),
+                Operator::GtEq,
+                Arc::new(Literal::new(ScalarValue::Int32(Some(n)))),
+            ))
+        };
+        let nested_and: PhysicalExprRef = Arc::new(BinaryExpr::new(
+            cmp(0),
+            Operator::And,
+            Arc::new(BinaryExpr::new(cmp(1), Operator::And, cmp(2))),
+        ));
+        let single_batch_bytes = wide_rows * wide_payload.len();
+        let and_est = estimate_predicate_scratch_bytes(&wide_batch, &nested_and).unwrap();
+        assert!(
+            and_est >= single_batch_bytes * 3,
+            "nested AND preselection must reserve >= 3x wide batch ({} B), got {and_est}",
+            single_batch_bytes * 3
+        );
+        let and_exec = FtsIndexExec::new(
+            wide_store,
+            Arc::new(wide_idx),
+            FtsQuery::match_query("text", "hello").with_limit(None),
+            1,
+            None,
+            schema,
+            false,
+        )
+        .unwrap()
+        .with_filter(Some(nested_and));
+        let tight_128k: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(128 * 1024));
+        let err = match and_exec.execute(0, task_ctx_with_pool(tight_128k.clone())) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(matches!(err, DataFusionError::ResourcesExhausted(_)));
+        assert_eq!(tight_128k.reserved(), 0);
+        let bounded_4m: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(4 * 1024 * 1024));
+        let batches: Vec<RecordBatch> = and_exec
+            .execute(0, task_ctx_with_pool(bounded_4m.clone()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(
+            batches.iter().map(RecordBatch::num_rows).sum::<usize>(),
+            wide_rows - 2
+        );
+        assert_eq!(bounded_4m.reserved(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_deferred_large_custom_stop_words_rejected_before_copy() {
+        use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+
+        let schema = create_test_schema();
+        let batch_store = Arc::new(BatchStore::with_capacity(10));
+        batch_store.append(create_test_batch(&schema, 0)).unwrap();
+        batch_store.append(create_test_batch(&schema, 10)).unwrap();
+        let lance_schema = lance_core::datatypes::Schema::try_from(schema.as_ref()).unwrap();
+        let resolved = crate::index::scalar::inverted::resolve_fts_field(
+            &lance_schema,
+            "text",
+            DocumentGranularity::Row,
+        )
+        .unwrap();
+        let params = InvertedIndexParams::default()
+            .remove_stop_words(true)
+            .custom_stop_words(Some(vec!["x".repeat(4 * 1024 * 1024)]));
+        let config_bytes = params.build_configuration_bytes().unwrap();
+        assert!(config_bytes > 64 * 1024 * 1024);
+        assert_eq!(
+            TokenizerMemoryProfile::from_params(&params)
+                .analyzer_build_bytes()
+                .unwrap(),
+            config_bytes
+        );
+
+        let spec = TransientFtsIndexSpec {
+            schema: schema.clone(),
+            columns: vec![("text".into(), resolved, params)],
+            pk_columns: vec![],
+        };
+        let exec = FtsIndexExec::new_deferred(
+            batch_store,
+            spec.clone(),
+            FtsQuery::match_query("text", "hello").with_limit(None),
+            2,
+            None,
+            schema,
+            false,
+        )
+        .unwrap();
+
+        // A 256 KiB pool must reject the 4 MiB custom stop-word configuration
+        // BEFORE copying or building the analyzer, leaving 0 bytes reserved.
+        let tight: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(256 * 1024));
+        let err = match exec.execute(0, task_ctx_with_pool(tight.clone())) {
+            Err(e) => e,
+            Ok(stream) => stream.try_collect::<Vec<_>>().await.unwrap_err(),
+        };
+        assert!(
+            matches!(err, DataFusionError::ResourcesExhausted(_)),
+            "expected ResourcesExhausted for 4 MiB custom stop words under 256 KiB pool, got {err:?}"
+        );
+        assert_eq!(tight.reserved(), 0);
+
+        // Under an ample pool, multi-batch reconciliation keeps the full
+        // configuration + stop-word reservation held until the transient store drops.
+        let ample: Arc<dyn MemoryPool> =
+            Arc::new(GreedyMemoryPool::new(config_bytes + 16 * 1024 * 1024));
+        let memory = FtsSearchMemory::for_pool(&ample);
+        let (store, transient_res) = exec.build_deferred_store(&spec, memory.as_deref()).unwrap();
+        let res = transient_res.expect("bounded pool must retain transient reservation");
+        assert!(
+            res.size() >= config_bytes + store.resident_bytes(),
+            "batch reconciliation must keep config/stop-word bytes reserved: res={} < config={} + resident={}",
+            res.size(),
+            config_bytes,
+            store.resident_bytes()
+        );
+        drop(store);
+        drop(res);
+        assert_eq!(ample.reserved(), 0);
+
+        let batches: Vec<RecordBatch> = exec
+            .execute(0, task_ctx_with_pool(ample.clone()))
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
+        assert!(batches.iter().map(RecordBatch::num_rows).sum::<usize>() > 0);
+        assert_eq!(ample.reserved(), 0);
     }
 }
