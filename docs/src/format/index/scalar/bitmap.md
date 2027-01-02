@@ -20,6 +20,26 @@ The bitmap index consists of a single file `bitmap_page_lookup.lance` that store
 | `keys`    | {DataType} | true     | The unique value from the indexed column                                |
 | `bitmaps` | Binary     | true     | Serialized RowAddrTreeMap of physical row addresses (`fragment_id << 32 \| offset`) where this value appears. A segment persisted before format version 1 (`IndexMetadata::index_version`) stores row ids here instead. |
 
+## Promoted Integer Keys
+
+Under the [type promotion rules](../index.md#type-promotion), a Bitmap
+segment can keep coverage for `int32` to `int64` if the promoted field is
+its sole key and it has no covering fields. The writer must recognize
+`BitmapIndexDetails`, support the segment's `index_version` and every set
+bit in `index_feature_flags`, and verify that `keys` in
+`bitmap_page_lookup.lance` has type `int32`.
+
+For each usable segment, read the type of `keys` from `bitmap_page_lookup.lance`.
+Sign-extend `int32` keys to `int64` and use `int64` keys directly. Reject
+other types. Preserve the null entry and each key's bitmap. Evaluate
+lookups and range bounds in `int64`, including bounds outside the
+`int32` range. Apply the usual coverage and row address rules.
+
+New and rewritten segments for this key, including remapped segments,
+must store `int64` keys. When merging segments, widen keys before
+grouping equal values and combining their row sets. A cached dictionary
+of widened keys is valid only for the promoted type.
+
 ## Accelerated Queries
 
 | Query Type | Description               | Operation                                  |

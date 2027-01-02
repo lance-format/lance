@@ -1410,6 +1410,11 @@ impl TryFrom<pb::Manifest> for Manifest {
     type Error = Error;
 
     fn try_from(p: pb::Manifest) -> Result<Self> {
+        if !p.field_promotions.is_empty() {
+            return Err(Error::not_supported(
+                "Field promotions are not supported by this version of Lance",
+            ));
+        }
         let timestamp_nanos = p.timestamp.map(|ts| {
             let sec = ts.seconds as u128 * 1e9 as u128;
             let nanos = ts.nanos as u128;
@@ -1551,6 +1556,7 @@ pub fn pb_manifest_without_fragments(m: &Manifest) -> pb::Manifest {
             .iter()
             .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
             .collect(),
+        field_promotions: Vec::new(),
         version: m.version,
         branch: m.branch.clone(),
         clustering: m.clustering.iter().map(pb::Clustering::from).collect(),
@@ -1676,6 +1682,27 @@ mod tests {
     use arrow_schema::{DataType, Field as ArrowField, Schema as ArrowSchema};
     use lance_core::datatypes::Field;
     use roaring::RoaringBitmap;
+
+    #[rstest::rstest]
+    #[case::integer("int32")]
+    #[case::float("float")]
+    #[case::decimal("decimal:64:9:2")]
+    #[case::unspecified("")]
+    #[case::unknown("future_type")]
+    fn field_promotions_cannot_be_silently_discarded(#[case] source_logical_type: &str) {
+        let manifest = pb::Manifest {
+            field_promotions: vec![pb::FieldPromotion {
+                field_id: Some(0),
+                source_logical_type: source_logical_type.into(),
+            }],
+            ..Default::default()
+        };
+        let decoded = pb::Manifest::decode(manifest.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(decoded.field_promotions, manifest.field_promotions);
+        let error = Manifest::try_from(decoded).unwrap_err();
+        assert!(matches!(error, Error::NotSupported { .. }), "{error:?}");
+        assert!(error.to_string().contains("Field promotions"), "{error}");
+    }
 
     #[test]
     fn clustering_proto_retains_definitions_references_and_generic_metadata() {

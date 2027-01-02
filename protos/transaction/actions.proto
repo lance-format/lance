@@ -20,10 +20,10 @@ package lance.transaction;
  * Reading is fail-closed: an action this build does not recognize aborts the
  * load rather than being skipped. Writing is opt-in, for the reason below.
  *
- * COMPATIBILITY. Any reader can open a table version carrying one of these,
- * since the inline transaction is in a manifest field older readers ignore
- * (#9482). Lance before v14.0.0 fails only when it decodes the transaction
- * itself, to read history or to check a concurrent commit for conflicts.
+ * COMPATIBILITY. Opening a table does not require decoding the inline
+ * transaction (#9482). The reader must still support the manifest's required
+ * features, including type promotion. Lance before v14.0.0 cannot decode a
+ * CompositeOperation for history or conflict checking.
  *
  * Why this shape:
  *
@@ -40,10 +40,10 @@ package lance.transaction;
  *    instead takes `Committed` ids from a range an earlier commit reserved
  *    (`ReserveFragmentIds`, `ReserveRowIds`).
  *
- * 3. Schema changes are per field (`AddField` / `DropField` / `AlterField`),
- *    never a wholesale replacement, so disjoint edits commute. `AlterField`
- *    preserves the field id and makes each mutable facet an independent
- *    optional, so concurrent alters of different facets commute too.
+ * 3. Schema changes address individual fields, so disjoint edits can
+ *    commute. `AlterField` preserves the field id and makes each mutable
+ *    facet an independent optional, so concurrent alters of different
+ *    facets commute too.
  *
  * 4. Assertions carry only preconditions no post-image can reconstruct, e.g.
  *    the keys a merge-insert inserted (`AssertUniqueKeys`) or the cells an
@@ -174,6 +174,7 @@ message Action {
     // -- Schema (field-level; no wholesale SetSchema) --
     DropField drop_field = 12;
     AlterField alter_field = 13;
+    PromoteField promote_field = 29;
     // -- Index segments --
     AddIndexSegment add_index_segment = 14;
     AddIndexSegment add_index_segment_with_metadata = 27;
@@ -519,15 +520,31 @@ message DropField {
  * Each facet is optional: present means "change this facet", absent means
  * "leave unchanged". New facets are added as optional fields.
  *
- * There is no type facet: a field id is durable identity, so a cast may not
- * keep it. A cast is a DropField, an AddField with the same name and the new
- * type, and AddDataFile for the new field's data.
+ * There is no type facet. A cast replaces a field through DropField, AddField
+ * and AddDataFile. Transaction V2 expresses an identity-preserving table
+ * type promotion with a separate PromoteField action.
  */
 message AlterField {
   FieldRef field = 1;
   // A top-level field may not be renamed to a reserved system column name.
   optional string name = 2;
   optional bool nullable = 3;
+}
+
+/*
+ * Request a table-level type promotion in a Transaction V2 operation.
+ * On each replay, resolve the committed field after preceding actions and
+ * apply the table schema's type promotion rules. Subsequent actions see the
+ * promoted type. An unsupported action invalidates the whole operation.
+ */
+message PromoteField {
+  // Required committed field. Local and reserved references are invalid.
+  FieldRef field = 1;
+  /* Required target in the same encoding as lance.file.Field.logical_type.
+   * The field's type must match at read and at apply and form a supported
+   * pair with this target.
+   */
+  string target_logical_type = 2;
 }
 
 /*

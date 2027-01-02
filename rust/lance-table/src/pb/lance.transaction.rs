@@ -282,7 +282,7 @@ impl ::prost::Name for UserStep {
 pub struct Action {
     #[prost(
         oneof = "action::Action",
-        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
+        tags = "1, 26, 3, 4, 25, 2, 5, 6, 7, 8, 9, 10, 11, 12, 13, 29, 14, 27, 15, 16, 22, 23, 24, 17, 18, 20, 19, 21"
     )]
     pub action: ::core::option::Option<action::Action>,
 }
@@ -326,6 +326,8 @@ pub mod action {
         DropField(super::DropField),
         #[prost(message, tag = "13")]
         AlterField(super::AlterField),
+        #[prost(message, tag = "29")]
+        PromoteField(super::PromoteField),
         /// -- Index segments --
         #[prost(message, tag = "14")]
         AddIndexSegment(super::AddIndexSegment),
@@ -878,9 +880,9 @@ impl ::prost::Name for DropField {
 /// Each facet is optional: present means "change this facet", absent means
 /// "leave unchanged". New facets are added as optional fields.
 ///
-/// There is no type facet: a field id is durable identity, so a cast may not
-/// keep it. A cast is a DropField, an AddField with the same name and the new
-/// type, and AddDataFile for the new field's data.
+/// There is no type facet. A cast replaces a field through DropField, AddField
+/// and AddDataFile. Transaction V2 expresses an identity-preserving table
+/// type promotion with a separate PromoteField action.
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AlterField {
     #[prost(message, optional, tag = "1")]
@@ -899,6 +901,32 @@ impl ::prost::Name for AlterField {
     }
     fn type_url() -> ::prost::alloc::string::String {
         "/lance.transaction.AlterField".into()
+    }
+}
+///
+/// Request a table-level type promotion in a Transaction V2 operation.
+/// On each replay, resolve the committed field after preceding actions and
+/// apply the table schema's type promotion rules. Subsequent actions see the
+/// promoted type. An unsupported action invalidates the whole operation.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PromoteField {
+    /// Required committed field. Local and reserved references are invalid.
+    #[prost(message, optional, tag = "1")]
+    pub field: ::core::option::Option<FieldRef>,
+    /// Required target in the same encoding as lance.file.Field.logical_type.
+    /// The field's type must match at read and at apply and form a supported
+    /// pair with this target.
+    #[prost(string, tag = "2")]
+    pub target_logical_type: ::prost::alloc::string::String,
+}
+impl ::prost::Name for PromoteField {
+    const NAME: &'static str = "PromoteField";
+    const PACKAGE: &'static str = "lance.transaction";
+    fn full_name() -> ::prost::alloc::string::String {
+        "lance.transaction.PromoteField".into()
+    }
+    fn type_url() -> ::prost::alloc::string::String {
+        "/lance.transaction.PromoteField".into()
     }
 }
 ///
