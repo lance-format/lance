@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright The Lance Authors
 
 import io
+import json
 import subprocess
 import sys
 import tarfile
@@ -80,9 +81,10 @@ def test_download_lindera_ko_dic_builds_with_current_cli_flags(tmp_path, fake_li
     )
     assert (model_dir / "metadata.json").read_bytes() == b'{"name": "ko-dic"}'
     # base_tokenizer="lindera/ko-dic" reads this file to find the built dictionary.
-    assert (
-        f'dictionary: "{model_dir / "main"}"' in (model_dir / "config.yml").read_text()
-    )
+    # The path is written as a JSON string, which YAML reads as a double-quoted
+    # scalar, so Windows backslashes appear escaped in the file.
+    dictionary = json.dumps(str(model_dir / "main"))
+    assert f"dictionary: {dictionary}" in (model_dir / "config.yml").read_text()
 
 
 def test_download_lindera_keeps_existing_config(tmp_path, fake_lindera):
@@ -136,7 +138,11 @@ def test_download_lindera_config_quotes_any_model_home(
 ):
     # A Windows home ("C:\Users\...") or a quote in the path must not break the YAML.
     yaml = pytest.importorskip("yaml")
-    home = tmp_path / 'C:\\Users\\Alice "lance"'
+    if sys.platform == "win32":
+        # Windows forbids '"' in file names; tmp_path already has backslashes.
+        home = tmp_path / "Alice 'lance'"
+    else:
+        home = tmp_path / 'C:\\Users\\Alice "lance"'
     monkeypatch.setattr(download, "LANGUAGE_MODEL_HOME", str(home))
 
     download.download_lindera("ko-dic")

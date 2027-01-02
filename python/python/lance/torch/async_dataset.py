@@ -185,7 +185,9 @@ class AsyncDataset(IterableDataset):
                     ) from None
                 continue
             except (EOFError, OSError) as error:
-                self.worker.join(timeout=_QUEUE_POLL_SECONDS)
+                # A broken pipe usually means the worker is exiting. On Windows
+                # its exit code can take longer than one poll interval to appear.
+                self.worker.join(timeout=_REAP_TIMEOUT_SECONDS)
                 exit_code = self.worker.exitcode
                 status = (
                     f"exited unexpectedly with exit code {exit_code}"
