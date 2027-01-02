@@ -108,6 +108,7 @@ pub(crate) mod analysis;
 pub use analysis::{MergeOperatorSpills, MergeSubplan};
 mod assign_action;
 mod builder;
+mod dictionary_keys;
 pub(in crate::dataset) mod exec;
 mod job;
 mod logical_plan;

@@ -5,6 +5,7 @@ use super::assign_action::{
     condition_reads_target, condition_target_columns, merge_insert_action, parse_delete_condition,
     parse_update_condition,
 };
+use super::dictionary_keys::widen_join_dictionaries;
 use super::inserted_rows::KeyExistenceFilterBuilder;
 
 use super::exec::{
@@ -1562,6 +1563,13 @@ impl MergeInsertJob {
         let plan = planner
             .create_physical_plan(&logical_plan, &budget.session_ctx.state())
             .await?;
+        // A V1 file stores keys into the one dictionary of its column, so the keys
+        // of the rows that the merge carries over must stay as they are.
+        let plan = if self.params.write_version(&self.dataset) == ConcreteFileVersion::V1 {
+            plan
+        } else {
+            widen_join_dictionaries(plan)?
+        };
 
         Ok(PlannedMerge {
             plan,
