@@ -40,7 +40,7 @@ fn unsupported(reason: &str) -> MetadataExecutionError {
     MetadataExecutionError::UnsupportedMetadata(reason.into())
 }
 
-fn positive_leaves(
+pub(super) fn positive_leaves(
     query: &FtsQuery,
 ) -> std::result::Result<Vec<&MatchQuery>, MetadataExecutionError> {
     match query {

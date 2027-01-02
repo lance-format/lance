@@ -75,7 +75,6 @@ use crate::io::exec::{
 };
 use crate::{Dataset, Error, Result};
 
-use super::aggregate::AggregateExpr;
 use super::pagination_exec::field_contains_blob;
 use super::sort_view::{bound_sort_input, sort_with_byte_views};
 use super::source::TakeOperation;
@@ -610,10 +609,7 @@ impl Scanner {
     pub fn count_rows(&self) -> BoxFuture<'_, Result<u64>> {
         // Future intentionally boxed here to avoid large futures on the stack
         async move {
-            let mut scanner = self.clone();
-            scanner.aggregate(AggregateExpr::builder().count_star().build())?;
-
-            let plan = scanner.create_plan().await?;
+            let plan = self.create_count_plan().await?;
             let mut stream = execute_plan(plan, LanceExecutionOptions::default())?;
 
             // A count plan will always return a single batch with a single row.
@@ -2034,9 +2030,7 @@ impl Scanner {
     /// inspect the plan that `count_rows` actually executed.
     #[instrument(level = "info", skip(self))]
     pub async fn analyze_count_plan(&self) -> Result<String> {
-        let mut scanner = self.clone();
-        scanner.aggregate(AggregateExpr::builder().count_star().build())?;
-        let plan = scanner.create_plan().await?;
+        let plan = self.create_count_plan().await?;
         analyze_plan(
             plan,
             LanceExecutionOptions {

@@ -1735,6 +1735,42 @@ impl ResidentAddressProjection {
         None
     }
 
+    /// A local posting's cardinality is a row count only if every DocId maps
+    /// to a distinct, visible row. Check unit-stride runs without walking the
+    /// full address column. Other encodings use the checked per-hit path.
+    pub(super) fn covers_distinct_rows(
+        &self,
+        physical_rows: &std::collections::HashMap<u32, usize>,
+    ) -> bool {
+        if self.projection.live_docs.is_some() {
+            return false;
+        }
+        let mut previous = None;
+        let mut check = |first: u64, len: usize| {
+            let Some(last) = len.checked_sub(1).and_then(|n| first.checked_add(n as u64)) else {
+                return false;
+            };
+            let end = RowAddress::from(last);
+            if previous.is_some_and(|prev| prev >= first)
+                || RowAddress::from(first).fragment_id() != end.fragment_id()
+                || physical_rows
+                    .get(&end.fragment_id())
+                    .is_none_or(|rows| end.row_offset() as usize >= *rows)
+            {
+                return false;
+            }
+            previous = Some(last);
+            true
+        };
+        match self.compact_addresses() {
+            CompactRowAddresses::SingleRun { base, len } => check(*base, *len),
+            CompactRowAddresses::ContiguousRuns { runs, .. } => runs
+                .iter()
+                .all(|run| check(run.addr_start, run.doc_len as usize)),
+            _ => false,
+        }
+    }
+
     #[inline]
     fn compact_addresses(&self) -> &CompactRowAddresses {
         match &self.addresses {
@@ -4081,6 +4117,7 @@ impl PartitionDocuments {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn address_projection(&self) -> Result<ResidentAddressProjection> {
         self.address_projection_with_io_stats(None).await
     }
@@ -4701,6 +4738,12 @@ impl PartitionDocuments {
             .await
     }
 
+    pub(super) async fn large_cold_address_column(&self) -> bool {
+        self.len() > Self::SPARSE_ADDRESS_MIN_PARTITION_DOCS
+            && self.shared_addresses.load().strong_count() == 0
+            && !self.has_matching_cached_row_ids().await
+    }
+
     async fn has_matching_cached_row_ids(&self) -> bool {
         self.index_cache
             .get_with_key(&DocRowIdsKey {
@@ -4793,10 +4836,7 @@ impl PartitionDocuments {
         // is true, or caching `DocRowIdsKey` alone for Attempt-1 final address
         // resolution), falling back cleanly to budgeted sparse reads on finite
         // pool refusal or eviction races.
-        let is_large_cold = !resident_budget_refused
-            && self.len() > Self::SPARSE_ADDRESS_MIN_PARTITION_DOCS
-            && self.shared_addresses.load().strong_count() == 0
-            && !self.has_matching_cached_row_ids().await;
+        let is_large_cold = !resident_budget_refused && self.large_cold_address_column().await;
 
         if !resident_budget_refused
             && (!is_large_cold || !self.prefer_sparse_document_read(doc_ids.len()))
@@ -7028,6 +7068,32 @@ mod tests {
         AddressValues::Owned(Arc::new(CompactRowAddresses::from_raw_array(Arc::new(
             UInt64Array::from(values),
         ))))
+    }
+
+    #[test]
+    fn count_requires_in_scope_non_overlapping_runs() {
+        let compact = |values: Vec<u64>| {
+            let mut projection = resident_row_address_projection_for_test(vec![]);
+            let addresses = Arc::new(CompactRowAddresses::from_array_compact(Arc::new(
+                UInt64Array::from(values),
+            )));
+            projection.addresses = ResidentAddressValues::Owned(addresses.clone());
+            Arc::get_mut(&mut projection.projection).unwrap().addresses =
+                AddressValues::Owned(addresses);
+            projection
+        };
+        let rows = HashMap::from([(0, 5000), (7, 3000)]);
+        let run = compact((0..5000).collect());
+        assert!(run.covers_distinct_rows(&rows));
+        assert!(!run.covers_distinct_rows(&HashMap::from([(0, 4999)])));
+        let second = 7u64 << 32;
+        let mut runs = compact((0..2000).chain(second..second + 3000).collect());
+        assert!(runs.covers_distinct_rows(&rows));
+        assert!(!runs.covers_distinct_rows(&HashMap::from([(0, 5000)])));
+        Arc::get_mut(&mut runs.projection).unwrap().live_docs = Some(Arc::new((0..4999).collect()));
+        assert!(!runs.covers_distinct_rows(&rows));
+        assert!(!compact((0..2500).chain(2499..4999).collect()).covers_distinct_rows(&rows));
+        assert!(!compact((2500..5000).chain(0..2500).collect()).covers_distinct_rows(&rows));
     }
 
     #[tokio::test]

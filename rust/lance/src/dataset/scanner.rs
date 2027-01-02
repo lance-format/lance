@@ -15,6 +15,7 @@ mod aggregate_split;
 mod builder;
 mod filter_schema;
 pub(crate) mod fts;
+mod fts_count;
 mod fts_metadata;
 mod fts_selection;
 mod list_structure;
