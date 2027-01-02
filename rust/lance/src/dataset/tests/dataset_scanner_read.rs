@@ -1509,7 +1509,7 @@ async fn test_batch_size() {
 #[case::binary(false)]
 #[case::utf8(true)]
 #[tokio::test]
-async fn filtered_variable_projection_preserves_automatic_row_batches(#[case] utf8: bool) {
+async fn filtered_variable_projection_uses_automatic_byte_target(#[case] utf8: bool) {
     let text = "x".repeat(17 * 1024 * 1024);
     let values = ["first", text.as_str(), "last", ""];
     let payload: ArrayRef = if utf8 {
@@ -1554,6 +1554,7 @@ async fn filtered_variable_projection_preserves_automatic_row_batches(#[case] ut
         if let Some(limit) = limit {
             scanner.batch_size_bytes(limit);
         }
+        let expected = limit.or(Some(16 * 1024 * 1024));
         let plan = scanner.create_plan().await.unwrap();
         assert_eq!(
             find_filtered_read(plan.as_ref())
@@ -1562,7 +1563,7 @@ async fn filtered_variable_projection_preserves_automatic_row_batches(#[case] ut
                 .file_reader_options
                 .as_ref()
                 .and_then(|opts| opts.batch_size_bytes),
-            limit
+            expected
         );
         let result = scanner.try_into_batch().await.unwrap();
         assert_eq!(result.num_rows(), 1);
@@ -2654,7 +2655,7 @@ async fn dictionary_projection_uses_the_width_of_its_other_columns() {
     for (projection, filter, explicit, expected) in [
         (vec!["id", "tag"], false, None, None),
         (vec!["tag", "wide"], false, None, Some(16 << 20)),
-        (vec!["tag", "wide"], true, None, None),
+        (vec!["tag", "wide"], true, None, Some(16 << 20)),
         (vec!["id", "tag"], false, Some(1024), Some(1024)),
     ] {
         let mut scanner = ds.scan();
