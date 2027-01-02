@@ -12,7 +12,8 @@ use crate::cast_preservation::CastPreservingSimplifier;
 use crate::exec::{LanceExecutionOptions, get_session_context};
 use crate::expr::safe_coerce_scalar;
 use crate::logical_expr::{
-    ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt, resolve_expr,
+    ColumnTypes, coerce_filter_type_to_boolean, get_as_string_scalar_opt,
+    promote_integer_arithmetic, resolve_expr,
 };
 use crate::membership::protect_memberships;
 use crate::numeric_coercion::{fold_decimal_casts, unwrap_widening_casts};
@@ -1527,6 +1528,42 @@ impl Planner {
     /// Note: the returned expression must be passed through `optimize_filter()`
     /// before being passed to `create_physical_expr()`.
     pub fn parse_expr(&self, expr: &str) -> Result<Expr> {
+        self.parse_expr_with(expr, |expr, schema| resolve_expr(expr, schema))
+    }
+
+    /// Like [`Self::parse_expr`], for a value that the caller casts to a type of
+    /// its own, such as that of the column an update assigns the value to.
+    ///
+    /// `parse_expr` keeps the type of an integer column in arithmetic with a
+    /// literal, so `qty * 100` on a `UInt8` column fails past 255. Here the result
+    /// has the type DataFusion promotes it to.
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    ///
+    /// use arrow_schema::{DataType, Field, Schema};
+    /// use datafusion::prelude::{col, lit};
+    /// use lance_datafusion::planner::Planner;
+    ///
+    /// let schema = Schema::new(vec![Field::new("qty", DataType::UInt8, true)]);
+    /// let planner = Planner::new(Arc::new(schema));
+    /// let expr = planner.parse_promoted_expr("qty * 100").unwrap();
+    /// assert_eq!(expr, col("qty") * lit(100_i64));
+    /// ```
+    pub fn parse_promoted_expr(&self, expr: &str) -> Result<Expr> {
+        self.parse_expr_with(expr, |expr, schema| {
+            Ok(match promote_integer_arithmetic(expr, schema)? {
+                Some((promoted, _)) => promoted,
+                None => resolve_expr(expr, schema)?,
+            })
+        })
+    }
+
+    fn parse_expr_with(
+        &self,
+        expr: &str,
+        resolve: impl FnOnce(&Expr, &Schema) -> Result<Expr>,
+    ) -> Result<Expr> {
         // Literal names win. Skip quoted spellings if none can match.
         if !expr.starts_with('`')
             || *self.has_backtick_prefix.get_or_init(|| {
@@ -1554,8 +1591,7 @@ impl Planner {
         let ast_expr = parse_sql_expr(expr)?;
         let expr = self.rewrite_json_access(self.parse_sql_expr(&ast_expr)?)?;
         let schema = Schema::try_from_arrow_without_primary_key_validation(self.schema.as_ref())?;
-        let resolved = resolve_expr(&expr, &schema)?;
-        Ok(resolved)
+        resolve(&expr, &schema)
     }
 
     /// Try to decode bytes from hex literal string.
@@ -4148,7 +4184,8 @@ mod tests {
         let planner = Planner::new(schema);
 
         let expr = planner.parse_expr("id + 1").unwrap();
-        assert_eq!(expr, col("id") + lit(1_i32));
+        let sum = Box::new(col("id") + lit(1_i64));
+        assert_eq!(expr, Expr::Cast(Cast::new(sum, DataType::Int32)));
     }
 
     #[test]

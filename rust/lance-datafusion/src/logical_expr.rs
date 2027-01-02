@@ -354,6 +354,10 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
             equal.is_true()
         });
     }
+    if let Some((promoted, column_type)) = promote_integer_arithmetic(expr, schema)? {
+        // Keep the column's type, but fail on a result it does not hold.
+        return Ok(cast(promoted, column_type));
+    }
     match expr {
         // A predicate wrapped in NOT or IS [NOT] TRUE/FALSE compares the same
         // literal, so it has to be narrowed the same way.
@@ -454,6 +458,43 @@ pub fn resolve_expr(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
         },
         _ => resolve_nested(expr, schema),
     }
+}
+
+/// The sum, difference or product of an integer column and an integer literal,
+/// left for DataFusion to promote, and the type of the column. `None` for any
+/// other expression, or when the literal is not one that [`resolve_expr`] narrows
+/// to the column's type.
+///
+/// In the column's type the result can wrap: `qty * 100` on a `UInt8` column
+/// would be 32 where `qty` is 200.
+pub(crate) fn promote_integer_arithmetic(
+    expr: &Expr,
+    schema: &dyn ColumnTypes,
+) -> Result<Option<(Expr, DataType)>> {
+    let Expr::BinaryExpr(BinaryExpr { left, op, right }) = expr else {
+        return Ok(None);
+    };
+    if !matches!(op, Operator::Plus | Operator::Minus | Operator::Multiply) {
+        return Ok(None);
+    }
+    let ((column, Expr::Literal(value, _)) | (Expr::Literal(value, _), column)) =
+        (left.as_ref(), right.as_ref())
+    else {
+        return Ok(None);
+    };
+    let Some(column_type) = resolve_column_type(column, schema) else {
+        return Ok(None);
+    };
+    let value_type = value.data_type();
+    // A literal of the column's own type is not narrowed.
+    if !column_type.is_integer()
+        || !value_type.is_integer()
+        || value_type == column_type
+        || safe_coerce_scalar(value, &column_type).is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some((resolve_nested(expr, schema)?, column_type)))
 }
 
 /// `x IS NOT DISTINCT FROM v` with a non-NULL literal `v` is `(x = v) IS TRUE`,
@@ -578,9 +619,10 @@ fn resolve_operand(expr: &Expr, schema: &dyn ColumnTypes) -> Result<Expr> {
 
 /// Whether `op` is arithmetic on its operands. A literal operand of
 /// arithmetic on a column is narrowed to the column's type when it converts,
-/// so `int32_col * 2` stays `Int32`. One that does not, such as the `1.5` in
-/// `int32_col * 1.5` or the `300` in `uint8_col + 300`, is left for DataFusion
-/// to promote, as it is in arithmetic nested in another expression.
+/// so `int32_col * 2` stays `Int32`; [`promote_integer_arithmetic`] handles the
+/// integer operators that can overflow that type. One that does not, such as
+/// the `1.5` in `int32_col * 1.5` or the `300` in `uint8_col + 300`, is left for
+/// DataFusion to promote, as it is in arithmetic nested in another expression.
 fn is_arithmetic(op: &Operator) -> bool {
     op.is_numerical_operators()
         || matches!(
@@ -1517,6 +1559,48 @@ mod tests {
             .unwrap();
         let value = ScalarValue::try_from_array(result.as_ref(), 0).unwrap();
         assert_eq!(value.to_string(), expected, "{sql}: {value:?}");
+    }
+
+    /// Arithmetic with a literal keeps the type of an integer column.
+    #[rstest::rstest]
+    #[case::sum("i + 1", ScalarValue::Int8(Some(101)))]
+    #[case::sum_reversed("1 + i", ScalarValue::Int8(Some(101)))]
+    #[case::difference("u - 1", ScalarValue::UInt8(Some(254)))]
+    #[case::product("i * -1", ScalarValue::Int8(Some(-100)))]
+    #[case::unsigned_64_bit("w - 1", ScalarValue::UInt64(Some(u64::MAX - 1)))]
+    fn arithmetic_with_literal_keeps_column_type(#[case] sql: &str, #[case] expected: ScalarValue) {
+        assert_eq!(evaluate_on_integers(sql).unwrap(), expected, "{sql}");
+    }
+
+    /// A result the column's type does not hold is an error, not a wrapped value.
+    #[rstest::rstest]
+    #[case::sum("i + 28")]
+    #[case::product("i * 2")]
+    #[case::product_reversed("2 * i")]
+    #[case::unsigned_sum("u + 1")]
+    #[case::below_zero("z - 1")]
+    #[case::literal_first("1 - u")]
+    #[case::unsigned_64_bit("w + 1")]
+    fn arithmetic_with_literal_does_not_wrap(#[case] sql: &str) {
+        let result = evaluate_on_integers(sql);
+        assert!(result.is_err(), "{sql} wrapped to {result:?}");
+    }
+
+    /// Plans `sql` as a projection does and evaluates it on one row.
+    fn evaluate_on_integers(sql: &str) -> Result<ScalarValue> {
+        let batch = arrow_array::record_batch!(
+            ("i", Int8, [100]),
+            ("u", UInt8, [255]),
+            ("z", UInt32, [0]),
+            ("w", UInt64, [u64::MAX])
+        )?;
+        let planner = crate::planner::Planner::new(batch.schema());
+        let expr = planner.optimize_expr(planner.parse_expr(sql)?)?;
+        let value = planner
+            .create_physical_expr(&expr)?
+            .evaluate(&batch)?
+            .into_array(1)?;
+        Ok(ScalarValue::try_from_array(value.as_ref(), 0)?)
     }
 
     /// `IS [NOT] DISTINCT FROM` a value the column type cannot hold compares
