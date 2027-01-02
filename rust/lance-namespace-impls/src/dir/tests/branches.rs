@@ -1081,16 +1081,28 @@ async fn test_branch_name_validation_rejects_traversal() {
     let err = list_versions(&namespace, "users", Some("../evil")).await;
     assert!(err.is_err());
     assert!(err.unwrap_err().to_string().contains("invalid branch name"));
+
+    // A schema change validates the branch before opening any dataset.
+    let err = namespace
+        .alter_table_drop_columns(AlterTableDropColumnsRequest {
+            id: Some(vec!["users".to_string()]),
+            branch: Some("../evil".to_string()),
+            columns: vec!["name".to_string()],
+            ..Default::default()
+        })
+        .await;
+    assert!(err.unwrap_err().to_string().contains("invalid branch name"));
 }
 
 #[tokio::test]
 async fn test_branch_ops_reject_zombie_branch() {
     use futures::TryStreamExt;
     use lance_namespace::models::{
-        AnalyzeTableQueryPlanRequest, BatchDeleteTableVersionsRequest, CreateTableVersionRequest,
-        DescribeTableIndexStatsRequest, DropTableIndexRequest, ExplainTableQueryPlanRequest,
-        ListTableIndicesRequest, RestoreTableRequest, UpdateTableSchemaMetadataRequest,
-        VersionRange,
+        AddColumnsEntry, AlterColumnsEntry, AlterTableAddColumnsRequest,
+        AlterTableAlterColumnsRequest, AnalyzeTableQueryPlanRequest,
+        BatchDeleteTableVersionsRequest, CreateTableVersionRequest, DescribeTableIndexStatsRequest,
+        DropTableIndexRequest, ExplainTableQueryPlanRequest, ListTableIndicesRequest,
+        RestoreTableRequest, UpdateTableSchemaMetadataRequest, VersionRange,
     };
 
     let (namespace, _temp_dir) = create_test_namespace().await;
@@ -1301,6 +1313,46 @@ async fn test_branch_ops_reject_zombie_branch() {
             })
             .await,
     );
+
+    // Schema changes resolve the branch before opening a dataset, so a zombie
+    // branch is rejected rather than altering main (which would succeed here).
+    let mut add = AddColumnsEntry::new("doubled".to_string());
+    add.expression = Some(Some("id * 2".to_string()));
+    rejected(
+        "add_columns",
+        namespace
+            .alter_table_add_columns(AlterTableAddColumnsRequest {
+                id: id.clone(),
+                branch: ghost.clone(),
+                new_columns: vec![add],
+                ..Default::default()
+            })
+            .await,
+    );
+    let mut rename = AlterColumnsEntry::new("name".to_string());
+    rename.rename = Some(Some("label".to_string()));
+    rejected(
+        "alter_columns",
+        namespace
+            .alter_table_alter_columns(AlterTableAlterColumnsRequest {
+                id: id.clone(),
+                branch: ghost.clone(),
+                alterations: vec![rename],
+                ..Default::default()
+            })
+            .await,
+    );
+    rejected(
+        "drop_columns",
+        namespace
+            .alter_table_drop_columns(AlterTableDropColumnsRequest {
+                id: id.clone(),
+                branch: ghost.clone(),
+                columns: vec!["name".to_string()],
+                ..Default::default()
+            })
+            .await,
+    );
 }
 
 /// Data operations that name a branch run on it and leave main untouched.
@@ -1378,16 +1430,25 @@ async fn test_data_ops_on_branch_leave_main_untouched() {
     assert_eq!(rows, 1);
 }
 
-/// Column alterations only run on main, and an explain whose query names
-/// another branch is ambiguous, so both fail instead of running on main.
+/// Column alterations on a named branch commit to that branch in both
+/// discovery modes, and leave main's schema, version and rows untouched.
+#[rstest]
+#[case::directory(false)]
+#[case::manifest(true)]
 #[tokio::test]
-async fn test_unsupported_branch_requests_fail() {
+async fn test_schema_changes_on_branch_leave_main_untouched(#[case] manifest_enabled: bool) {
     use lance_namespace::models::{
         AddColumnsEntry, AlterColumnsEntry, AlterTableAddColumnsRequest,
-        AlterTableAlterColumnsRequest, AlterTableDropColumnsRequest, ExplainTableQueryPlanRequest,
+        AlterTableAlterColumnsRequest,
     };
 
-    let (namespace, _temp_dir) = create_test_namespace().await;
+    let temp = TempStdDir::default();
+    let namespace = DirectoryNamespaceBuilder::new(temp.to_str().unwrap())
+        .manifest_enabled(manifest_enabled)
+        .dir_listing_enabled(!manifest_enabled)
+        .build()
+        .await
+        .unwrap();
     create_scalar_table(&namespace, "users").await;
     create_branch_with_commits(&namespace, "users", "exp", 1).await;
     let id = Some(vec!["users".to_string()]);
@@ -1395,52 +1456,105 @@ async fn test_unsupported_branch_requests_fail() {
 
     let mut add = AddColumnsEntry::new("doubled".to_string());
     add.expression = Some(Some("id * 2".to_string()));
+    let response = namespace
+        .alter_table_add_columns(AlterTableAddColumnsRequest {
+            id: id.clone(),
+            branch: exp.clone(),
+            new_columns: vec![add],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.version, 3);
+    assert_eq!(
+        namespace
+            .count_table_rows(CountTableRowsRequest {
+                id: id.clone(),
+                branch: exp.clone(),
+                predicate: Some("doubled = id * 2".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        5
+    );
+
     let mut rename = AlterColumnsEntry::new("name".to_string());
     rename.rename = Some(Some("label".to_string()));
-    let results = [
-        namespace
-            .alter_table_add_columns(AlterTableAddColumnsRequest {
-                id: id.clone(),
-                branch: exp.clone(),
-                new_columns: vec![add],
-                ..Default::default()
-            })
-            .await
-            .map(|_| ()),
-        namespace
-            .alter_table_alter_columns(AlterTableAlterColumnsRequest {
-                id: id.clone(),
-                branch: exp.clone(),
-                alterations: vec![rename],
-                ..Default::default()
-            })
-            .await
-            .map(|_| ()),
-        namespace
-            .alter_table_drop_columns(AlterTableDropColumnsRequest {
-                id: id.clone(),
-                branch: exp.clone(),
-                columns: vec!["name".to_string()],
-                ..Default::default()
-            })
-            .await
-            .map(|_| ()),
-    ];
-    for result in results {
-        let err = result.unwrap_err();
-        assert!(
-            err.to_string().contains("does not support branch 'exp'"),
-            "{err}"
-        );
-    }
-    let main = open_dataset(&namespace, "users").await;
-    let fields: Vec<_> = main
-        .schema()
+    let response = namespace
+        .alter_table_alter_columns(AlterTableAlterColumnsRequest {
+            id: id.clone(),
+            branch: exp.clone(),
+            alterations: vec![rename],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.version, 4);
+
+    let response = namespace
+        .alter_table_drop_columns(AlterTableDropColumnsRequest {
+            id: id.clone(),
+            branch: exp.clone(),
+            columns: vec!["doubled".to_string()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(response.version, 5);
+
+    let describe = |branch: Option<String>| DescribeTableRequest {
+        id: Some(vec!["users".to_string()]),
+        branch,
+        load_detailed_metadata: Some(true),
+        ..Default::default()
+    };
+    let branch_resp = namespace
+        .describe_table(describe(exp.clone()))
+        .await
+        .unwrap();
+    assert_eq!(branch_resp.version, Some(5));
+    let branch_fields: Vec<_> = branch_resp
+        .schema
+        .unwrap()
         .fields
         .iter()
         .map(|f| f.name.clone())
         .collect();
-    assert_eq!(fields, ["id", "name"]);
+    assert_eq!(branch_fields, ["id", "label"]);
+
+    let main_resp = namespace.describe_table(describe(None)).await.unwrap();
+    assert_eq!(main_resp.version, Some(1));
+    let main_fields: Vec<_> = main_resp
+        .schema
+        .unwrap()
+        .fields
+        .iter()
+        .map(|f| f.name.clone())
+        .collect();
+    assert_eq!(main_fields, ["id", "name"]);
+    assert_eq!(
+        namespace
+            .count_table_rows(CountTableRowsRequest {
+                id: id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+        3
+    );
+}
+
+/// An explain whose query names another branch is ambiguous, so it fails
+/// instead of running on main.
+#[tokio::test]
+async fn test_explain_rejects_conflicting_branch_selectors() {
+    use lance_namespace::models::ExplainTableQueryPlanRequest;
+
+    let (namespace, _temp_dir) = create_test_namespace().await;
+    create_scalar_table(&namespace, "users").await;
+    let id = Some(vec!["users".to_string()]);
+    let exp = Some("exp".to_string());
 
     let err = namespace
         .explain_table_query_plan(ExplainTableQueryPlanRequest {

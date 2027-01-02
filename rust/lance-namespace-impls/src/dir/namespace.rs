@@ -12,7 +12,7 @@ use lance::dataset::{
 };
 use lance::index::DatasetIndexExt;
 use lance::index::vector::utils::infer_vector_dim;
-use lance_core::{Error, Result, box_error};
+use lance_core::{Error, Result};
 use lance_derive::async_trait;
 use lance_index::{IndexType, is_system_index};
 use lance_io::storage::{Error as StorageError, Path, PathPart};
@@ -777,40 +777,13 @@ impl LanceNamespace for DirectoryNamespace {
         &self,
         request: AlterTableAddColumnsRequest,
     ) -> Result<AlterTableAddColumnsResponse> {
-        Self::ensure_main_branch(request.branch.as_deref(), "alter_table_add_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
+        let branch = Self::normalized_branch(request.branch.as_deref())?;
+        if branch.is_none()
+            && let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await?
+        {
             return manifest_ns.alter_table_add_columns(request).await;
         }
-
-        // The table is found by directory listing: open it directly via its URI
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_open_uri(&table_name);
-
-        // Check table existence and deregistration status before opening the dataset
-        let status = self.check_table_status(&table_name).await?;
-        if !status.exists {
-            return Err(NamespaceError::TableNotFound {
-                message: table_name,
-            }
-            .into());
-        }
-        if status.is_deregistered {
-            return Err(NamespaceError::TableNotFound {
-                message: format!("Table is deregistered: {}", table_name),
-            }
-            .into());
-        }
-
-        let mut dataset = self
-            .configured_builder(&table_uri)
-            .load()
-            .await
-            .map_err(|e| {
-                Error::io_source(box_error(std::io::Error::other(format!(
-                    "Failed to open dataset: {}",
-                    e
-                ))))
-            })?;
+        let (mut dataset, table_uri) = self.dataset_for_schema_change(&request.id, branch).await?;
 
         let sql_expressions = build_sql_expressions(&request.new_columns)?;
 
@@ -831,39 +804,13 @@ impl LanceNamespace for DirectoryNamespace {
         &self,
         request: AlterTableAlterColumnsRequest,
     ) -> Result<AlterTableAlterColumnsResponse> {
-        Self::ensure_main_branch(request.branch.as_deref(), "alter_table_alter_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
+        let branch = Self::normalized_branch(request.branch.as_deref())?;
+        if branch.is_none()
+            && let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await?
+        {
             return manifest_ns.alter_table_alter_columns(request).await;
         }
-
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_open_uri(&table_name);
-
-        // Check table existence and deregistration status before opening the dataset
-        let status = self.check_table_status(&table_name).await?;
-        if !status.exists {
-            return Err(NamespaceError::TableNotFound {
-                message: table_name,
-            }
-            .into());
-        }
-        if status.is_deregistered {
-            return Err(NamespaceError::TableNotFound {
-                message: format!("Table is deregistered: {}", table_name),
-            }
-            .into());
-        }
-
-        let mut dataset = self
-            .configured_builder(&table_uri)
-            .load()
-            .await
-            .map_err(|e| {
-                Error::io_source(box_error(std::io::Error::other(format!(
-                    "Failed to open dataset: {}",
-                    e
-                ))))
-            })?;
+        let (mut dataset, table_uri) = self.dataset_for_schema_change(&request.id, branch).await?;
 
         let alterations = build_column_alterations(&request.alterations)?;
 
@@ -880,39 +827,13 @@ impl LanceNamespace for DirectoryNamespace {
         &self,
         request: AlterTableDropColumnsRequest,
     ) -> Result<AlterTableDropColumnsResponse> {
-        Self::ensure_main_branch(request.branch.as_deref(), "alter_table_drop_columns")?;
-        if let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await? {
+        let branch = Self::normalized_branch(request.branch.as_deref())?;
+        if branch.is_none()
+            && let Some(manifest_ns) = self.manifest_ns_for_schema_change(&request.id).await?
+        {
             return manifest_ns.alter_table_drop_columns(request).await;
         }
-
-        let table_name = Self::table_name_from_id(&request.id)?;
-        let table_uri = self.table_open_uri(&table_name);
-
-        // Check table existence and deregistration status before opening the dataset
-        let status = self.check_table_status(&table_name).await?;
-        if !status.exists {
-            return Err(NamespaceError::TableNotFound {
-                message: table_name,
-            }
-            .into());
-        }
-        if status.is_deregistered {
-            return Err(NamespaceError::TableNotFound {
-                message: format!("Table is deregistered: {}", table_name),
-            }
-            .into());
-        }
-
-        let mut dataset = self
-            .configured_builder(&table_uri)
-            .load()
-            .await
-            .map_err(|e| {
-                Error::io_source(box_error(std::io::Error::other(format!(
-                    "Failed to open dataset: {}",
-                    e
-                ))))
-            })?;
+        let (mut dataset, table_uri) = self.dataset_for_schema_change(&request.id, branch).await?;
 
         let columns: Vec<&str> = request.columns.iter().map(|s| s.as_str()).collect();
         dataset
