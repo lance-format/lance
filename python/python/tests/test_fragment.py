@@ -369,6 +369,14 @@ def test_overwrite_with_fragments_staged_in_default_mode(
     assert ds.to_table() == data
 
 
+def test_fragment_create_rejects_fractional_dictionary_integer(tmp_path):
+    schema = pa.schema([("qty", pa.int64())])
+    with pytest.raises(ValueError, match="fractional value.*qty"):
+        LanceFragment.create(
+            tmp_path / "invalid", {b"qty": [1.75]}, schema=schema, mode="create"
+        )
+
+
 def test_write_legacy_fragment(tmp_path: Path):
     tab = pa.table({"a": range(1024)})
     frag = LanceFragment.create(tmp_path, tab, data_storage_version="legacy")

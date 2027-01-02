@@ -6,6 +6,7 @@ import os
 import time
 import uuid
 import weakref
+from collections import ChainMap, UserDict
 
 import lance
 import numpy as np
@@ -964,6 +965,38 @@ def test_shard_writer_delete_binding_masks_base_row(tmp_path):
     assert 2 not in rows, "deleted base row should be masked by the tombstone"
     assert rows[3] == "base_3"
     assert rows[4] == "writer_4"
+
+
+@pytest.mark.parametrize("operation", ["put", "delete"])
+def test_shard_writer_rejects_fractional_dictionary_key(tmp_path, operation):
+    ds = lance.write_dataset(_lookup_table([1, 2], "base"), tmp_path / "base")
+    ds.initialize_mem_wal()
+    schema = (
+        _LOOKUP_SCHEMA
+        if operation == "put"
+        else pa.schema([_LOOKUP_SCHEMA.field("id")])
+    )
+    data = {b"id": [1.75]}
+    if operation == "put":
+        data[b"name"] = ["incorrect"]
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        with pytest.raises(ValueError, match="fractional value.*id"):
+            getattr(writer, operation)(data, schema=schema)
+        assert writer.lsm_scanner().to_table().sort_by("id") == _lookup_table(
+            [1, 2], "base"
+        )
+
+
+@pytest.mark.parametrize("mapping_type", [UserDict, ChainMap])
+def test_shard_writer_indexed_mapping_delete_preserves_key(tmp_path, mapping_type):
+    ds = lance.write_dataset(_lookup_table([0, 4, 7], "base"), tmp_path / "base")
+    ds.initialize_mem_wal()
+    with ds.mem_wal_writer(str(uuid.uuid4())) as writer:
+        writer.delete(
+            {"id": mapping_type({0: 4})}, schema=pa.schema([_LOOKUP_SCHEMA.field("id")])
+        )
+        writer.flush()
+    assert LsmScanner.latest(ds).to_table().sort_by("id")["id"].to_pylist() == [0, 7]
 
 
 @pytest.mark.parametrize("operation", ["put", "delete"])
