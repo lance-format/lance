@@ -280,3 +280,32 @@ def test_pydantic_integer_float16_overflow(tmp_path, entry_point, nested):
         with pytest.raises(ValueError, match=r"Floating-point overflow.*value"):
             write(*args, [row(value)], tmp_path, schema=schema, mode="append")
         assert lance.dataset(tmp_path).version == version
+
+
+@pytest.mark.parametrize("entry_point", ["write_dataset", "from_pydantic_model"])
+def test_pydantic_numpy_integer_float16_overflow(tmp_path, entry_point):
+    import lance
+    import numpy as np
+    from pydantic import field_serializer
+
+    class Row(BaseModel):
+        value: int
+
+        @field_serializer("value")
+        def serialize_value(self, value):
+            return np.int32(value)
+
+    write = lance.write_dataset
+    args = ()
+    if entry_point == "from_pydantic_model":
+        write = lance.LanceDataset.from_pydantic_model
+        args = (Row,)
+
+    schema = pa.schema([("value", pa.float16())])
+    ds = write(*args, [Row(value=-65504), Row(value=65504)], tmp_path, schema=schema)
+    assert ds.to_table()["value"].to_pylist() == [-65504.0, 65504.0]
+    version = ds.version
+    for value in [np.iinfo(np.int32).min, np.iinfo(np.int32).max]:
+        with pytest.raises(ValueError, match="Floating-point overflow.*value"):
+            write(*args, [Row(value=value)], tmp_path, schema=schema, mode="append")
+        assert lance.dataset(tmp_path).version == version
