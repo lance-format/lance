@@ -996,6 +996,138 @@ async fn test_merge_insert_partial_blob_v2_source(#[values(false, true)] indexed
     );
 }
 
+/// A source may supply only some children of a struct. The blob it leaves out
+/// keeps its payload, whether the merge updates part of a fragment or all of it.
+#[rstest::rstest]
+#[case::blob_v2(LanceFileVersion::V2_2, true)]
+#[case::legacy_blob(LanceFileVersion::V2_1, false)]
+#[tokio::test]
+async fn test_merge_insert_updates_sibling_of_nested_blob(
+    #[case] version: LanceFileVersion,
+    #[case] blob_v2: bool,
+    #[values(false, true)] indexed: bool,
+    #[values(false, true)] whole_fragment: bool,
+) {
+    let payloads: [&[u8]; 4] = [b"zero", b"one", b"two", b"three"];
+    let (image_field, images): (Field, ArrayRef) = if blob_v2 {
+        let mut images = BlobArrayBuilder::new(payloads.len());
+        for payload in payloads {
+            images.push_bytes(payload).unwrap();
+        }
+        (blob_field("image", true), images.finish().unwrap())
+    } else {
+        (
+            Field::new("image", DataType::LargeBinary, true).with_metadata(HashMap::from([(
+                BLOB_META_KEY.to_string(),
+                "true".to_string(),
+            )])),
+            Arc::new(LargeBinaryArray::from(payloads.to_vec())),
+        )
+    };
+    let caption_field = Field::new("caption", DataType::Utf8, true);
+    let captions = Arc::new(StringArray::from(vec!["a", "b", "c", "d"])) as ArrayRef;
+    let media = StructArray::from(vec![
+        (Arc::new(image_field), images),
+        (Arc::new(caption_field.clone()), captions),
+    ]);
+    let target = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int64Array::from(vec![0, 1, 2, 3])) as ArrayRef,
+        ),
+        ("media", Arc::new(media) as ArrayRef),
+    ])
+    .unwrap();
+    let mut dataset = InsertBuilder::new("memory://")
+        .with_params(&WriteParams {
+            data_storage_version: Some(version),
+            ..Default::default()
+        })
+        .execute(vec![target])
+        .await
+        .unwrap();
+    if indexed {
+        dataset
+            .create_index(
+                &["id"],
+                IndexType::Scalar,
+                None,
+                &ScalarIndexParams::default(),
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let updated_ids: Vec<i64> = if whole_fragment {
+        vec![0, 1, 2, 3]
+    } else {
+        vec![1, 3]
+    };
+    let new_captions = updated_ids
+        .iter()
+        .map(|id| format!("new {id}"))
+        .collect::<Vec<_>>();
+    let media = StructArray::from(vec![(
+        Arc::new(caption_field),
+        Arc::new(StringArray::from(new_captions)) as ArrayRef,
+    )]);
+    let source = RecordBatch::try_from_iter([
+        (
+            "id",
+            Arc::new(Int64Array::from(updated_ids.clone())) as ArrayRef,
+        ),
+        ("media", Arc::new(media) as ArrayRef),
+    ])
+    .unwrap();
+    let (dataset, stats) = MergeInsertBuilder::try_new(Arc::new(dataset), vec!["id".into()])
+        .unwrap()
+        .when_matched(WhenMatched::UpdateAll)
+        .when_not_matched(WhenNotMatched::DoNothing)
+        .try_build()
+        .unwrap()
+        .execute_batches(vec![source])
+        .await
+        .unwrap();
+    assert_eq!(stats.num_updated_rows, updated_ids.len() as u64);
+
+    let batch = dataset
+        .scan()
+        .project(&["id", "media.caption"])
+        .unwrap()
+        .try_into_batch()
+        .await
+        .unwrap();
+    let ids = batch["id"].as_primitive::<arrow_array::types::Int64Type>();
+    let captions = batch["media.caption"].as_string::<i32>();
+    let blobs = dataset
+        .take_blobs_by_indices(&[0, 1, 2, 3], "media.image")
+        .await
+        .unwrap();
+    let mut actual = Vec::new();
+    for (row, blob) in blobs.into_iter().enumerate() {
+        actual.push((
+            ids.value(row),
+            captions.value(row).to_string(),
+            blob.unwrap().read().await.unwrap().to_vec(),
+        ));
+    }
+    actual.sort();
+    let expected = (0..4)
+        .zip(["a", "b", "c", "d"])
+        .zip(payloads)
+        .map(|((id, caption), payload)| {
+            let caption = if updated_ids.contains(&id) {
+                format!("new {id}")
+            } else {
+                caption.to_string()
+            };
+            (id, caption, payload.to_vec())
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+}
+
 #[tokio::test]
 async fn test_merge_insert_preserves_carried_external_blob() {
     use crate::{BlobArrayBuilder, blob_field};
