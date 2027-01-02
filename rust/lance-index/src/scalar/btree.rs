@@ -8877,6 +8877,79 @@ mod tests {
         assert!(index.index_cache.get_with_key(&point_key).await.is_none());
     }
 
+    #[tokio::test]
+    async fn test_btree_result_cache_caches_timestamp_ranges_and_is_null() {
+        let tz: Option<Arc<str>> = Some(Arc::from("Asia/Shanghai"));
+        // 280 NULLs (140 pages) + 360 timestamps (180 pages), both >= MIN_MATCHED_PAGES (128).
+        let values = (0..640_i64)
+            .map(|i| (i >= 280).then_some(1_700_000_000_000 + i * 1000))
+            .collect::<Vec<_>>();
+        let ts_array = Arc::new(
+            arrow_array::TimestampMillisecondArray::from(values).with_timezone_opt(tz.clone()),
+        );
+        let row_ids = (0..640_u32)
+            .map(|i| u64::from(RowAddress::new_from_parts(i % 16, i / 16)))
+            .collect::<Vec<_>>();
+        let row_addr_array = Arc::new(arrow_array::UInt64Array::from(row_ids.clone()));
+        let schema = Arc::new(Schema::new(vec![
+            Field::new(
+                "value",
+                DataType::Timestamp(arrow_schema::TimeUnit::Millisecond, tz.clone()),
+                true,
+            ),
+            Field::new("_rowaddr", DataType::UInt64, false),
+        ]));
+        let data = RecordBatch::try_new(schema.clone(), vec![ts_array, row_addr_array]).unwrap();
+        let stream = Box::pin(RecordBatchStreamAdapter::new(
+            schema.clone(),
+            stream::once(async move { Ok(data) }),
+        )) as SendableRecordBatchStream;
+        let stream = break_stream(stream, 2).map_err(DataFusionError::from);
+        let stream = Box::pin(RecordBatchStreamAdapter::new(schema, stream));
+        let store = Arc::new(LanceIndexStore::new(
+            Arc::new(Storage::memory()),
+            Path::default(),
+            Arc::new(LanceCache::no_cache()),
+        ));
+        train_btree_index(stream, store.as_ref(), 2, None, None)
+            .await
+            .unwrap();
+        let cache = LanceCache::with_capacity(32 * 1024 * 1024);
+        let index = BTreeIndex::load(store, None, &cache, true).await.unwrap();
+
+        let range = SargableQuery::Range(
+            Bound::Included(ScalarValue::TimestampMillisecond(
+                Some(1_700_000_280_000),
+                tz.clone(),
+            )),
+            Bound::Included(ScalarValue::TimestampMillisecond(
+                Some(1_700_000_639_000),
+                tz,
+            )),
+        );
+        let is_null = SargableQuery::IsNull();
+        let options = SearchOptions::default().with_track_nulls(false);
+
+        for (query, expected_len) in [(&range, 360_u64), (&is_null, 280_u64)] {
+            // First two searches warm & admit into result cache; third hits in 1 lookup.
+            for _ in 0..2 {
+                let res = index
+                    .search_with_options(query, options, &NoOpMetricsCollector)
+                    .await
+                    .unwrap();
+                assert_eq!(res.row_addrs().len(), Some(expected_len));
+            }
+            let warm = LocalMetricsCollector::default();
+            let res = index
+                .search_with_options(query, options, &warm)
+                .await
+                .unwrap();
+            assert_eq!(res.row_addrs().len(), Some(expected_len));
+            assert_eq!(warm.index_cache_hits(), 1);
+            assert_eq!(warm.index_cache_misses(), 0);
+        }
+    }
+
     fn assert_state_roundtrips(state: &BTreeIndexState) {
         let restored = deserialize_state(serialize_state(state)).unwrap();
         assert_eq!(restored.page_lookup, state.page_lookup);

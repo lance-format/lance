@@ -25,8 +25,12 @@ use crate::scalar::{SargableQuery, SearchOptions};
 pub(super) const MIN_MATCHED_PAGES: usize = 128;
 /// Limit key construction for wide string literals. A range has at most two.
 const MAX_LITERAL_BYTES: usize = 4 * 1024;
-/// Keep an individual result from displacing a large share of the page cache.
-const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+/// Base per-entry ceiling for small-to-medium index caches (<= 1 GiB).
+const BASE_MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+/// Upper per-entry ceiling for multi-GiB caches where a single high-frequency
+/// scalar bitmap can exceed 16 MiB while still staying a tiny share (<= 1.56%)
+/// of the overall index cache.
+const LARGE_CACHE_MAX_RESULT_BYTES: usize = 128 * 1024 * 1024;
 /// Keep 512 bytes of recent filter fingerprints per resident BTree state.
 const RECENT_FILTER_SLOTS: usize = 64;
 
@@ -78,6 +82,7 @@ pub(super) struct QueryResultKey<'a> {
 enum Predicate<'a> {
     Equals(Literal<'a>),
     Range(Bound<Literal<'a>>, Bound<Literal<'a>>),
+    IsNull,
 }
 
 #[derive(Clone, Copy, Hash)]
@@ -86,8 +91,31 @@ enum Literal<'a> {
     Int64(i64),
     UInt32(u32),
     UInt64(u64),
+    Date32(i32),
+    Date64(i64),
+    TimestampSecond(i64, Option<&'a str>),
+    TimestampMillisecond(i64, Option<&'a str>),
+    TimestampMicrosecond(i64, Option<&'a str>),
+    TimestampNanosecond(i64, Option<&'a str>),
     Utf8(&'a str),
     LargeUtf8(&'a str),
+}
+
+fn read_timezone(tz: &Option<Arc<str>>) -> Option<Option<&str>> {
+    match tz.as_deref() {
+        Some(tz) if tz.len() > MAX_LITERAL_BYTES => None,
+        other => Some(other),
+    }
+}
+
+fn write_optional_str(value: Option<&str>, builder: &mut KeyBuilder) {
+    match value {
+        Some(s) => {
+            builder.write_bool(true);
+            builder.write_str(s);
+        }
+        None => builder.write_bool(false),
+    }
 }
 
 impl<'a> Literal<'a> {
@@ -97,6 +125,20 @@ impl<'a> Literal<'a> {
             ScalarValue::Int64(Some(value)) => Some(Self::Int64(*value)),
             ScalarValue::UInt32(Some(value)) => Some(Self::UInt32(*value)),
             ScalarValue::UInt64(Some(value)) => Some(Self::UInt64(*value)),
+            ScalarValue::Date32(Some(value)) => Some(Self::Date32(*value)),
+            ScalarValue::Date64(Some(value)) => Some(Self::Date64(*value)),
+            ScalarValue::TimestampSecond(Some(value), tz) => {
+                Some(Self::TimestampSecond(*value, read_timezone(tz)?))
+            }
+            ScalarValue::TimestampMillisecond(Some(value), tz) => {
+                Some(Self::TimestampMillisecond(*value, read_timezone(tz)?))
+            }
+            ScalarValue::TimestampMicrosecond(Some(value), tz) => {
+                Some(Self::TimestampMicrosecond(*value, read_timezone(tz)?))
+            }
+            ScalarValue::TimestampNanosecond(Some(value), tz) => {
+                Some(Self::TimestampNanosecond(*value, read_timezone(tz)?))
+            }
             ScalarValue::Utf8(Some(value)) if value.len() <= MAX_LITERAL_BYTES => {
                 Some(Self::Utf8(value))
             }
@@ -109,13 +151,57 @@ impl<'a> Literal<'a> {
 
     fn write(&self, builder: &mut KeyBuilder) {
         match self {
-            Self::Int32(value) => builder.write_i32(*value),
-            Self::Int64(value) => builder.write_i64(*value),
-            Self::UInt32(value) => builder.write_u32(*value),
-            Self::UInt64(value) => builder.write_u64(*value),
-            Self::Utf8(value) | Self::LargeUtf8(value) => {
-                builder.write_bool(matches!(self, Self::LargeUtf8(_)));
+            Self::Int32(value) => {
+                builder.write_u8(1);
+                builder.write_i32(*value);
+            }
+            Self::Int64(value) => {
+                builder.write_u8(2);
+                builder.write_i64(*value);
+            }
+            Self::UInt32(value) => {
+                builder.write_u8(3);
+                builder.write_u32(*value);
+            }
+            Self::UInt64(value) => {
+                builder.write_u8(4);
+                builder.write_u64(*value);
+            }
+            Self::Utf8(value) => {
+                builder.write_u8(5);
                 builder.write_str(value);
+            }
+            Self::LargeUtf8(value) => {
+                builder.write_u8(6);
+                builder.write_str(value);
+            }
+            Self::Date32(value) => {
+                builder.write_u8(7);
+                builder.write_i32(*value);
+            }
+            Self::Date64(value) => {
+                builder.write_u8(8);
+                builder.write_i64(*value);
+            }
+            Self::TimestampSecond(value, tz) => {
+                builder.write_u8(9);
+                builder.write_i64(*value);
+                write_optional_str(*tz, builder);
+            }
+            Self::TimestampMillisecond(value, tz) => {
+                builder.write_u8(10);
+                builder.write_i64(*value);
+                write_optional_str(*tz, builder);
+            }
+            Self::TimestampMicrosecond(value, tz) => {
+                builder.write_u8(11);
+                builder.write_i64(*value);
+                write_optional_str(*tz, builder);
+            }
+            Self::TimestampNanosecond(value, tz) => {
+                builder.write_u8(12);
+                builder.write_i64(*value);
+                write_optional_str(*tz, builder);
             }
         }
     }
@@ -154,6 +240,7 @@ impl<'a> QueryResultKey<'a> {
             SargableQuery::Range(lower, upper) => {
                 Predicate::Range(read_bound(lower)?, read_bound(upper)?)
             }
+            SargableQuery::IsNull() => Predicate::IsNull,
             _ => return None,
         };
         Some(Self {
@@ -198,6 +285,9 @@ impl CacheKey for QueryResultKey<'_> {
                 write_bound(lower, builder);
                 write_bound(upper, builder);
             }
+            Predicate::IsNull => {
+                builder.write_u8(3);
+            }
         }
     }
 
@@ -213,11 +303,20 @@ pub(super) struct CachedResult {
 }
 
 impl CachedResult {
+    pub(super) fn max_entry_bytes(capacity: usize) -> usize {
+        // Keep the existing 16 MiB cap (and capacity / 16 scaling) for caches
+        // up to 1 GiB; above 1 GiB, allow up to capacity / 64 (<= 1.56% of the
+        // cache) capped at 128 MiB so high-frequency keys on 100M+ row tables
+        // do not thrash by repeatedly rescanning thousands of resident pages.
+        let small_cap = BASE_MAX_RESULT_BYTES.min(capacity / 16);
+        let large_cap = (capacity / 64).min(LARGE_CACHE_MAX_RESULT_BYTES);
+        small_cap.max(large_cap)
+    }
+
     pub(super) fn fits(rows: &NullableRowAddrSet, capacity: usize) -> bool {
         let overhead =
             size_of::<Arc<()>>() + 4 * size_of::<usize>() + size_of::<InternalCacheKey>();
-        // Scale down admission for deployments with a small index cache.
-        rows.deep_size_of().saturating_add(overhead) <= MAX_RESULT_BYTES.min(capacity / 16)
+        rows.deep_size_of().saturating_add(overhead) <= Self::max_entry_bytes(capacity)
     }
 }
 
@@ -273,5 +372,80 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn key_supports_temporal_literals_and_is_null_distinctly() {
+        let identity = Arc::new(());
+        let options = SearchOptions::default();
+        let key = |query: &SargableQuery| {
+            QueryResultKey::new(&identity, query, options)
+                .expect("expected cacheable query key")
+                .key()
+                .into_owned()
+        };
+
+        let i64_k = key(&SargableQuery::Equals(ScalarValue::Int64(Some(1000))));
+        let d32_k = key(&SargableQuery::Equals(ScalarValue::Date32(Some(1000))));
+        let d64_k = key(&SargableQuery::Equals(ScalarValue::Date64(Some(1000))));
+        let ts_s = key(&SargableQuery::Equals(ScalarValue::TimestampSecond(
+            Some(1000),
+            None,
+        )));
+        let ts_ms_none = key(&SargableQuery::Equals(ScalarValue::TimestampMillisecond(
+            Some(1000),
+            None,
+        )));
+        let ts_ms_utc = key(&SargableQuery::Equals(ScalarValue::TimestampMillisecond(
+            Some(1000),
+            Some(Arc::from("UTC")),
+        )));
+        let ts_ms_sh = key(&SargableQuery::Equals(ScalarValue::TimestampMillisecond(
+            Some(1000),
+            Some(Arc::from("Asia/Shanghai")),
+        )));
+        let ts_us = key(&SargableQuery::Equals(ScalarValue::TimestampMicrosecond(
+            Some(1000),
+            None,
+        )));
+        let ts_ns = key(&SargableQuery::Equals(ScalarValue::TimestampNanosecond(
+            Some(1000),
+            None,
+        )));
+        let is_null_k = key(&SargableQuery::IsNull());
+
+        let all = [
+            i64_k, d32_k, d64_k, ts_s, ts_ms_none, ts_ms_utc, ts_ms_sh, ts_us, ts_ns, is_null_k,
+        ];
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(unique.len(), all.len());
+
+        // Oversized timezone strings bypass caching safely.
+        assert!(
+            QueryResultKey::new(
+                &identity,
+                &SargableQuery::Equals(ScalarValue::TimestampMillisecond(
+                    Some(1000),
+                    Some(Arc::from("z".repeat(MAX_LITERAL_BYTES + 1))),
+                )),
+                options,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn adaptive_entry_cap_preserves_small_caches_and_scales_large_caches() {
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        assert_eq!(CachedResult::max_entry_bytes(0), 0);
+        assert_eq!(CachedResult::max_entry_bytes(64 * MIB), 4 * MIB);
+        assert_eq!(CachedResult::max_entry_bytes(256 * MIB), 16 * MIB);
+        assert_eq!(CachedResult::max_entry_bytes(GIB), 16 * MIB);
+        assert_eq!(CachedResult::max_entry_bytes(2 * GIB), 32 * MIB);
+        assert_eq!(CachedResult::max_entry_bytes(4 * GIB), 64 * MIB);
+        assert_eq!(CachedResult::max_entry_bytes(8 * GIB), 128 * MIB);
+        assert_eq!(CachedResult::max_entry_bytes(50 * GIB), 128 * MIB);
     }
 }
